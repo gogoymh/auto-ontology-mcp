@@ -2238,6 +2238,216 @@ def test_startup_reads_odd_lineage_as_unknown(settings, lineage_db, stored):
     assert view_col(svc, "state_labels.shown")["sample_values"] == ["plain-state"]
 
 
+CONTACTS_OVER_STATUS = "CREATE VIEW contacts AS SELECT id, status AS handle, status FROM users"
+CONTACTS_OVER_LOGIN = "CREATE VIEW contacts AS SELECT id, login AS handle, status FROM users"
+
+
+def redefine(path: Path, *statements: str) -> None:
+    con = sqlite3.connect(path)
+    for statement in statements:
+        con.execute(statement)
+    con.commit()
+    con.close()
+
+
+@pytest.fixture()
+def harmless_db(lineage_db: Path) -> Path:
+    """lineage_db before contacts handed login out: its handle is the status, and so is nested's."""
+    redefine(lineage_db, "DROP VIEW contacts", CONTACTS_OVER_STATUS)
+    return lineage_db
+
+
+def test_changed_unscanned_catalog_view_is_traced_again(settings, harmless_db, hold_wal):
+    # The whole database is scanned while contacts.handle is the status. contacts then hands login
+    # out under that name, and only nested, which reads it, is scanned again.
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{harmless_db}", pii_columns=list(LINEAGE_PII))
+    inner = view_col(svc, "nested.inner_handle")
+    assert inner["pii"] == 0 and set(inner["sample_values"]) == {"open", "closed"}
+
+    redefine(harmless_db, "DROP VIEW contacts", CONTACTS_OVER_LOGIN)
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["nested"])
+    reply = svc.describe_table("nested")
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(reply).casefold()
+    assert out["pii_inherited"]["nested.inner_handle"] == ["users.login"]
+    inner = view_col(svc, "nested.inner_handle")
+    assert inner["pii"] == 1 and inner["pii_from"] == ["users.login"] and inner["sample_values"] is None
+    with pytest.raises(OntologyError, match="tagged PII"):
+        svc.lookup_values("nested.inner_handle")
+    # Its neighbour still comes from users.status: it is sampled again.
+    assert set(view_col(svc, "nested.inner_status")["sample_values"]) == {"open", "closed"}
+    assert any("LIMIT" in s and "nested" in s for s in rec.statements), rec.statements
+
+    # The tag holds over a restart, from the lineage stored for both views.
+    svc = new_service(settings)
+    assert view_col(svc, "nested.inner_handle")["pii_from"] == ["users.login"]
+
+
+def test_changed_unscanned_catalog_view_is_traced_again_under_a_star(settings, harmless_db, hold_wal):
+    # contacts changes the order of its columns as well: starred, a star over it, follows the columns
+    # the database has now, not the ones the catalog kept.
+    redefine(harmless_db, "CREATE VIEW starred AS SELECT * FROM contacts")
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{harmless_db}", pii_columns=list(LINEAGE_PII))
+    assert set(view_col(svc, "starred.handle")["sample_values"]) == {"open", "closed"}
+
+    redefine(
+        harmless_db, "DROP VIEW contacts", "CREATE VIEW contacts AS SELECT id, status, login AS handle FROM users"
+    )
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["starred"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert out["pii_inherited"]["starred.handle"] == ["users.login"]
+    assert view_col(svc, "starred.handle")["sample_values"] is None
+    status = view_col(svc, "starred.status")
+    assert status["pii"] == 0 and set(status["sample_values"]) == {"open", "closed"}
+
+
+def test_changed_unscanned_catalog_view_is_tagged(settings, harmless_db, hold_wal):
+    # contacts itself stays outside the filter. What the catalog says of it follows its new definition.
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{harmless_db}", pii_columns=list(LINEAGE_PII))
+    handle = view_col(svc, "contacts.handle")
+    assert handle["pii"] == 0 and set(handle["sample_values"]) == {"open", "closed"}
+    assert {v["value"] for v in svc.lookup_values("contacts.handle")["top_values"]} == {"open", "closed"}
+
+    redefine(harmless_db, "DROP VIEW contacts", CONTACTS_OVER_LOGIN)
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["nested"])
+
+    assert out["pii_inherited"]["contacts.handle"] == ["users.login"]
+    handle = view_col(svc, "contacts.handle")
+    assert handle["pii"] == 1 and handle["pii_from"] == ["users.login"] and handle["sample_values"] is None
+    with pytest.raises(OntologyError, match="tagged PII"):
+        svc.lookup_values("contacts.handle")
+    assert CANARY not in rec.text().casefold()
+    assert CANARY not in json.dumps(svc.describe_table("contacts")).casefold()
+    assert_no_canary(svc, settings)
+    # Its other columns keep what the first scan sampled: contacts was read for its definition, not profiled.
+    assert set(view_col(svc, "contacts.status")["sample_values"]) == {"open", "closed"}
+    assert not any("LIMIT" in s and "contacts" in s for s in rec.statements), rec.statements
+
+    # The tag is not the column's own: it goes when contacts stops handing login out.
+    redefine(harmless_db, "DROP VIEW contacts", CONTACTS_OVER_STATUS)
+    svc.scan_datasource("people", tables=["nested"])
+    handle = view_col(svc, "contacts.handle")
+    assert handle["pii"] == 0 and handle["pii_from"] is None
+    assert {v["value"] for v in svc.lookup_values("contacts.handle")["top_values"]} == {"open", "closed"}
+    assert set(view_col(svc, "nested.inner_handle")["sample_values"]) == {"open", "closed"}
+
+
+@pytest.mark.parametrize("unknown", ["definition", "error", "columns", "unlisted", "ambiguous"])
+def test_unreadable_unscanned_catalog_view_is_not_sampled(settings, harmless_db, monkeypatch, unknown):
+    # As above, but when nested is scanned again contacts cannot be read: its definition or its columns
+    # fail, or the database lists no such view, or two whose names differ in case.
+    svc = new_service(settings)
+    svc.add_datasource("people", f"sqlite:///{harmless_db}", pii_columns=list(LINEAGE_PII))
+    assert set(view_col(svc, "nested.inner_handle")["sample_values"]) == {"open", "closed"}
+
+    redefine(harmless_db, "DROP VIEW contacts", CONTACTS_OVER_LOGIN)
+    inspector = sa.engine.reflection.Inspector
+    name = {"columns": "get_columns", "unlisted": "get_view_names", "ambiguous": "get_view_names"}.get(unknown, "get_view_definition")
+    read = getattr(inspector, name)
+
+    def unreadable(self, *args, **kwargs):
+        if unknown == "unlisted":
+            return [view for view in read(self, *args, **kwargs) if view != "contacts"]
+        if unknown == "ambiguous":
+            return [*read(self, *args, **kwargs), "Contacts"]
+        if args[0] != "contacts":
+            return read(self, *args, **kwargs)
+        if unknown == "definition":
+            return None
+        raise RuntimeError("cannot be read")
+
+    monkeypatch.setattr(inspector, name, unreadable)
+    rec = Recorder(svc)
+    svc.scan_datasource("people", tables=["nested"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert not any("LIMIT" in s and "nested" in s for s in rec.statements), rec.statements
+    columns = view_cols(svc, "nested")
+    assert {c["name"] for c in columns} == {"inner_handle", "inner_status"}
+    # What contacts reads is unknown now, and so is what comes through it.
+    for c in [*columns, *view_cols(svc, "contacts")]:
+        assert c["pii"] == 1 and c["pii_from"] == ["unknown sources"] and c["sample_values"] is None, c["name"]
+    assert CANARY not in json.dumps(svc.describe_table("nested")).casefold()
+    # A view that does not read contacts keeps what the first scan sampled.
+    assert view_col(svc, "shouting.width")["sample_values"]
+
+    # Once contacts can be read again, only the column that hands out login stays withheld.
+    monkeypatch.undo()
+    svc.scan_datasource("people", tables=["nested"])
+    assert view_col(svc, "nested.inner_handle")["pii_from"] == ["users.login"]
+    assert set(view_col(svc, "nested.inner_status")["sample_values"]) == {"open", "closed"}
+    assert view_col(svc, "contacts.status")["pii"] == 0
+    assert_no_canary(svc, settings)
+
+
+@pytest.mark.parametrize("first", [None, ["contacts", "deep"]])
+def test_changed_catalog_view_behind_unscanned_views(settings, harmless_db, hold_wal, first):
+    # deep reads nested and nested reads contacts, which changes: only deep is scanned again. nested
+    # is in the catalog like contacts, or a filter kept it out from the start.
+    redefine(harmless_db, "CREATE VIEW deep AS SELECT inner_handle AS h, inner_status AS s FROM nested")
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{harmless_db}", tables=first, pii_columns=list(LINEAGE_PII))
+    assert set(view_col(svc, "deep.h")["sample_values"]) == {"open", "closed"}
+
+    redefine(harmless_db, "DROP VIEW contacts", CONTACTS_OVER_LOGIN)
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["deep"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(svc.describe_table("deep")).casefold()
+    assert out["pii_inherited"]["deep.h"] == ["users.login"]
+    h = view_col(svc, "deep.h")
+    assert h["pii"] == 1 and h["pii_from"] == ["users.login"] and h["sample_values"] is None
+    assert set(view_col(svc, "deep.s")["sample_values"]) == {"open", "closed"}
+    # Every catalog view on the way hands login out too, and none of them was read for its rows.
+    on_the_way = ["contacts.handle"] if first else ["contacts.handle", "nested.inner_handle"]
+    for label in on_the_way:
+        c = view_col(svc, label)
+        assert c["pii_from"] == ["users.login"] and c["sample_values"] is None, label
+    assert rec.statements and all("deep" in s for s in rec.statements), rec.statements
+
+
+def test_unchanged_unscanned_catalog_view_keeps_samples(settings, lineage_db, hold_wal):
+    # Nothing changed in the database: scanning nested again leaves every tag and sample as they were.
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", pii_columns=list(LINEAGE_PII))
+    assert_inherited(svc)
+    ds_id = svc.ds("people")["id"]
+    traced = {t["name"]: (t["view_sources"], t["view_lineage"]) for t in svc.store.tables(ds_id)}
+    sampled = {label: view_col(svc, label)["sample_values"] for label in SAMPLED}
+
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["nested"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert out["pii_inherited"] == INHERITED
+    assert_inherited(svc)
+    assert {t["name"]: (t["view_sources"], t["view_lineage"]) for t in svc.store.tables(ds_id)} == traced
+    assert {label: view_col(svc, label)["sample_values"] for label in SAMPLED} == sampled
+    # nested was profiled again. contacts was read for its definition alone: no statement is about
+    # anything but nested.
+    assert any("LIMIT" in s and "nested" in s for s in rec.statements), rec.statements
+    assert all("nested" in s for s in rec.statements), rec.statements
+
+
 def test_inherited_pii_through_views_of_views():
     def view(name, sources, lineage):
         return {"id": name, "schema_name": "", "name": name, "table_type": "view", "view_sources": sources, "view_lineage": lineage}

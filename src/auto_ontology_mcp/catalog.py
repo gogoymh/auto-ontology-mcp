@@ -346,7 +346,7 @@ class Scanner:
         read_outside: dict[tuple[Any, Any], dict[str, Any] | None] = {}
 
         def outside(db: str, name: str, view_schema: str) -> dict[str, Any] | None:
-            """The table or view outside the catalog that *db*.*name* is to a view in *view_schema*,
+            """The table or view this scan did not read that *db*.*name* is to a view in *view_schema*,
             read as far as tracing needs: its column names and a view's definition, no row. None
             when it is not listed, cannot be read, or is one of two the name could mean."""
             # Unqualified, databases look in the schema of the view or in the login's.
@@ -379,7 +379,7 @@ class Scanner:
                         "view_definition": definition,
                         "view_sources": view_sources(definition, sqlglot_dialect(backend)) if kind == "view" else None,
                     }
-                    logger.info("Read the columns of %s %s.%s outside the catalog to trace a view over it", kind, schema or "", raw)
+                    logger.info("Read the columns of %s %s.%s outside the scan to trace a view over it", kind, schema or "", raw)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Could not read %s.%s, which a scanned view reads: %s; its columns over it are withheld",
@@ -534,21 +534,92 @@ class Scanner:
         After the catalog rows are written, since a view is read against the columns of what it
         names; *outside* reads what it names that the catalog lacks. Only the lineage is kept: a
         definition can hold values in its literals.
+
+        A catalog view the scan left out is traced again where a view just read reads it (see
+        _reread_views): the lineage the catalog kept for it is that of an earlier scan, and its
+        definition may hand out other columns by now. One that cannot be read is stored as a view
+        of unknown sources, so nothing that comes through it is sampled.
         """
         views = [t for t in extracted if t["kind"] == "view"]
         if not views:
             return
         dialect = sqlglot_dialect(backend)
+        reread = self._reread_views(ds, views, set(table_ids.values()), outside)
+        again = {table_id: view for table_id, view in reread.items() if view is not None}
         of_table: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for c in [*self.store.columns_for_datasource(ds["id"]), *builtin_columns(backend)]:
-            of_table[c["table_name"].casefold()].append(c)
+            # A view read again is traced by the columns it has now, as is a star over it.
+            if c["table_id"] not in again:
+                of_table[c["table_name"].casefold()].append(c)
+        for view in again.values():
+            of_table[view["name"].casefold()] += [
+                {"schema_name": view["schema"], "table_name": view["name"], "name": c["name"], "data_type": None}
+                for c in view["columns"]
+            ]
+
+        def lineage_of(view: dict[str, Any]) -> dict[str, list[list[str]] | None] | None:
+            return traced_lineage(view, lambda name: of_table.get(name.casefold(), []), outside, dialect)
+
         # Traced before the store is written to: reading a source outside the catalog is a round trip.
-        lineages = [traced_lineage(t, lambda name: of_table.get(name.casefold(), []), outside, dialect) for t in views]
+        lineages = [lineage_of(t) for t in views]
+        traced_again = {table_id: lineage_of(view) for table_id, view in again.items()}
         with self.store.tx() as con:
             for t, lineage in zip(views, lineages):
                 self.store.update("catalog_table", table_ids[t["schema"], t["name"]], {"view_lineage": lineage}, con)
+            for table_id, view in reread.items():
+                values = {"view_sources": view and view["view_sources"], "view_lineage": traced_again.get(table_id)}
+                self.store.update("catalog_table", table_id, values, con)
         traced = sum(lineage is not None for lineage in lineages)
         logger.info("Traced the column lineage of %d of %d views of %s", traced, len(views), ds["name"])
+        if reread:
+            logger.info(
+                "Traced again %d catalog views of %s that the scan left out and its views read; %d could not be read",
+                len(reread), ds["name"], len(reread) - len(again),
+            )
+
+    def _reread_views(
+        self, ds: dict[str, Any], views: list[dict[str, Any]], scanned: set[str],
+        outside: Callable[[str, str, str], dict[str, Any] | None],
+    ) -> dict[str, dict[str, Any] | None]:
+        """The catalog views outside *scanned*, the ids of what this scan read, that *views* read:
+        by id, each as *outside* reads it from the database now, or None where it cannot be read
+        as a view.
+
+        Followed from view to view, through those the catalog lacks too: any of them can read a
+        view the catalog holds. No row is read, only definitions and column names.
+        """
+        by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for t in self.store.tables(ds["id"]):
+            by_name[t["name"].casefold()].append(t)
+        reread: dict[str, dict[str, Any] | None] = {}
+        walked: set[tuple[str, str]] = set()
+        queue = list(views)
+        while queue:
+            view = queue.pop()
+            for db, name in view.get("view_sources") or []:
+                hits = [
+                    t for t in by_name.get(name.casefold(), [])
+                    if not db or not t["schema_name"] or t["schema_name"].casefold() == db.casefold()
+                ]
+                if not hits:
+                    source = outside(db, name, view["schema"])
+                    if source is not None and source["kind"] == "view" and (source["schema"], source["name"]) not in walked:
+                        walked.add((source["schema"], source["name"]))
+                        queue.append(source)
+                for t in hits:
+                    if t["table_type"] != "view" or t["id"] in scanned or t["id"] in reread:
+                        continue
+                    source = outside(t["schema_name"] or "", t["name"], "")
+                    reread[t["id"]] = source if source is not None and source["kind"] == "view" else None
+                    if reread[t["id"]] is None:
+                        logger.warning(
+                            "Could not read view %s.%s again, which the scan left out and a scanned view reads: "
+                            "its sources are unknown until it can be read",
+                            t["schema_name"] or "", t["name"],
+                        )
+                    else:
+                        queue.append(source)
+        return reread
 
     def _column_index(self, ds: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
         return {
