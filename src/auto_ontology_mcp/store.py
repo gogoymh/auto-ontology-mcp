@@ -224,6 +224,11 @@ INSERT OR IGNORE INTO meta (key, value) SELECT 'scrub_pending', EXISTS (SELECT 1
 -- an earlier version stored them as written.
 INSERT OR IGNORE INTO meta (key, value)
 SELECT 'mask_pending', EXISTS (SELECT 1 FROM query_log) OR EXISTS (SELECT 1 FROM example_query);
+-- SQL attributes and Term bodies are masked since a later version: a store that has them is pending once more.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_prose')
+    AND (EXISTS (SELECT 1 FROM sql_attribute) OR EXISTS (SELECT 1 FROM term WHERE body IS NOT NULL));
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_prose', 1);
 """
 
 JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec"}
@@ -322,7 +327,7 @@ class Store:
         con.execute("UPDATE meta SET value = value + 1 WHERE key = 'scrub_pending'")
 
     def mark_mask(self, con: sqlite3.Connection) -> None:
-        """Record, in the transaction that tags a column PII, that stored queries may hold its values."""
+        """Record, in the transaction that tags a column PII, that stored text may hold its values."""
         con.execute("UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'")
 
     def scrub(self) -> bool:

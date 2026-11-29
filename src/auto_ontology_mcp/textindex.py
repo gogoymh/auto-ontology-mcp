@@ -467,6 +467,19 @@ class TextIndex:
         if self.vectors.is_available():
             self.sync_vectors()
 
+    def scrub(self) -> None:
+        """Rewrite the knowledge file so text replaced in the mirror does not stay in free space."""
+        if not self.k.path.exists() or self.k.ds(create=False) is None:
+            return
+        con = sqlite3.connect(self.k.path, timeout=30, isolation_level=None)
+        try:
+            con.execute(f"INSERT INTO {TERMS_FTS} ({TERMS_FTS}) VALUES ('optimize')")
+            con.execute("VACUUM")
+            if con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise sqlite3.OperationalError("the knowledge store is in use")
+        finally:
+            con.close()
+
     def sync_vectors(self) -> dict[str, dict[str, int]]:
         """Incrementally sync passages, mirrored Terms and sources into the local vector index."""
         if not self.vectors.is_available() or not self.k.path.exists():

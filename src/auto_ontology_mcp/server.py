@@ -310,7 +310,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         delete: Annotated[bool, Field(description="Set true to permanently delete this SQL attribute.")] = False,
         datasource: DatasourceArg = None,
     ) -> dict[str, Any]:
-        """Create, update, certify, or permanently delete a named SQL expression attached to a Term. Use to persist candidates from suggest_sql_attributes or reusable business metrics; use save_example_query for full question-and-SQL pairs and update_term for Term definitions. Probes the expression read-only against the database before saving and rejects broken SQL without saving. Editing a certified attribute's expression resets it to draft; delete=true removes it permanently."""
+        """Create, update, certify, or permanently delete a named SQL expression attached to a Term. Use to persist candidates from suggest_sql_attributes or reusable business metrics; use save_example_query for full question-and-SQL pairs and update_term for Term definitions. Probes the expression read-only against the database before saving and rejects broken SQL without saving. Editing a certified attribute's expression resets it to draft; delete=true removes it permanently. Values compared with PII columns are stored as ? (in the description as [pii]) and the columns are listed in pii_masked."""
         return svc.save_sql_attribute(term, name, expression, description, kind, status, delete, datasource)
 
     @tool(WRITE_DESTRUCTIVE, title="Edit, certify, or delete a Term")
@@ -410,7 +410,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         status: Annotated[Literal["draft", "certified", "deprecated"] | None, Field(description="Set 'certified' only when the user explicitly confirms.")] = None,
         datasource: Annotated[str | None, Field(description="Target datasource; defaults to 'knowledge', or pass a database datasource to document its Terms.")] = None,
     ) -> dict[str, Any]:
-        """Create or update a concept Term with a one-sentence definition, markdown wiki body, typed relations, and source provenance. Use for ideas, frameworks, or documenting existing entity Terms; use define_entity and add_records for countable facts, save_passages for document excerpts, and update_term(delete=true) to delete a Term. body replaces existing prose while append_body adds to it; missing relation targets are created as empty stub concepts. Editing a certified concept resets its status to draft."""
+        """Create or update a concept Term with a one-sentence definition, markdown wiki body, typed relations, and source provenance. Use for ideas, frameworks, or documenting existing entity Terms; use define_entity and add_records for countable facts, save_passages for document excerpts, and update_term(delete=true) to delete a Term. body replaces existing prose while append_body adds to it; missing relation targets are created as empty stub concepts. Editing a certified concept resets its status to draft. Values that code in the text compares with PII columns are stored as ? and listed in pii_masked."""
         src = source.model_dump(exclude_none=True) if isinstance(source, SourceInput) else source
         rels = [r.model_dump() for r in relations] if relations else None
         removes = [r.model_dump() for r in remove_relations] if remove_relations else None
