@@ -17,11 +17,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from auto_ontology_mcp import catalog
+from auto_ontology_mcp import catalog, inference
 from auto_ontology_mcp import service as service_module
 from auto_ontology_mcp import store as store_module
 from auto_ontology_mcp.catalog import PiiPatterns
 from auto_ontology_mcp.datasources import error_kind
+from auto_ontology_mcp.inference import Candidate, probe_containment
 from auto_ontology_mcp.profiling import pii_column_names, pii_name_rule
 from auto_ontology_mcp.service import OntologyError, OntologyService
 from auto_ontology_mcp.sqlcheck import MaskedSql, pii_outputs, pii_reads
@@ -1087,3 +1088,112 @@ def test_tagging_drops_stored_measure_values(settings, unnamed_db, hold_wal, at)
     else:
         svc = new_service(settings, pii_columns=("login", "desk"))
     assert_measures_dropped(svc, settings)
+
+
+# ------------------------------------------------------------------ errors of the relationship value probe
+
+
+@pytest.fixture()
+def probe_db(tmp_path: Path) -> Path:
+    """orders.user_id is generated from raw, so reading it fails and SQLite quotes raw in the message."""
+    path = tmp_path / "people.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    con.execute("INSERT INTO users VALUES (1)")
+    con.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, raw TEXT)")
+    con.executemany("INSERT INTO orders (id, raw) VALUES (?, ?)", [(1, "$.a"), (2, CANARY)])
+    # Added after the rows: SQLite then computes it only when it is read.
+    con.execute("ALTER TABLE orders ADD COLUMN user_id INTEGER AS (json_extract('{}', raw))")
+    con.commit()
+    con.close()
+    return path
+
+
+PROBE_PII = ("orders.raw", "orders.user_id")
+
+
+def probing(settings, path: Path, **changes) -> OntologyService:
+    """Profiling samples the first row only, so the bad value reaches the value probe alone."""
+    return people(settings, path, profile_sample_rows=1, **changes)
+
+
+def probe_reason(svc: OntologyService) -> str:
+    [rel] = svc.store.relationships(svc.ds("people")["id"], ("proposed", "accepted", "rejected"))
+    [reason] = [r for r in rel["evidence"]["reasons"] if r.startswith("value probe failed")]
+    return reason
+
+
+def assert_probe_errors_withheld(svc: OntologyService, settings, reason: str) -> None:
+    assert probe_reason(svc) == reason
+    [entry] = svc.store.all("SELECT detail FROM changelog WHERE entity_type = 'relationship'")
+    assert reason in entry["detail"]["evidence"]
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+@pytest.mark.parametrize("pii", ["orders.user_id", "users.id"])
+def test_probe_error_of_pii_relationship_is_withheld(settings, probe_db, pii):
+    svc = probing(settings, probe_db, pii_columns=("orders.raw", pii))
+    assert probe_reason(svc) == "value probe failed: OperationalError: [pii]"
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+def test_probe_error_keeps_kind_and_code():
+    def run(sql):
+        raise db_error("DataError", CANARY, pgcode="22P02")
+
+    table = {"name": "users", "schema_name": None}
+    candidate = Candidate(
+        source={"name": "email", "table": table, "pii": 1}, target={"name": "id", "table": table, "pii": 0},
+        name_score=0.9, role=None,
+    )
+    probe_containment(candidate, run=run, qualify=lambda t: t["name"], quote=lambda n: n)
+    assert candidate.reasons == ["value probe failed: DataError (22P02): [pii]"]
+
+
+def test_probe_error_without_pii_is_kept(settings, probe_db):
+    svc = probing(settings, probe_db)
+    assert CANARY in probe_reason(svc)
+
+
+def store_probe_error(svc: OntologyService) -> None:
+    """Keep the raw message in the relationship and, by reviewing it, in the changelog."""
+    assert CANARY in probe_reason(svc)
+    [rel] = svc.store.relationships(svc.ds("people")["id"], ("proposed",))
+    svc.set_relationship("update", relationship_id=rel["id"], description="checked")
+
+
+def test_startup_withholds_legacy_probe_errors(settings, probe_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: the columns tagged, the message as written, no mark of this pass.
+    with monkeypatch.context() as m:
+        m.setattr(inference, "_holds_pii", lambda candidate: False)
+        m.setattr(catalog.Scanner, "_withhold_probe_errors", lambda *args: None)
+        svc = probing(settings, probe_db, pii_columns=PROBE_PII)
+        store_probe_error(svc)
+    con = sqlite3.connect(settings.store_path)
+    con.execute("DELETE FROM meta WHERE key = 'mask_probe'")
+    con.commit()
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO)
+    svc = new_service(settings)
+    assert_probe_errors_withheld(svc, settings, "value probe failed: [pii]")
+    message = "Withheld 2 stored value probe errors"
+    assert caplog.messages.count(message) == 1
+    caplog.clear()
+    new_service(settings)
+    assert message not in caplog.messages
+
+
+@pytest.mark.parametrize("at", ["scan", "startup"])
+def test_tagging_withholds_stored_probe_errors(settings, probe_db, hold_wal, at):
+    svc = probing(settings, probe_db)
+    hold_wal()
+    store_probe_error(svc)
+    if at == "scan":
+        svc.scan_datasource("people", pii_columns=list(PROBE_PII))
+    else:
+        svc = new_service(settings, profile_sample_rows=1, pii_columns=PROBE_PII)
+    # The reviewed relationship is not probed again, so the scan only withholds what is stored.
+    assert_probe_errors_withheld(svc, settings, "value probe failed: [pii]")

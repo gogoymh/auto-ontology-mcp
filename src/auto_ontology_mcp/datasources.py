@@ -350,6 +350,8 @@ short_error = _short_error
 
 
 _ERROR_CODE = re.compile(r"[0-9A-Z]{5}|[0-9]{1,6}|[A-Z]{2,4}-[0-9]{3,5}")
+# An error already withheld: "[pii]", or the error's kind and code before it.
+WITHHELD_ERROR = re.compile(r"(?:\w+(?: \([\w-]+\))?: )?\[pii\]")
 
 
 def error_kind(exc: BaseException) -> str:
