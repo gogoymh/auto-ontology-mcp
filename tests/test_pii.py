@@ -1197,3 +1197,80 @@ def test_tagging_withholds_stored_probe_errors(settings, probe_db, hold_wal, at)
         svc = new_service(settings, profile_sample_rows=1, pii_columns=PROBE_PII)
     # The reviewed relationship is not probed again, so the scan only withholds what is stored.
     assert_probe_errors_withheld(svc, settings, "value probe failed: [pii]")
+
+
+# ------------------------------------------------------------------ errors of profiling
+
+
+PROFILING_FAILED = "Profiling orders failed: "
+
+
+def scan_warnings(svc: OntologyService) -> list[str]:
+    """The profiling warnings of every scan the changelog keeps."""
+    rows = svc.store.all("SELECT detail FROM changelog WHERE entity_type = 'datasource' AND action = 'scan' ORDER BY seq")
+    return [w for row in rows for w in row["detail"]["warnings"] if w.startswith(PROFILING_FAILED)]
+
+
+@pytest.mark.parametrize("tags", [("orders.raw",), ("orders.id",)])
+def test_profiling_error_of_pii_table_is_withheld(settings, probe_db, tags):
+    svc = new_service(settings, pii_columns=tags)
+    out = svc.add_datasource("people", f"sqlite:///{probe_db}")
+    withheld = PROFILING_FAILED + "OperationalError: [pii]"
+    assert withheld in out["scan"]["warnings"]
+    assert scan_warnings(svc) == [withheld]
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+def test_profiling_error_keeps_kind_and_code(settings, probe_db, monkeypatch):
+    def fail(*args):
+        raise db_error("DataError", CANARY, pgcode="22P02")
+
+    monkeypatch.setattr(catalog.Scanner, "_probe_table", fail)
+    svc = people(settings, probe_db, pii_columns=("orders.raw",))
+    assert scan_warnings(svc) == [PROFILING_FAILED + "DataError (22P02): [pii]"]
+
+
+def test_profiling_error_without_pii_is_kept(settings, probe_db):
+    svc = people(settings, probe_db)
+    [warning] = scan_warnings(svc)
+    assert CANARY in warning
+
+
+def test_startup_withholds_legacy_profiling_errors(settings, probe_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: the column tagged, the warning as written, no mark of this pass.
+    with monkeypatch.context() as m:
+        m.setattr(catalog, "_profiling_warning", lambda table, exc, pii: PROFILING_FAILED + str(exc.orig))
+        m.setattr(catalog.Scanner, "_withhold_scan_errors", lambda *args: None)
+        # It also kept the probe error of user_id, which is computed from raw but not tagged itself.
+        m.setattr(inference, "_holds_pii", lambda candidate: False)
+        people(settings, probe_db, pii_columns=("orders.raw",))
+    con = sqlite3.connect(settings.store_path)
+    con.execute("DELETE FROM meta WHERE key = 'mask_profiling'")
+    con.commit()
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO)
+    svc = new_service(settings)
+    assert scan_warnings(svc) == [PROFILING_FAILED + "[pii]"]
+    assert probe_reason(svc) == "value probe failed: [pii]"
+    assert CANARY.encode() not in all_bytes(settings)
+    message = "Withheld the stored profiling errors of 1 scans"
+    assert caplog.messages.count(message) == 1
+    caplog.clear()
+    new_service(settings)
+    assert message not in caplog.messages
+
+
+@pytest.mark.parametrize("at", ["scan", "startup"])
+def test_tagging_withholds_stored_profiling_errors(settings, probe_db, hold_wal, at):
+    svc = people(settings, probe_db)
+    hold_wal()
+    assert CANARY in scan_warnings(svc)[0]
+    if at == "scan":
+        svc.scan_datasource("people", profile=False, pii_columns=["orders.raw"])
+    else:
+        svc = new_service(settings, pii_columns=("orders.raw",))
+    assert scan_warnings(svc)[0] == PROFILING_FAILED + "[pii]"
+    assert CANARY not in json.dumps(scan_warnings(svc))

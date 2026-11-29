@@ -234,7 +234,7 @@ class OntologyService:
 
     def _mask_stored_queries(self) -> None:
         """Mask PII literals in the SQL and prose stored before their columns were tagged, and
-        withhold the stored database errors of the queries and value probes that read those columns.
+        withhold the stored database errors of the queries, value probes and profiles that read those columns.
 
         Runs only while the store's mark says a column was tagged since the last pass.
         """
@@ -286,10 +286,10 @@ class OntologyService:
                 failed = True
                 logger.warning("Could not mask PII values in the stored queries of %s, will retry", ds["name"], exc_info=True)
         try:
-            self.scanner.withhold_probe_errors()
+            self.scanner.withhold_errors()
         except Exception:  # noqa: BLE001
             failed = True
-            logger.warning("Could not withhold the stored value probe errors, will retry", exc_info=True)
+            logger.warning("Could not withhold the stored value probe and profiling errors, will retry", exc_info=True)
         try:
             terms = self._mask_stored_terms()
             # The knowledge store mirrors Term bodies into its own file.
