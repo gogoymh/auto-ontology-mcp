@@ -39,7 +39,8 @@ PII_ARG = (
     "lookup_values and validate_sql do not return their values. Saved with the datasource and added to "
     "AUTO_ONTOLOGY_PII_COLUMNS; a tag stays until a '!' pattern removes it. A scan and a server start also tag "
     "columns whose name states personal data (email, phone, ssn, date_of_birth, card_number, password, ...), except "
-    "in the knowledge store; a scan lists them in pii_auto_tagged. '!' turns that off for a column."
+    "in the knowledge store; a scan lists them in pii_auto_tagged. '!' turns that off for a column. A view column whose "
+    "values come from a tagged column (login AS handle, UPPER(login)) is tagged with it and listed in pii_inherited."
 )
 
 DatasourceArg = Annotated[
