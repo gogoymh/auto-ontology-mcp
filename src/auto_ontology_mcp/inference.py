@@ -333,7 +333,8 @@ PROBE_FAILED = "value probe failed: "
 
 
 def _holds_pii(candidate: Candidate) -> bool:
-    return bool(candidate.source.get("pii") or candidate.target.get("pii"))
+    # A table with a PII column counts: a column computed from it can quote it without being tagged.
+    return any(side.get("pii") or side["table"].get("pii") for side in (candidate.source, candidate.target))
 
 
 def probe_containment(

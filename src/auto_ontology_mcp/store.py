@@ -245,6 +245,14 @@ UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
     AND (EXISTS (SELECT 1 FROM relationship WHERE evidence LIKE '%value probe failed:%')
         OR EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'relationship' AND detail LIKE '%value probe failed:%'));
 INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_probe', 1);
+-- And for the messages of failed profiles, kept in the changelog entry of their scan.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_profiling')
+    AND (EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'datasource' AND detail LIKE '%Profiling % failed: %')
+        -- Value probe errors are now withheld for every relationship of a table with a PII column.
+        OR EXISTS (SELECT 1 FROM relationship WHERE evidence LIKE '%value probe failed:%')
+        OR EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'relationship' AND detail LIKE '%value probe failed:%'));
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_profiling', 1);
 """
 
 JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec"}
