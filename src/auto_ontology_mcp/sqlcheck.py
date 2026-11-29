@@ -858,7 +858,7 @@ def pii_tables(tables: list[dict[str, Any]], pii: set[Any]) -> set[Any]:
 
 def inherited_pii(
     tables: list[dict[str, Any]], columns: list[dict[str, Any]], own: set[Any], excluded: Iterable[Any] = (),
-    outside: Callable[[str, str, str], bool] | None = None,
+    outside: Callable[[str, str, str], bool | None] | None = None,
 ) -> dict[Any, list[str]]:
     """The view columns that hand out PII, by column id, each with the tagged columns its values come from.
 
@@ -870,7 +870,8 @@ def inherited_pii(
     *outside* tells whether a (schema, table, column) the catalog lacks holds PII, from its name
     alone: a column of a table outside the catalog, or one a cataloged table has gained since it was
     read. Without it such a source is untraced, as is a column of a cataloged table it does not tag.
-    A column a cataloged view has gained is followed through that view's lineage.
+    A column a cataloged view has gained is judged by its name too: True is the source, False (a
+    pattern keeps it untagged) hands out nothing, and None follows the view's lineage.
     """
     # A value that is not what the scan wrote reads as unknown.
     tables = [{**t, "view_sources": t["view_sources"] if isinstance(t.get("view_sources"), list) else None} for t in tables]
@@ -908,6 +909,11 @@ def inherited_pii(
                     found.add(".".join(part for part in (place, t["name"], name) if part))
                 else:
                     told = False
+                continue
+            decision = None if outside is None else outside(place, t["name"], name)
+            if decision is not None:
+                if decision:
+                    found.add(".".join(part for part in (place, t["name"], name) if part))
                 continue
             lineage = t.get("view_lineage")
             refs = next(
