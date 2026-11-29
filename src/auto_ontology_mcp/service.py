@@ -8,6 +8,7 @@ from __future__ import annotations
 import difflib
 import json
 import logging
+import re
 import time
 from collections import defaultdict
 from typing import Any
@@ -22,6 +23,7 @@ from .datasources import (
     Connections,
     builtin_columns,
     builtin_sources,
+    error_kind,
     mask_url,
     normalize_url,
     short_error,
@@ -46,6 +48,7 @@ from .sqlcheck import (
     mask_pii_code,
     mask_pii_literals,
     pii_outputs,
+    pii_reads,
     mask_pii_markdown,
     mask_text,
     normalize_sql,
@@ -54,6 +57,8 @@ from .store import Store, new_id, now
 from .validation import Validator, limited, qtable
 
 logger = logging.getLogger(__name__)
+# A logged error already withheld: "[pii]", or the error's kind and code before it.
+_WITHHELD_ERROR = re.compile(r"(?:\w+(?: \([\w-]+\))?: )?\[pii\]")
 
 # A search that finds nothing by its own words is remembered this long (seconds) so the next
 # search, usually the model's translation, can offer to save it as a synonym.
@@ -230,14 +235,15 @@ class OntologyService:
         return len(changed)
 
     def _mask_stored_queries(self) -> None:
-        """Mask PII literals in the SQL and prose stored before their columns were tagged.
+        """Mask PII literals in the SQL and prose stored before their columns were tagged, and
+        withhold the stored database errors of the queries that read those columns.
 
         Runs only while the store's mark says a column was tagged since the last pass.
         """
         mark = self.store.scalar("SELECT value FROM meta WHERE key = 'mask_pending'")
         if not mark:
             return
-        logged = examples = attributes = terms = 0
+        logged = examples = attributes = terms = errors = 0
         failed = False
         for ds in self.store.datasources():
             try:
@@ -249,12 +255,22 @@ class OntologyService:
                     for table, rows, extra in (("query_log", log_rows, "error"), ("example_query", example_rows, "note")):
                         for row in rows:
                             masked = mask_pii_literals(row["sql"], columns, dialect)
-                            if not masked.values and masked.sql == row["sql"]:
+                            rewritten = bool(masked.values) or masked.sql != row["sql"]
+                            values = {}
+                            if rewritten:
+                                values = {"sql": masked.sql}
+                                values.update({k: mask_text(row[k], masked.values) for k in ("question", extra)})
+                            # The message is all that is left of an old error, so its kind is unknown: all of it goes.
+                            error = row.get("error")
+                            if error and not _WITHHELD_ERROR.fullmatch(error) and pii_reads(row["sql"], columns, dialect):
+                                values["error"] = "[pii]"
+                                errors += 1
+                            if not values:
                                 continue
-                            values = {"sql": masked.sql}
-                            values.update({k: mask_text(row[k], masked.values) for k in ("question", extra)})
                             self.store.update(table, row["id"], values, con)
                             changed += 1
+                            if not rewritten:
+                                continue
                             if table == "query_log":
                                 logged += 1
                                 continue
@@ -285,6 +301,8 @@ class OntologyService:
                 con.execute("UPDATE meta SET value = 0 WHERE key = 'mask_pending' AND value = ?", (mark,))
         if logged or examples:
             logger.info("Masked PII values in %d logged and %d example queries", logged, examples)
+        if errors:
+            logger.info("Withheld the stored database errors of %d queries", errors)
         if attributes or terms:
             logger.info("Masked PII values in %d SQL attributes and %d Terms", attributes, terms)
 
@@ -2287,7 +2305,12 @@ class OntologyService:
             result = self.connections.run_readonly(ds, first_statement(sql.strip(), dialect), max_rows=cap)
         except Exception as exc:  # noqa: BLE001
             err = short_error(exc)
-            self.store.insert("query_log", {"id": qid, "datasource_id": ds["id"], "question": logged_question, "sql": masked.sql, "status": "error", "error": mask_text(err, masked.values), "executed_at": now()})
+            # A database can quote a column's value in its message (a failed cast, a bad JSON path).
+            read = pii_reads(sql, self._query_columns(ds), dialect)
+            if read:
+                logger.info("Withheld the database error of the logged query %s: it reads %s", qid, ", ".join(read))
+            logged_error = f"{error_kind(exc)}: [pii]" if read else mask_text(err, masked.values)
+            self.store.insert("query_log", {"id": qid, "datasource_id": ds["id"], "question": logged_question, "sql": masked.sql, "status": "error", "error": logged_error, "executed_at": now()})
             raise OntologyError(f"The database returned an error: {err}. Call validate_sql for details.") from exc
         terms_used = [t["term"] for t in static["grounding"].get("terms", [])]
         self.store.insert(

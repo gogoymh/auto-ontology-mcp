@@ -786,6 +786,37 @@ def mask_pii_literals(
     return MaskedSql(out.sql(dialect=dialect, comments=False, pretty=pretty), sorted(used), values)
 
 
+def pii_reads(sql: str, columns: list[dict[str, Any]], dialect: str | None) -> list[str]:
+    """The PII columns whose values the database touches to run *sql*, so its error can quote them.
+
+    When *sql* cannot be resolved, every PII column counts if it names one of them, or takes
+    a star from their table.
+    """
+    pii = [c for c in columns if c.get("pii")]
+    if not pii:
+        return []
+    labels = sorted({f"{c['table_name']}.{c['name']}" for c in pii})
+    if sql == UNREADABLE_SQL:
+        return labels
+
+    def names(key: str) -> bool:
+        return any(re.search(rf"(?<![^\W_]){re.escape(str(c[key]))}(?![^\W_])", sql, re.IGNORECASE) for c in pii)
+
+    star = "*" in re.sub(r"(?i)\bcount\s*\(\s*\*\s*\)", "", sql)
+    unresolved = labels if names("name") or (star and names("table_name")) else []
+    try:
+        analysis = analyze(parse_one(sql, dialect), columns, dialect)
+        if not analysis.qualified:
+            return unresolved
+        # A star left unexpanded, or a whole row (users::text), can hold any column.
+        if any(isinstance(n, (exp.Star, exp.TableColumn)) and not n.find_ancestor(exp.Count) for n in analysis.tree.walk()):
+            return labels
+        sources = _pii_lineage(analysis.tree, columns, lambda p: p.find_all(exp.Column))
+        return sorted(set().union(*(sources(c) for c in analysis.tree.find_all(exp.Column))))
+    except Exception:  # noqa: BLE001
+        return unresolved
+
+
 def mask_pii_code(
     code: str, columns: list[dict[str, Any]], dialect: str | None, table: tuple[str | None, str] | None = None
 ) -> MaskedSql:

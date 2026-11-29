@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import decimal
+import re
 import threading
 import uuid
 from dataclasses import dataclass
@@ -346,6 +347,24 @@ def _short_error(exc: BaseException) -> str:
 
 
 short_error = _short_error
+
+
+_ERROR_CODE = re.compile(r"[0-9A-Z]{5}|[0-9]{1,6}|[A-Z]{2,4}-[0-9]{3,5}")
+
+
+def error_kind(exc: BaseException) -> str:
+    """The class of a database error and its code, without the message, which can quote a value."""
+    orig = getattr(exc, "orig", None) or exc
+    first = orig.args[0] if orig.args else None
+    # psycopg 3 and Snowflake; psycopg2; python-oracledb; PyMySQL.
+    codes = (
+        getattr(orig, "sqlstate", None),
+        getattr(orig, "pgcode", None),
+        getattr(first, "full_code", None),
+        first if type(first) is int else None,
+    )
+    code = next((str(c) for c in codes if c is not None and _ERROR_CODE.fullmatch(str(c))), None)
+    return f"{type(orig).__name__} ({code})" if code else type(orig).__name__
 
 
 def quote_ident(name: str) -> str:
