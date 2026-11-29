@@ -17,11 +17,13 @@ from pathlib import Path
 import pytest
 
 from auto_ontology_mcp import catalog
+from auto_ontology_mcp import store as store_module
 from auto_ontology_mcp.catalog import PiiPatterns
 from auto_ontology_mcp.profiling import pii_column_names, pii_name_rule
 from auto_ontology_mcp.service import OntologyError, OntologyService
 
 CANARY = "pii-canary-7f3a9c"
+SCRUBBED = "Scrubbed deleted values from the store files"
 
 
 @pytest.fixture()
@@ -398,3 +400,116 @@ def test_validate_does_not_probe_pii_literals(settings, people_db):
     # The same check still runs on a column that is not PII.
     plain = svc.validate_sql("SELECT id FROM users WHERE status = 'Closed'")
     assert any("'closed'" in w for w in plain["warnings"]), plain["warnings"]
+
+
+# ------------------------------------------------------------------ deleted values leave the store files
+
+
+def store_bytes(settings) -> bytes:
+    """The store as it sits on disk: free pages and the WAL included, which a query never shows."""
+    paths = [settings.store_path.with_name(settings.store_path.name + suffix) for suffix in ("", "-wal")]
+    return b"".join(p.read_bytes() for p in paths if p.exists())
+
+
+@pytest.fixture()
+def hold_wal(settings):
+    """Another open connection keeps the WAL file from being deleted when the server's close, so it is checked too."""
+    held: list[sqlite3.Connection] = []
+
+    def hold() -> None:
+        con = sqlite3.connect(settings.store_path)
+        con.execute("SELECT COUNT(*) FROM meta").fetchone()
+        held.append(con)
+
+    yield hold
+    for con in held:
+        con.close()
+
+
+def assert_scrubbed(settings) -> None:
+    assert settings.store_path.with_name(settings.store_path.name + "-wal").exists()
+    assert CANARY.encode() not in store_bytes(settings)
+
+
+def test_tagging_scrubs_store_files(settings, unnamed_db, hold_wal):
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{unnamed_db}")
+    assert CANARY.encode() in store_bytes(settings)
+    svc.scan_datasource("people", profile=False, pii_columns=["login", "desk"])
+    assert_scrubbed(settings)
+    assert column(svc, "status")["sample_values"]
+
+
+def test_startup_tagging_scrubs_store_files(settings, people_db, monkeypatch, hold_wal, caplog):
+    scanned_without_name_rules(settings, people_db, monkeypatch)
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+    caplog.set_level(logging.INFO, logger=store_module.logger.name)
+    svc = new_service(settings)
+    assert_scrubbed(settings)
+    assert column(svc, "status")["sample_values"]
+    assert SCRUBBED in caplog.messages
+
+
+def test_startup_scrubs_legacy_store_once(settings, people_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: profiles cleared, their bytes still in the file, no scrub mark.
+    with monkeypatch.context() as m:
+        m.setattr(store_module.Store, "scrub", lambda self: False)
+        new_service(settings).add_datasource("people", f"sqlite:///{people_db}")
+    con = sqlite3.connect(settings.store_path)
+    con.execute("UPDATE catalog_column SET pii = 0, sample_values = 'x' || ? WHERE name = 'email'", (CANARY * 200,))
+    con.commit()
+    con.execute("UPDATE catalog_column SET sample_values = NULL, min_value = NULL, max_value = NULL")
+    con.execute("DELETE FROM meta WHERE key = 'scrub_pending'")
+    con.commit()
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO, logger=store_module.logger.name)
+    new_service(settings)
+    assert_scrubbed(settings)
+    assert caplog.messages.count(SCRUBBED) == 1
+    caplog.clear()
+    new_service(settings)
+    assert SCRUBBED not in caplog.messages
+
+
+def test_new_store_is_not_scrubbed(settings, caplog):
+    caplog.set_level(logging.INFO, logger=store_module.logger.name)
+    new_service(settings)
+    new_service(settings)
+    assert SCRUBBED not in caplog.messages
+
+
+def test_busy_store_is_scrubbed_at_next_start(settings, unnamed_db, caplog):
+    svc = new_service(settings)
+    svc.add_datasource("people", f"sqlite:///{unnamed_db}")
+    svc.store.busy_timeout_s = 0.05
+    reader = sqlite3.connect(settings.store_path)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM meta").fetchone()  # a read held open keeps the WAL from being emptied
+    try:
+        svc.scan_datasource("people", profile=False, pii_columns=["login", "desk"])
+    finally:
+        reader.close()
+    assert "will retry" in caplog.text
+    caplog.set_level(logging.INFO, logger=store_module.logger.name)
+    new_service(settings)
+    assert SCRUBBED in caplog.messages
+    assert CANARY.encode() not in store_bytes(settings)
+
+
+def test_unreadable_tags_scrub_store_files(settings, unnamed_db, monkeypatch, hold_wal):
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{unnamed_db}")
+    assert CANARY.encode() in store_bytes(settings)
+
+    def unreadable(columns):
+        raise LookupError("tag store unavailable")
+
+    monkeypatch.setattr(catalog, "pii_column_names", unreadable)
+    svc.scan_datasource("people", tables=["users"])
+    assert_scrubbed(settings)

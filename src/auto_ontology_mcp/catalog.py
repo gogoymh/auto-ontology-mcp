@@ -164,6 +164,7 @@ class _Probe:
     row_count: Any
     warnings: list[str]
     ok: bool
+    withheld: bool = False  # the PII tags were unreadable, so the stored profiles are to be deleted
 
 
 def _qualified_label(c: dict[str, Any]) -> str:
@@ -340,6 +341,8 @@ class Scanner:
                 if probe.ok:
                     self._commit_probe(table, probe)
                     profiled += 1
+        # After the profiles, so one rewrite covers both the new tags and unreadable ones.
+        self.store.scrub()
 
         inferred_summary: dict[str, Any] = {}
         if infer:
@@ -513,6 +516,8 @@ class Scanner:
                 if pii and _holds_values(c):
                     self.store.update("catalog_column", c["id"], _stored_empty_profile(), con)
                     cleared += 1
+            if cleared:
+                self.store.mark_scrub(con)
         if tagged or untagged or cleared:
             logger.info(
                 "PII tags on %s: %d tagged, %d untagged, %d value profiles cleared",
@@ -535,6 +540,7 @@ class Scanner:
         if not probe.ok:
             return False
         self._commit_probe(table, probe)
+        self.store.scrub()
         return True
 
     def _probe_all(self, ds: dict[str, Any], tables: list[dict[str, Any]], workers: int) -> list[tuple[dict[str, Any], _Probe]]:
@@ -573,6 +579,7 @@ class Scanner:
                 table.get("row_count"),
                 [f"Could not read the PII tags of {table['name']}: its values were not sampled and stored profiles were cleared"],
                 True,
+                withheld=True,
             )
         qualified = self._qualify(table)
         dialect = sqlglot_dialect(ds.get("dialect"))
@@ -622,6 +629,8 @@ class Scanner:
         """Write one table's profile. Serial, in table order, in one transaction."""
         by_name = {c["name"]: c for c in self.store.columns(table["id"])}
         with self.store.tx() as con:
+            if probe.withheld and any(_holds_values(c) for c in by_name.values()):
+                self.store.mark_scrub(con)
             for name, s in probe.stats.items():
                 col = by_name.get(name)
                 if not col:
