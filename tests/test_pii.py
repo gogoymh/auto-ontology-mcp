@@ -13,6 +13,7 @@ import logging
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,9 +21,10 @@ from auto_ontology_mcp import catalog
 from auto_ontology_mcp import service as service_module
 from auto_ontology_mcp import store as store_module
 from auto_ontology_mcp.catalog import PiiPatterns
+from auto_ontology_mcp.datasources import error_kind
 from auto_ontology_mcp.profiling import pii_column_names, pii_name_rule
 from auto_ontology_mcp.service import OntologyError, OntologyService
-from auto_ontology_mcp.sqlcheck import MaskedSql, pii_outputs
+from auto_ontology_mcp.sqlcheck import MaskedSql, pii_outputs, pii_reads
 
 CANARY = "pii-canary-7f3a9c"
 SCRUBBED = "Scrubbed deleted values from the store files"
@@ -683,6 +685,142 @@ def test_startup_masks_legacy_queries_once(settings, unnamed_db, monkeypatch, ho
     caplog.clear()
     new_service(settings)
     assert message not in caplog.messages
+
+
+# SQLite puts the value it could not read into the message: bad JSON path: '<value>'.
+FAILS_ON_EMAIL = "SELECT json_extract('{}', email) FROM users"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        FAILS_ON_EMAIL,
+        "WITH t AS (SELECT email AS e FROM users) SELECT json_extract('{}', e) FROM t",
+        "SELECT json_extract('{}', v) FROM (SELECT * FROM (SELECT LOWER(email) AS v FROM users) AS a) AS b",
+        "SELECT id FROM users WHERE json_extract('{}', email) IS NULL",
+    ],
+)
+def test_error_message_of_pii_query_is_withheld(settings, people_db, sql):
+    svc = people(settings, people_db)
+    with pytest.raises(OntologyError) as raised:
+        svc.run_sql(sql)
+    assert CANARY in str(raised.value)  # the caller still hears what the database said
+    [row] = logged(svc)
+    assert row["error"] == "OperationalError: [pii]"
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "postgres", "duckdb", "mysql", "tsql", "oracle", "snowflake", "bigquery"])
+def test_error_message_of_pii_query_is_withheld_in_dialects(dialect):
+    columns = [
+        {"table_name": "users", "name": n, "schema_name": None, "data_type": "TEXT", "pii": n == "email"}
+        for n in ("email", "status")
+    ]
+    for sql in (
+        "SELECT CAST(email AS INT) FROM users",
+        "SELECT * FROM users",
+        "SELECT * , stauts FROM users",
+        "SELECT CAST(u.email AS INT) FROM users AS u WHERE stauts = 1",
+        "SELECT ((( email FROM users",
+    ):
+        assert pii_reads(sql, columns, dialect) == ["users.email"], sql
+    for sql in ("SELECT CAST(status AS INT) FROM users", "SELECT COUNT(*), stauts FROM users"):
+        assert pii_reads(sql, columns, dialect) == [], sql
+    if dialect == "postgres":
+        assert pii_reads("SELECT CAST(users AS INT) FROM users", columns, dialect) == ["users.email"]
+        assert pii_reads("SELECT CAST(u AS TEXT) FROM users AS u", columns, dialect) == ["users.email"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT json_extract('{}', status) FROM users",
+        "SELECT json_extract('{}', status), COUNT(*) FROM users",
+        "SELECT stauts FROM users",
+    ],
+)
+def test_error_message_without_pii_is_kept(settings, people_db, sql):
+    svc = people(settings, people_db)
+    with pytest.raises(OntologyError) as raised:
+        svc.run_sql(sql)
+    [row] = logged(svc)
+    assert row["error"] and row["error"] != "OperationalError: [pii]"
+    assert row["error"] in str(raised.value)
+
+
+def fail_on_login(svc: OntologyService) -> None:
+    for sql in (
+        "SELECT json_extract('{}', login) FROM users",
+        "SELECT json_extract('{}', status) FROM users",
+    ):
+        with pytest.raises(OntologyError):
+            svc.run_sql(sql)
+
+
+def assert_errors_withheld(svc: OntologyService, settings) -> None:
+    pii, plain = logged(svc)
+    assert pii["error"] == "[pii]"
+    assert "open" in plain["error"]  # the error of a query that reads no PII stays
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+def test_startup_withholds_legacy_error_messages(settings, unnamed_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: the column tagged, the message as written, no mark of this pass.
+    svc = people(settings, unnamed_db, pii_columns=("login", "desk"))
+    with monkeypatch.context() as m:
+        m.setattr(service_module, "pii_reads", lambda *args: [])
+        fail_on_login(svc)
+    con = sqlite3.connect(settings.store_path)
+    con.execute("DELETE FROM meta WHERE key = 'mask_error'")
+    con.commit()
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO, logger=service_module.logger.name)
+    svc = new_service(settings)
+    assert_errors_withheld(svc, settings)
+    message = "Withheld the stored database errors of 1 queries"
+    assert caplog.messages.count(message) == 1
+    caplog.clear()
+    new_service(settings)
+    assert message not in caplog.messages
+
+
+@pytest.mark.parametrize("at", ["scan", "startup"])
+def test_tagging_withholds_stored_error_messages(settings, unnamed_db, hold_wal, at):
+    svc = people(settings, unnamed_db)
+    hold_wal()
+    fail_on_login(svc)
+    assert CANARY in logged(svc)[0]["error"]
+    if at == "scan":
+        svc.scan_datasource("people", profile=False, pii_columns=["login", "desk"])
+    else:
+        svc = new_service(settings, pii_columns=("login", "desk"))
+    assert_errors_withheld(svc, settings)
+
+
+def db_error(name: str, *args, **attrs) -> Exception:
+    exc = type(name, (Exception,), attrs)(*args)
+    wrapper = Exception(f"wrapped {CANARY}")
+    wrapper.orig = exc  # as SQLAlchemy keeps the driver's error
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    "error, kind",
+    [
+        (db_error("InvalidTextRepresentation", CANARY, sqlstate="22P02"), "InvalidTextRepresentation (22P02)"),
+        (db_error("DataError", CANARY, pgcode="22P02"), "DataError (22P02)"),
+        (db_error("OperationalError", 1292, f"Truncated incorrect value: '{CANARY}'"), "OperationalError (1292)"),
+        (db_error("DatabaseError", SimpleNamespace(full_code="ORA-01722")), "DatabaseError (ORA-01722)"),
+        (db_error("OperationalError", f"bad JSON path: '{CANARY}'"), "OperationalError"),
+        (db_error("Error", CANARY, sqlstate=CANARY), "Error"),
+        (ValueError(CANARY), "ValueError"),
+    ],
+)
+def test_error_kind_keeps_the_code(error, kind):
+    assert error_kind(error) == kind
 
 
 # ------------------------------------------------------------------ SQL attributes and concept bodies

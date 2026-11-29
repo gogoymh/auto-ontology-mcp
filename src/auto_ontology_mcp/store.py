@@ -234,6 +234,11 @@ UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
     AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_measure')
     AND EXISTS (SELECT 1 FROM sql_attribute);
 INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_measure', 1);
+-- Likewise for database error messages, which can quote the values a query read.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_error')
+    AND EXISTS (SELECT 1 FROM query_log WHERE error IS NOT NULL);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_error', 1);
 """
 
 JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec"}
