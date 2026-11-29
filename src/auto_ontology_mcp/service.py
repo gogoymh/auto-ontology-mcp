@@ -22,6 +22,7 @@ from .datasources import (
     Connections,
     builtin_columns,
     builtin_sources,
+    builtin_tables,
     WITHHELD_ERROR,
     error_kind,
     mask_url,
@@ -2261,8 +2262,7 @@ class OntologyService:
 
     def _query_tables(self, ds: dict[str, Any]) -> list[dict[str, Any]]:
         """Every table and view a query on *ds* can read."""
-        builtin = [{"id": None, "schema_name": "", "name": name} for _, name in builtin_sources(ds.get("dialect"))]
-        return self.store.tables(ds["id"]) + builtin
+        return self.store.tables(ds["id"]) + builtin_tables(ds.get("dialect"))
 
     def _validator(self, ds: dict[str, Any]) -> Validator:
         return Validator(

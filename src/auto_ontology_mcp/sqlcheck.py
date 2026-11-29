@@ -817,6 +817,45 @@ def view_sources(definition: str | None, dialect: str | None) -> list[tuple[str,
         return None
 
 
+def _by_name(tables: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    found: dict[str, list[dict[str, Any]]] = {}
+    for t in tables:
+        found.setdefault(t["name"].casefold(), []).append(t)
+    return found
+
+
+def _pii_refs(refs: Iterable[tuple[str, str]], by_name: dict[str, list[dict[str, Any]]], tainted: set[Any]) -> list[str]:
+    """Those of *refs* that name a *tainted* table, or nothing in the catalog."""
+    found = set()
+    for db, name in refs:
+        hits = [
+            t for t in by_name.get(name.casefold(), [])
+            if not db or not t.get("schema_name") or t["schema_name"].casefold() == db.casefold()
+        ]
+        if not hits or any(t["id"] in tainted for t in hits):
+            found.add(f"{db}.{name}" if db else name)
+    return sorted(found)
+
+
+def pii_tables(tables: list[dict[str, Any]], pii: set[Any]) -> set[Any]:
+    """The ids of the *tables* whose rows can hold PII: those in *pii* (they have a tagged column) and
+    the views over them. A view that cannot be traced counts too: one whose sources are unknown, or
+    name something no longer in the catalog.
+    """
+    by_name = _by_name(tables)
+    tainted = {t["id"] for t in tables if t["id"] in pii}
+    # Views of views: until no more turn out to read PII.
+    views = [t for t in tables if t.get("table_type") == "view"]
+    while True:
+        more = {
+            v["id"] for v in views
+            if v["id"] not in tainted and (v.get("view_sources") is None or _pii_refs(v["view_sources"], by_name, tainted))
+        }
+        if not more:
+            return tainted
+        tainted |= more
+
+
 def pii_reads(sql: str, tables: list[dict[str, Any]], columns: list[dict[str, Any]], dialect: str | None) -> list[str]:
     """What *sql* reads that can put PII into its database error.
 
@@ -828,37 +867,11 @@ def pii_reads(sql: str, tables: list[dict[str, Any]], columns: list[dict[str, An
     pii = {c.get("table_id") for c in columns if c.get("pii")}
     if not pii:
         return []
-    by_name: dict[str, list[dict[str, Any]]] = {}
-    for t in tables:
-        by_name.setdefault(t["name"].casefold(), []).append(t)
-    tainted = {t["id"] for t in tables if t["id"] in pii}
-
-    def risky(refs: Iterable[tuple[str, str]]) -> list[str]:
-        found = set()
-        for db, name in refs:
-            hits = [
-                t for t in by_name.get(name.casefold(), [])
-                if not db or not t.get("schema_name") or t["schema_name"].casefold() == db.casefold()
-            ]
-            if not hits or any(t["id"] in tainted for t in hits):
-                found.add(f"{db}.{name}" if db else name)
-        return sorted(found)
-
-    # Views of views: until no more turn out to read PII.
-    views = [t for t in tables if t.get("table_type") == "view"]
-    while True:
-        more = {
-            v["id"] for v in views
-            if v["id"] not in tainted and (v.get("view_sources") is None or risky(v["view_sources"]))
-        }
-        if not more:
-            break
-        tainted |= more
     try:
         refs = _table_refs(parse_one(sql, dialect))
     except Exception:  # noqa: BLE001
         return ["unreadable SQL"]
-    return risky(refs)
+    return _pii_refs(refs, _by_name(tables), pii_tables(tables, pii))
 
 
 def mask_pii_code(
