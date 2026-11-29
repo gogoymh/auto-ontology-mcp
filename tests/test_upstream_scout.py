@@ -115,6 +115,12 @@ def test_classify_follows_notice():
     assert len(state["reviewed"]) == 40
 
 
+def test_pii_rules_ported():
+    assert scout.classify("auto_ontology/pii_detection/rules.py") == ("ported", ["profiling.py"])
+    assert scout.classify("auto_ontology/pii_detection/tests/test_detector.py") == ("related", ["profiling.py"])
+    assert "pii_detection/rules.py" in (ROOT / "NOTICE").read_text()
+
+
 def test_state_records_synced_commit_per_ported_path():
     state = json.loads((ROOT / "scripts" / "upstream_state.json").read_text())
     ported = state["ported"]

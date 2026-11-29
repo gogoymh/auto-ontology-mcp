@@ -60,6 +60,12 @@
       ],
       "synced": "086b25ec1dbaa8f5911fb746f691d113654b650c"
     },
+    "auto_ontology/pii_detection/rules.py": {
+      "local": [
+        "profiling.py"
+      ],
+      "synced": "086b25ec1dbaa8f5911fb746f691d113654b650c"
+    },
     "auto_ontology/retrieval/text_to_sql/db_probe/": {
       "local": [
         "validation.py",

@@ -356,7 +356,7 @@ class OntologyService:
             ds = {**ds, "pii_columns": merged}
         table_filter, filter_source = self._table_filter(ds, tables)
         summary = self.scanner.scan(
-            ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds)
+            ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds), auto_pii=True
         )
         if table_filter is not None:
             summary["table_filter_source"] = filter_source

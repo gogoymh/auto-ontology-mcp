@@ -37,7 +37,9 @@ PII_ARG = (
     "Columns whose values are personal data, as case-insensitive globs: 'email' (that column in every table), "
     "'users.phone', 'hr.staff.*'; '!users.nickname' removes a tag. Tagged columns are never sampled or stored, and "
     "lookup_values and validate_sql do not return their values. Saved with the datasource and added to "
-    "AUTO_ONTOLOGY_PII_COLUMNS; a tag stays until a '!' pattern removes it."
+    "AUTO_ONTOLOGY_PII_COLUMNS; a tag stays until a '!' pattern removes it. A scan also tags columns whose name "
+    "states personal data (email, phone, ssn, date_of_birth, card_number, password, ...) and lists them in "
+    "pii_auto_tagged; '!' turns that off for a column."
 )
 
 DatasourceArg = Annotated[

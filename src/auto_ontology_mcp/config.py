@@ -113,7 +113,8 @@ class Settings:
     pii_columns: tuple[str, ...] = ()
     """Columns tagged PII on every datasource (AUTO_ONTOLOGY_PII_COLUMNS, comma-separated globs such as
     ``email,users.phone,hr.staff.*``; ``!pattern`` removes a tag). Their values are never sampled,
-    stored or returned by the server's own probes."""
+    stored or returned by the server's own probes. Scans also tag columns by name
+    (``profiling.pii_name_rule``); ``!pattern`` turns that off too."""
 
     toolsets: frozenset[str] = frozenset({"answer", "model", "knowledge", "share"})
     """Tool groups to expose (AUTO_ONTOLOGY_TOOLSETS, comma-separated; default all). A client that only

@@ -28,7 +28,13 @@ from .datasources import (
     short_error,
     sqlglot_dialect,
 )
-from .profiling import EMPTY_PROFILE, LOW_CARDINALITY_MAX, pii_column_names, profile_rows
+from .profiling import (
+    EMPTY_PROFILE,
+    LOW_CARDINALITY_MAX,
+    pii_column_names,
+    pii_name_rule,
+    profile_rows,
+)
 from .sqlcheck import transpile
 from .store import Store, new_id, now
 
@@ -114,7 +120,8 @@ class PiiPatterns:
     Case-insensitive globs like :class:`TableFilter`, matched by how many dots a pattern has:
     ``email`` matches a column name in any table, ``users.*`` a table's columns and
     ``hr.staff.ssn`` a schema-qualified column. ``!pattern`` removes the tag. A column no pattern
-    names keeps the tag it has, so a client without the patterns never lifts one.
+    names keeps the tag it has, so a client without the patterns never lifts one; a scan also
+    tags the columns :func:`~.profiling.pii_name_rule` names.
     """
 
     include: tuple[str, ...] = ()
@@ -198,10 +205,12 @@ class Scanner:
         tables: TableFilter | None = None,
         workers: int | None = None,
         pii: PiiPatterns | None = None,
+        auto_pii: bool = False,
     ) -> dict[str, Any]:
         """Read the schema. With *tables*, only matching tables and views are read; tables
         scanned earlier that fall outside the filter stay in the catalog untouched. *workers*
-        reads and profiles that many tables at once; the result does not depend on it."""
+        reads and profiles that many tables at once; the result does not depend on it.
+        *auto_pii* tags columns by their names as well as by *pii*."""
         workers = max(1, workers or self.workers)
         engine = self.connections.engine(ds)
         backend = engine.dialect.name
@@ -319,7 +328,7 @@ class Scanner:
         )
         self._sync_declared_fks(ds, extracted, table_ids, warnings)
         # Tags go on before anything is sampled, so a column named PII is never read.
-        pii_summary = self.tag_pii(ds, pii)
+        pii_summary = self.tag_pii(ds, pii, auto=auto_pii)
 
         profiled = 0
         if profile:
@@ -348,7 +357,7 @@ class Scanner:
             "tables": len(extracted),
             "columns": sum(len(t["columns"]) for t in extracted),
             "profiled_tables": profiled,
-            **({"pii_columns": pii_summary["pii_columns"]} if pii_summary["pii_columns"] else {}),
+            **{k: pii_summary[k] for k in ("pii_columns", "pii_auto_tagged") if pii_summary[k]},
             **({"table_filter": tables.patterns, "skipped_by_filter": skipped} if tables is not None else {}),
             **inferred_summary,
             "warnings": warnings[:30],
@@ -476,19 +485,24 @@ class Scanner:
                                 con,
                             )
 
-    def tag_pii(self, ds: dict[str, Any], patterns: PiiPatterns | None) -> dict[str, Any]:
+    def tag_pii(self, ds: dict[str, Any], patterns: PiiPatterns | None, *, auto: bool = False) -> dict[str, Any]:
         """Apply *patterns* to the catalog's PII tags and withhold the values of tagged columns.
 
         A column tagged after it was profiled keeps nothing profiling derived from its values:
         a stale ``is_unique`` would still make it a key candidate. Idempotent, and run with no
-        patterns it is the backfill for tags set before this pass existed.
+        patterns it is the backfill for tags set before this pass existed. With *auto*, a column
+        no pattern decides is also tagged when its name matches a rule.
         """
         tagged, untagged, cleared = [], [], 0
+        by_name: dict[str, str] = {}
         with self.store.tx() as con:
             for c in self.store.columns_for_datasource(ds["id"]):
                 label = f"{_qualified_label(c)}.{c['name']}"
                 decision = patterns.decide(c.get("schema_name"), c["table_name"], c["name"]) if patterns else None
-                pii = bool(c.get("pii")) if decision is None else decision
+                rule = pii_name_rule(c["name"]) if auto and decision is None else None
+                if rule:
+                    by_name[label] = rule
+                pii = (bool(c.get("pii")) or rule is not None) if decision is None else decision
                 if pii != bool(c.get("pii")):
                     self.store.update("catalog_column", c["id"], {"pii": pii}, con)
                     (tagged if pii else untagged).append(label)
@@ -500,10 +514,15 @@ class Scanner:
                 "PII tags on %s: %d tagged, %d untagged, %d value profiles cleared",
                 ds["name"], len(tagged), len(untagged), cleared,
             )
+        if by_name:
+            logger.info("PII tags on %s by column name: %s", ds["name"], by_name)
         pii_columns = sorted(
             f"{_qualified_label(c)}.{c['name']}" for c in self.store.columns_for_datasource(ds["id"]) if c.get("pii")
         )
-        return {"tagged": tagged, "untagged": untagged, "cleared": cleared, "pii_columns": pii_columns}
+        return {
+            "tagged": tagged, "untagged": untagged, "cleared": cleared, "pii_columns": pii_columns,
+            "pii_auto_tagged": dict(sorted(by_name.items())),
+        }
 
     def _profile_table(self, ds: dict[str, Any], table: dict[str, Any], warnings: list[str]) -> bool:
         """Profile one table in place (the knowledge store refreshes its catalog this way)."""
