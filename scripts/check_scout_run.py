@@ -12,7 +12,7 @@ Usage: check_scout_run.py {reviewed-check|scheduled|status} [--allow-unchanged]
 Environment overrides for hermetic tests:
   PQ_WORKFLOWS          workflows folder (default: ~/.preconquer/workflows/auto-ontology-mcp-6805a3ce)
   PQ_SCHEDULED          scheduled tasks file (default: ~/.preconquer/scheduled.json)
-  PQ_PROJECT            project path expected in scheduled.json
+  PQ_PROJECT            project path expected in scheduled.json (default: the main checkout)
   PQ_STATE              path to upstream_state.json (default: <repo>/scripts/upstream_state.json)
   PQ_BASELINE_REVIEWED  reviewed SHA before the first Monday run
 """
@@ -34,7 +34,6 @@ log = logging.getLogger("check_scout_run")
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WORKFLOWS = os.path.expanduser("~/.preconquer/workflows/auto-ontology-mcp-6805a3ce")
 DEFAULT_SCHEDULED = os.path.expanduser("~/.preconquer/scheduled.json")
-DEFAULT_PROJECT = "/Users/minhyeong/preconquer/projects/auto-ontology-mcp"
 BASELINE_REVIEWED = "c4495670947eb7b4616f0dd9900e5ced2a48ca1e"
 APPLE_EPOCH_OFFSET = 978307200
 KST = timezone(timedelta(hours=9))
@@ -52,6 +51,16 @@ GIT_ENV = {
 def fail(msg: str, code: int = 1) -> int:
     print(msg)
     return code
+
+
+def default_project() -> str:
+    """The main checkout's folder, which every worktree shares."""
+    common = subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=ROOT,
+        text=True,
+    )
+    return str(Path(common.strip()).parent)
 
 
 def workflows_dir() -> Path:
@@ -211,7 +220,7 @@ def reviewed_check(wf_dir: Path | None = None) -> int:
 
 def scheduled(sched_path: Path | None = None, project: str | None = None) -> int:
     path = sched_path or Path(os.environ.get("PQ_SCHEDULED", DEFAULT_SCHEDULED))
-    expected_project = project or os.environ.get("PQ_PROJECT", DEFAULT_PROJECT)
+    expected_project = project or os.environ.get("PQ_PROJECT") or default_project()
     if not path.exists():
         return fail(f"missing scheduled tasks file: {path}")
 
