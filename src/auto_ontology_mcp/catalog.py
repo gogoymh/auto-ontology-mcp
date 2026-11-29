@@ -15,7 +15,7 @@ import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import sqlalchemy as sa
 
@@ -41,7 +41,7 @@ from .profiling import (
     pii_name_rule,
     profile_rows,
 )
-from .sqlcheck import inherited_pii, pii_tables, transpile, view_lineage, view_sources
+from .sqlcheck import inherited_pii, pii_tables, traced_lineage, transpile, view_sources
 from .store import Store, new_id, now
 
 logger = logging.getLogger(__name__)
@@ -227,9 +227,10 @@ class Scanner:
         auto_pii: bool = False,
     ) -> dict[str, Any]:
         """Read the schema. With *tables*, only matching tables and views are read; tables
-        scanned earlier that fall outside the filter stay in the catalog untouched. *workers*
-        reads and profiles that many tables at once; the result does not depend on it.
-        *auto_pii* tags columns by their names as well as by *pii*."""
+        scanned earlier that fall outside the filter stay in the catalog untouched. Of what a
+        scanned view reads outside the catalog, only the column names and a view's definition are
+        read, to trace its columns. *workers* reads and profiles that many tables at once; the
+        result does not depend on it. *auto_pii* tags columns by their names as well as by *pii*."""
         workers = max(1, workers or self.workers)
         engine = self.connections.engine(ds)
         backend = engine.dialect.name
@@ -269,6 +270,10 @@ class Scanner:
             except Exception:  # noqa: BLE001
                 shadow = set()
         tasks: list[tuple[Any, Any, str]] = []
+        # Every table and view listed, by folded schema and name, as the inspector names it: a
+        # scanned view can read one the filter leaves out. Two names that differ only in case
+        # stay two, so neither is taken for the other.
+        listings: dict[str, dict[str, dict[Any, tuple[Any, Any, str]]]] = {}
         for schema in schema_list:
             try:
                 names = [(n, "table") for n in inspector.get_table_names(schema=schema)]
@@ -277,7 +282,9 @@ class Scanner:
                 warnings.append(f"Could not list tables in schema {schema!r}: {short_error(exc)}")
                 unlisted.add(native(schema) or "")
                 continue
+            listing = listings.setdefault((native(schema) or "").casefold(), {})
             for name, kind in names:
+                listing.setdefault(native(name).casefold(), {})[name] = (schema, name, kind)
                 if backend == "sqlite" and (name.startswith("sqlite_") or name in shadow):
                     continue
                 if tables is not None and not tables.matches(native(schema), native(name), login_schema):
@@ -336,6 +343,51 @@ class Scanner:
                 None,
             )
 
+        read_outside: dict[tuple[Any, Any], dict[str, Any] | None] = {}
+
+        def outside(db: str, name: str, view_schema: str) -> dict[str, Any] | None:
+            """The table or view outside the catalog that *db*.*name* is to a view in *view_schema*,
+            read as far as tracing needs: its column names and a view's definition, no row. None
+            when it is not listed, cannot be read, or is one of two the name could mean."""
+            # Unqualified, databases look in the schema of the view or in the login's.
+            places = (db,) if db else (view_schema, login_schema if view_schema else "")
+            hits: list[tuple[Any, Any, str]] = []
+            for key, place in {place.casefold(): place for place in places}.items():
+                if key not in listings:
+                    listing = listings[key] = {}
+                    try:
+                        for kind, names_of in (("table", inspector.get_table_names), ("view", inspector.get_view_names)):
+                            for n in names_of(schema=place or None):
+                                listing.setdefault(native(n).casefold(), {})[n] = (place or None, n, kind)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Could not list schema %r, which a scanned view reads: %s", place, error_kind(exc))
+                hits += listings[key].get(name.casefold(), {}).values()
+            if len(hits) != 1:
+                logger.info(
+                    "A scanned view reads %s, which is %s: its columns over it are withheld",
+                    f"{db}.{name}" if db else name, "ambiguous" if hits else "not listed",
+                )
+                return None
+            schema, raw, kind = hits[0]
+            if (schema, raw) not in read_outside:
+                record = None
+                try:
+                    definition = inspector.get_view_definition(raw, schema=schema) if kind == "view" else None
+                    record = {
+                        "schema": native(schema) or "", "name": native(raw), "kind": kind,
+                        "columns": [{"name": native(c["name"])} for c in inspector.get_columns(raw, schema=schema)],
+                        "view_definition": definition,
+                        "view_sources": view_sources(definition, sqlglot_dialect(backend)) if kind == "view" else None,
+                    }
+                    logger.info("Read the columns of %s %s.%s outside the catalog to trace a view over it", kind, schema or "", raw)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not read %s.%s, which a scanned view reads: %s; its columns over it are withheld",
+                        schema or "", raw, error_kind(exc),
+                    )
+                read_outside[schema, raw] = record
+            return read_outside[schema, raw]
+
         if workers > 1 and len(tasks) > 1:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scan") as pool:
                 read = list(pool.map(read_table, tasks))
@@ -356,7 +408,7 @@ class Scanner:
             ds, extracted, tables, unread=unread, unlisted=unlisted, login_schema=login_schema
         )
         self._sync_declared_fks(ds, extracted, table_ids, warnings)
-        self._trace_views(ds, extracted, table_ids, backend)
+        self._trace_views(ds, extracted, table_ids, backend, outside)
         # Tags go on before anything is sampled, so a column named PII is never read, nor a view
         # column that hands one out.
         pii_summary = self.tag_pii({**ds, "dialect": backend}, pii, auto=auto_pii)
@@ -474,12 +526,14 @@ class Scanner:
         return seen
 
     def _trace_views(
-        self, ds: dict[str, Any], extracted: list[dict[str, Any]], table_ids: dict[tuple[str, str], str], backend: str
+        self, ds: dict[str, Any], extracted: list[dict[str, Any]], table_ids: dict[tuple[str, str], str], backend: str,
+        outside: Callable[[str, str, str], dict[str, Any] | None],
     ) -> None:
-        """Store which columns feed each column of the views just read (see sqlcheck.view_lineage).
+        """Store which columns feed each column of the views just read (see sqlcheck.traced_lineage).
 
         After the catalog rows are written, since a view is read against the columns of what it
-        names. Only the lineage is kept: a definition can hold values in its literals.
+        names; *outside* reads what it names that the catalog lacks. Only the lineage is kept: a
+        definition can hold values in its literals.
         """
         views = [t for t in extracted if t["kind"] == "view"]
         if not views:
@@ -488,17 +542,12 @@ class Scanner:
         of_table: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for c in [*self.store.columns_for_datasource(ds["id"]), *builtin_columns(backend)]:
             of_table[c["table_name"].casefold()].append(c)
-        traced = 0
+        # Traced before the store is written to: reading a source outside the catalog is a round trip.
+        lineages = [traced_lineage(t, lambda name: of_table.get(name.casefold(), []), outside, dialect) for t in views]
         with self.store.tx() as con:
-            for t in views:
-                lineage = None
-                if t["view_sources"] is not None:
-                    # Only the columns of what the view names: the whole catalog would be mapped once a view.
-                    names = sorted({name.casefold() for _, name in t["view_sources"]})
-                    columns = [c for name in names for c in of_table.get(name, [])]
-                    lineage = view_lineage(t["view_definition"], columns, dialect, [c["name"] for c in t["columns"]])
-                traced += lineage is not None
+            for t, lineage in zip(views, lineages):
                 self.store.update("catalog_table", table_ids[t["schema"], t["name"]], {"view_lineage": lineage}, con)
+        traced = sum(lineage is not None for lineage in lineages)
         logger.info("Traced the column lineage of %d of %d views of %s", traced, len(views), ds["name"])
 
     def _column_index(self, ds: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:

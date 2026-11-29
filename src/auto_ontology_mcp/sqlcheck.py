@@ -1187,10 +1187,10 @@ def _pii_lineage(
 
 
 def _assumed_columns(query: exp.Expression, columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Catalog-shaped columns of the tables *query* reads that the catalog lacks (a table filter left
-    them out), as far as the query itself tells: those written with the table's name or alias, and the
-    bare ones of a SELECT that reads only that table. Raises LookupError where a star or a whole row
-    would need the table's other columns.
+    """Catalog-shaped columns of the tables *query* reads that *columns* lack (a table filter left
+    them out of the catalog and the scan could not read them either), as far as the query itself
+    tells: those written with the table's name or alias, and the bare ones of a SELECT that reads only
+    that table. Raises LookupError where a star or a whole row would need the table's other columns.
     """
     known = {((c.get("schema_name") or "").casefold(), c["table_name"].casefold()) for c in columns}
 
@@ -1269,6 +1269,67 @@ def view_lineage(
         return found
     except Exception:  # noqa: BLE001
         return None
+
+
+def traced_lineage(
+    view: dict[str, Any],
+    columns_of: Callable[[str], list[dict[str, Any]]],
+    outside: Callable[[str, str, str], dict[str, Any] | None],
+    dialect: str | None,
+    depth: int = 0,
+) -> dict[str, list[list[str]] | None] | None:
+    """view_lineage of *view*, a view as a scan reads it, traced through the views the catalog lacks.
+
+    *columns_of* gives the catalog's columns of the tables of a name. *outside* reads what a
+    (schema, name) the catalog lacks is, for a view in a schema: a record like *view*, or None where
+    that cannot be told. Its columns let a star over it be traced, and a view among them is followed
+    to what it reads in turn, so the lineage ends at tables and at what the catalog holds: a column
+    of such a view can hand out PII under a name that tells nothing. A column that comes through a
+    source that cannot be read or traced maps to None.
+    """
+    sources = view.get("view_sources")
+    if sources is None:
+        return None
+    names = [name.casefold() for _, name in sources]
+    # Only the columns of what the view names: the whole catalog would be mapped once a view.
+    columns = [c for name in sorted(set(names)) for c in columns_of(name)]
+    beyond: dict[str, dict[str, Any] | None] = {}
+    for db, name in sources:
+        if any(not db or not c.get("schema_name") or c["schema_name"].casefold() == db.casefold() for c in columns_of(name)):
+            continue
+        # The lineage does not tell two sources of one name apart, and a chain of views ends somewhere.
+        source = outside(db, name, view["schema"]) if names.count(name.casefold()) == 1 and depth < 8 else None
+        beyond[name.casefold()] = source
+        if source is not None:
+            columns += [
+                {"schema_name": source["schema"], "table_name": source["name"], "name": c["name"], "data_type": None}
+                for c in source["columns"]
+            ]
+    lineage = view_lineage(view.get("view_definition"), columns, dialect, [c["name"] for c in view["columns"]])
+    if lineage is None or not beyond:
+        return lineage
+    inner: dict[str, dict[str, list[list[str]] | None] | None] = {}
+    for column, refs in lineage.items():
+        found: set[tuple[str, str, str]] | None = set()
+        for db, table, name in refs or []:
+            key = table.casefold()
+            source = beyond.get(key)
+            if key not in beyond:
+                found.add((db, table, name))
+            elif source is None:
+                found = None
+            elif source["kind"] != "view":
+                found.add((source["schema"], source["name"], name))
+            else:
+                if key not in inner:
+                    inner[key] = traced_lineage(source, columns_of, outside, dialect, depth + 1)
+                deeper = next((v for k, v in (inner[key] or {}).items() if k.casefold() == name.casefold()), None)
+                found = None if deeper is None else found | {(d, t, n) for d, t, n in deeper}
+            if found is None:
+                break
+        if refs is not None:
+            lineage[column] = None if found is None else sorted(list(ref) for ref in found)
+    return lineage
 
 
 def _compared_literals(tree: exp.Expression, columns: list[dict[str, Any]]) -> tuple[set[int], set[str]]:

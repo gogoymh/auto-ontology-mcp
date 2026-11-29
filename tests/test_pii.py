@@ -26,7 +26,15 @@ from auto_ontology_mcp.datasources import error_kind
 from auto_ontology_mcp.inference import Candidate, probe_containment
 from auto_ontology_mcp.profiling import pii_column_names, pii_name_rule
 from auto_ontology_mcp.service import OntologyError, OntologyService
-from auto_ontology_mcp.sqlcheck import MaskedSql, inherited_pii, pii_outputs, pii_reads, view_lineage
+from auto_ontology_mcp.sqlcheck import (
+    MaskedSql,
+    inherited_pii,
+    pii_outputs,
+    pii_reads,
+    traced_lineage,
+    view_lineage,
+    view_sources,
+)
 
 CANARY = "pii-canary-7f3a9c"
 SCRUBBED = "Scrubbed deleted values from the store files"
@@ -1644,7 +1652,7 @@ def test_untraced_view_over_pii_is_not_sampled(settings, lineage_db, monkeypatch
         monkeypatch.setattr(sa.engine.reflection.Inspector, "get_view_definition", lambda *a, **k: None)
     else:
         # What they read is known; which column feeds which is not.
-        monkeypatch.setattr(catalog, "view_lineage", lambda *a, **k: None)
+        monkeypatch.setattr(catalog, "traced_lineage", lambda *a, **k: None)
     svc = new_service(settings)
     rec = Recorder(svc)
     svc.add_datasource("people", f"sqlite:///{lineage_db}", pii_columns=list(LINEAGE_PII))
@@ -1815,6 +1823,111 @@ def test_view_lineage_keeps_oracle_names():
     assert found == {"ID": [["", "USERS", "ID"]], "HANDLE": [["", "USERS", "LOGIN"]]}
 
 
+def trace(dialect, schema, cataloged, relations, definition, names):
+    """traced_lineage of a view in *schema* over the catalog *cataloged* and, outside it, *relations*:
+    {(schema, name): (columns, a view's definition)}, or None for one that cannot be read."""
+    columns = catalog_columns(cataloged)
+
+    def outside(db, name, view_schema):
+        hits = [
+            (key, found) for key, found in relations.items()
+            if key[1].casefold() == name.casefold() and (not db or key[0].casefold() == db.casefold())
+        ]
+        if len(hits) != 1 or hits[0][1] is None:
+            return None
+        (found_schema, found_name), (found_columns, inner) = hits[0]
+        return {
+            "schema": found_schema, "name": found_name, "kind": "view" if inner else "table",
+            "columns": [{"name": c} for c in found_columns],
+            "view_definition": inner, "view_sources": view_sources(inner, dialect) if inner else None,
+        }
+
+    view = {
+        "schema": schema, "name": "v", "kind": "view", "columns": [{"name": n} for n in names],
+        "view_definition": definition, "view_sources": view_sources(definition, dialect),
+    }
+    return traced_lineage(
+        view, lambda name: [c for c in columns if c["table_name"].casefold() == name.casefold()], outside, dialect
+    )
+
+
+# What a table filter left out of the catalog: tables, and views over users, over them and over each other.
+OUTSIDE = {
+    ("", "accounts"): (["id", "secret", "plan"], None),
+    ("", "states"): (["code", "label"], None),
+    ("", "contacts"): (["id", "handle", "status"], "SELECT id, login AS handle, status FROM users"),
+    ("", "holders"): (["nick", "plan"], "SELECT secret AS nick, plan FROM accounts"),
+    ("", "wide"): (["id", "secret", "plan"], "SELECT * FROM accounts"),
+    ("", "chain"): (["n2"], "SELECT nick AS n2 FROM holders"),
+    ("", "broken"): (["x"], "CREATE VIEW broken AS ((("),
+    ("", "opaque"): None,
+    ("", "loop"): (["x"], "SELECT x FROM loop"),
+}
+
+
+@pytest.mark.parametrize(
+    "definition,names,expected",
+    [
+        # Through a view to a table of the catalog, and through two views to a table outside it.
+        ("SELECT handle AS h, status FROM contacts", ["h", "status"],
+         {"h": [["", "users", "login"]], "status": [["", "users", "status"]]}),
+        ("SELECT HANDLE FROM Contacts", ["HANDLE"], {"HANDLE": [["", "users", "login"]]}),
+        ("SELECT n2 FROM chain", ["n2"], {"n2": [["", "accounts", "secret"]]}),
+        ("SELECT upper(nick) || plan AS both, 1 AS one, count(nick) AS n FROM holders", ["both", "one", "n"],
+         {"both": [["", "accounts", "plan"], ["", "accounts", "secret"]], "one": [], "n": []}),
+        ("SELECT handle FROM contacts UNION ALL SELECT nick FROM holders", ["handle"],
+         {"handle": [["", "accounts", "secret"], ["", "users", "login"]]}),
+        # With the columns of what is outside the catalog: a star, also over a star, and a bare name of two tables.
+        ("SELECT * FROM accounts", ["id", "secret", "plan"],
+         {"id": [["", "accounts", "id"]], "secret": [["", "accounts", "secret"]], "plan": [["", "accounts", "plan"]]}),
+        ("SELECT * FROM wide", ["id", "secret", "plan"],
+         {"id": [["", "accounts", "id"]], "secret": [["", "accounts", "secret"]], "plan": [["", "accounts", "plan"]]}),
+        ("SELECT secret, label FROM accounts, states", ["secret", "label"],
+         {"secret": [["", "accounts", "secret"]], "label": [["", "states", "label"]]}),
+        # Unknown, column by column: a source that cannot be read, a view whose definition cannot, one
+        # that never ends at a table, and a name that is not in the database.
+        ("SELECT c.handle, u.status, o.x FROM contacts c JOIN users u ON u.id = c.id JOIN opaque o ON o.id = u.id",
+         ["handle", "status", "x"], {"handle": [["", "users", "login"]], "status": [["", "users", "status"]], "x": None}),
+        ("SELECT x FROM broken", ["x"], {"x": None}),
+        ("SELECT x FROM loop", ["x"], {"x": None}),
+        ("SELECT missing FROM nowhere", ["missing"], {"missing": None}),
+        ("SELECT * FROM opaque", ["x"], None),
+    ],
+)
+def test_traced_lineage_through_views_outside_the_catalog(definition, names, expected):
+    cataloged = {("", "users"): ["id", "login", "status"]}
+    assert trace("sqlite", "", cataloged, OUTSIDE, definition, names) == expected
+
+
+@pytest.mark.parametrize(
+    "definition,names,expected",
+    [
+        # A source is named with the schema it was found in, whatever the definition leaves out.
+        ("SELECT secret FROM sales.accounts", ["secret"], {"secret": [["sales", "accounts", "secret"]]}),
+        ("SELECT secret FROM accounts", ["secret"], {"secret": [["sales", "accounts", "secret"]]}),
+        ("SELECT nick FROM sales.holders", ["nick"], {"nick": [["sales", "accounts", "secret"]]}),
+        # users of the catalog and sales.users outside it are not told apart: both are unknown.
+        ("SELECT a.secret, u.login FROM sales.users a JOIN users u ON u.id = a.id", ["secret", "login"],
+         {"secret": None, "login": None}),
+    ],
+)
+def test_traced_lineage_names_the_schema_of_a_source(definition, names, expected):
+    relations = {
+        ("sales", "accounts"): (["id", "secret"], None),
+        ("sales", "users"): (["id", "secret"], None),
+        ("sales", "holders"): (["nick"], "SELECT secret AS nick FROM sales.accounts"),
+    }
+    cataloged = {("public", "users"): ["id", "login", "status"]}
+    assert trace("postgres", "public", cataloged, relations, definition, names) == expected
+
+
+def test_traced_lineage_keeps_oracle_names():
+    relations = {("", "ACCOUNTS"): (["ID", "SECRET"], None), ("", "HOLDERS"): (["NICK"], "SELECT secret AS nick FROM accounts")}
+    for definition in ("SELECT nick FROM holders", "SELECT * FROM holders"):
+        found = trace("oracle", "", {("", "USERS"): ["ID", "LOGIN"]}, relations, definition, ["NICK"])
+        assert found == {"NICK": [["", "ACCOUNTS", "SECRET"]]}, definition
+
+
 def test_view_over_unscanned_table_inherits_pattern(settings, lineage_db, hold_wal):
     svc = new_service(settings)
     hold_wal()
@@ -1860,17 +1973,13 @@ def test_view_over_unscanned_table_inherits_name_rule(settings, people_db, hold_
     assert contact["pii"] == 0 and contact["pii_from"] is None and CANARY in json.dumps(contact["sample_values"])
 
 
-@pytest.mark.parametrize("unknown", ["definition", "lineage", "star", "join"])
+@pytest.mark.parametrize("unknown", ["definition", "lineage"])
 def test_untraced_view_over_unscanned_table_is_not_sampled(settings, lineage_db, monkeypatch, unknown):
-    con = sqlite3.connect(lineage_db)
-    con.execute("CREATE VIEW joined AS SELECT login AS handle, label FROM users, states")
-    con.commit()
-    con.close()
-    view = {"definition": "contacts", "lineage": "contacts", "star": "everything", "join": "joined"}[unknown]
+    view = "contacts"
     if unknown == "definition":
         monkeypatch.setattr(sa.engine.reflection.Inspector, "get_view_definition", lambda *a, **k: None)
-    elif unknown == "lineage":
-        monkeypatch.setattr(catalog, "view_lineage", lambda *a, **k: None)
+    else:
+        monkeypatch.setattr(catalog, "traced_lineage", lambda *a, **k: None)
     svc = new_service(settings)
     rec = Recorder(svc)
     # No pattern at all: the name rules alone could tag what the view reads.
@@ -1890,7 +1999,7 @@ def test_startup_clears_samples_of_views_over_unscanned_tables(settings, lineage
     # A store as the previous version left it: no lineage for a view over a table outside the catalog,
     # and its values sampled.
     with monkeypatch.context() as old:
-        old.setattr(catalog, "view_lineage", lambda *a, **k: None)
+        old.setattr(catalog, "traced_lineage", lambda *a, **k: None)
         old.setattr(catalog, "inherited_pii", lambda *a, **k: {})
         svc = new_service(settings)
         svc.add_datasource("people", f"sqlite:///{lineage_db}", tables=["contacts"], pii_columns=["users.login"])
@@ -1915,6 +2024,218 @@ def test_startup_clears_samples_of_views_over_unscanned_tables(settings, lineage
     assert view_col(svc, "contacts.handle")["pii_from"] == ["users.login"]
     assert view_col(svc, "contacts.status")["sample_values"]
     assert_no_canary(svc, settings)
+
+
+@pytest.mark.parametrize("view,handle,status", [("nested", "inner_handle", "inner_status"), ("deep", "h", "s")])
+def test_view_through_unscanned_view_inherits_pattern(settings, lineage_db, hold_wal, view, handle, status):
+    # deep reads nested, nested reads contacts and contacts reads users: only *view* is scanned.
+    con = sqlite3.connect(lineage_db)
+    con.execute("CREATE VIEW deep AS SELECT inner_handle AS h, inner_status AS s FROM nested")
+    con.commit()
+    con.close()
+    svc = new_service(settings)
+    hold_wal()
+    rec = Recorder(svc)
+    out = svc.add_datasource("people", f"sqlite:///{lineage_db}", tables=[view], pii_columns=["users.login"])
+    reply = svc.describe_table(view)
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(reply).casefold()
+    assert out["scan"]["pii_inherited"] == {f"{view}.{handle}": ["users.login"]}
+    tagged = view_col(svc, f"{view}.{handle}")
+    assert tagged["pii"] == 1 and tagged["sample_values"] is None
+    with pytest.raises(OntologyError, match="tagged PII"):
+        svc.lookup_values(f"{view}.{handle}")
+    # Its neighbour comes from users.status, which the pattern does not name: it is sampled.
+    assert set(view_col(svc, f"{view}.{status}")["sample_values"]) == {"open", "closed"}
+    # The views in between were read for their definitions alone: no row of theirs, and no catalog entry.
+    assert rec.statements and all(view in s for s in rec.statements), rec.statements
+    assert {t["name"] for t in svc.store.tables(svc.ds("people")["id"])} == {view}
+
+    # The tag holds over a restart, from the stored lineage.
+    svc = new_service(settings)
+    assert view_col(svc, f"{view}.{handle}")["pii_from"] == ["users.login"]
+
+
+@pytest.mark.parametrize("schemas,source", [(["main"], "contacts"), (None, "main.contacts")])
+def test_view_through_unscanned_view_of_a_named_schema(settings, lineage_db, hold_wal, schemas, source):
+    # The scan lists the schema by name, or the definition names it: contacts and users are found there.
+    con = sqlite3.connect(lineage_db)
+    con.execute(f"CREATE VIEW qualified AS SELECT handle AS h, status AS s FROM {source}")
+    con.commit()
+    con.close()
+    svc = new_service(settings)
+    hold_wal()
+    rec = Recorder(svc)
+    out = svc.add_datasource(
+        "people", f"sqlite:///{lineage_db}", schemas=schemas, tables=["qualified"], pii_columns=["users.login"]
+    )
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert out["scan"]["pii_inherited"] == {f"{'main.' if schemas else ''}qualified.h": ["main.users.login"]}
+    assert view_col(svc, "qualified.h")["sample_values"] is None
+    assert set(view_col(svc, "qualified.s")["sample_values"]) == {"open", "closed"}
+
+
+def test_unqualified_source_is_found_in_the_login_schema(settings, lineage_db, monkeypatch):
+    # As on Postgres, where a view of another schema names a view of the login schema without its
+    # schema. SQLite has one schema, so "aux" is made up here: it lists solo and nothing else.
+    con = sqlite3.connect(lineage_db)
+    con.execute("CREATE VIEW solo AS SELECT handle AS h, status AS s FROM contacts")
+    con.commit()
+    con.close()
+    inspector = sa.engine.reflection.Inspector
+    for name in (
+        "get_table_names", "get_view_names", "get_columns", "get_pk_constraint", "get_foreign_keys",
+        "get_table_comment", "get_view_definition",
+    ):
+        def made_up(self, *args, schema=None, _read=getattr(inspector, name), _name=name, **kwargs):
+            if schema != "aux":
+                found = _read(self, *args, schema=schema, **kwargs)
+                return [n for n in found if n != "solo"] if _name == "get_view_names" else found
+            if _name.endswith("_names"):
+                return ["solo"] if _name == "get_view_names" else []
+            return _read(self, *args, **kwargs)
+
+        monkeypatch.setattr(inspector, name, made_up)
+    svc = new_service(settings)
+    rec = Recorder(svc)
+    out = svc.add_datasource("people", f"sqlite:///{lineage_db}", schemas=["aux"], pii_columns=["users.login"])
+
+    assert CANARY not in rec.text().casefold()
+    # contacts and users were looked up in main, the login schema, and solo.s is not withheld with solo.h.
+    assert out["scan"]["pii_inherited"] == {"aux.solo.h": ["main.users.login"]}
+    assert view_col(svc, "solo.s")["pii"] == 0
+
+
+@pytest.mark.parametrize("unknown", ["definition", "error", "columns", "unlisted", "ambiguous"])
+def test_unreadable_unscanned_view_is_not_sampled(settings, lineage_db, monkeypatch, unknown):
+    # nested itself is read. contacts, the view it reads outside the catalog, is not: its definition or
+    # its columns cannot be read, or the database lists no such view, or two whose names differ in case.
+    inspector = sa.engine.reflection.Inspector
+    name = {"columns": "get_columns", "unlisted": "get_view_names", "ambiguous": "get_view_names"}.get(unknown, "get_view_definition")
+    read = getattr(inspector, name)
+
+    def unreadable(self, *args, **kwargs):
+        if unknown == "unlisted":
+            return [view for view in read(self, *args, **kwargs) if view != "contacts"]
+        if unknown == "ambiguous":
+            return [*read(self, *args, **kwargs), "Contacts"]
+        if args[0] != "contacts":
+            return read(self, *args, **kwargs)
+        if unknown == "definition":
+            return None
+        raise RuntimeError("cannot be read")
+
+    monkeypatch.setattr(inspector, name, unreadable)
+    svc = new_service(settings)
+    rec = Recorder(svc)
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", tables=["nested"], pii_columns=["users.login"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert not any("LIMIT" in s and "nested" in s for s in rec.statements), rec.statements
+    columns = view_cols(svc, "nested")
+    assert {c["name"] for c in columns} == {"inner_handle", "inner_status"}
+    for c in columns:
+        assert c["pii"] == 1 and c["pii_from"] == ["contacts.*"] and c["sample_values"] is None, c["name"]
+    assert CANARY not in json.dumps(svc.describe_table("nested")).casefold()
+
+
+def test_star_view_over_unscanned_table_is_traced(settings, lineage_db, hold_wal):
+    # What AOM-90 withheld as a whole: a star, and a bare column name over two tables. starred reads
+    # its star through a view that is not scanned either.
+    con = sqlite3.connect(lineage_db)
+    con.execute("CREATE VIEW joined AS SELECT login AS handle, label FROM users, states")
+    con.execute("CREATE VIEW starred AS SELECT * FROM contacts")
+    con.commit()
+    con.close()
+    svc = new_service(settings)
+    hold_wal()
+    rec = Recorder(svc)
+    views = ["everything", "joined", "starred"]
+    out = svc.add_datasource("people", f"sqlite:///{lineage_db}", tables=views, pii_columns=list(LINEAGE_PII))
+    replies = [svc.describe_table(view) for view in views]
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(replies).casefold()
+    assert out["scan"]["pii_inherited"] == {
+        "everything.desk": ["users.desk"], "everything.login": ["users.login"],
+        "joined.handle": ["users.login"], "starred.handle": ["users.login"],
+    }
+    for label in out["scan"]["pii_inherited"]:
+        assert view_col(svc, label)["sample_values"] is None, label
+    # The columns beside them are sampled again.
+    assert set(view_col(svc, "everything.status")["sample_values"]) == {"open", "closed"}
+    assert view_col(svc, "everything.id")["sample_values"]
+    assert view_col(svc, "joined.label")["sample_values"] == ["plain-state"]
+    assert set(view_col(svc, "starred.status")["sample_values"]) == {"open", "closed"}
+    assert {t["name"] for t in svc.store.tables(svc.ds("people")["id"])} == set(views)
+
+
+def test_startup_clears_samples_of_views_through_unscanned_views(settings, lineage_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: nested traced as far as contacts.handle, a column of a
+    # view outside the catalog that no pattern names, and its values sampled.
+    def lineage_by_name(view, columns_of, outside, dialect):
+        columns = [c for _, name in view["view_sources"] for c in columns_of(name)]
+        return view_lineage(view["view_definition"], columns, dialect, [c["name"] for c in view["columns"]])
+
+    with monkeypatch.context() as old:
+        old.setattr(catalog, "traced_lineage", lineage_by_name)
+        svc = new_service(settings)
+        svc.add_datasource("people", f"sqlite:///{lineage_db}", tables=["nested"], pii_columns=["users.login"])
+    assert view_col(svc, "nested.inner_handle")["pii"] == 0
+    con = sqlite3.connect(settings.store_path)
+    con.execute("DELETE FROM meta WHERE key = 'lineage_outside'")
+    con.execute("UPDATE meta SET value = 0 WHERE key = 'scrub_pending'")
+    con.commit()
+    con.execute("VACUUM")
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO)
+    svc = new_service(settings)
+    assert_scrubbed(settings)
+    assert_no_canary(svc, settings)
+    assert caplog.messages.count(SCRUBBED) == 1
+    for c in view_cols(svc, "nested"):
+        assert c["pii"] == 1 and c["pii_from"] == ["contacts.*"] and c["sample_values"] is None, c["name"]
+
+    # The next scan reads contacts as well: only the column that hands out login stays withheld.
+    svc.scan_datasource("people", tables=["nested"])
+    assert view_col(svc, "nested.inner_handle")["pii_from"] == ["users.login"]
+    assert set(view_col(svc, "nested.inner_status")["sample_values"]) == {"open", "closed"}
+    assert_no_canary(svc, settings)
+
+    # That lineage names users, a table outside the catalog, and is kept at the next start.
+    svc = new_service(settings)
+    assert set(view_col(svc, "nested.inner_status")["sample_values"]) == {"open", "closed"}
+
+
+@pytest.mark.parametrize(
+    "stored", ["not json", '{"handle": "users"}', '{"handle": ["users"]}', '{"handle": [5]}', "[1]", '{"handle": null}']
+)
+def test_startup_reads_odd_lineage_as_unknown(settings, lineage_db, stored):
+    # The store of an earlier version, with lineage no scan wrote: it opens, and that view is unknown.
+    svc = new_service(settings)
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", pii_columns=list(LINEAGE_PII))
+    con = sqlite3.connect(settings.store_path)
+    con.execute("UPDATE catalog_table SET view_lineage = ? WHERE name = 'contacts'", (stored,))
+    con.execute("DELETE FROM meta WHERE key = 'lineage_outside'")
+    con.commit()
+    con.close()
+
+    svc = new_service(settings)
+    for c in view_cols(svc, "contacts"):
+        assert c["pii"] == 1 and c["pii_from"] == ["users.*"] and c["sample_values"] is None, c["name"]
+    # Lineage that names only the catalog is left as the scan wrote it.
+    assert view_col(svc, "shouting.loud")["pii_from"] == ["users.login"]
+    assert view_col(svc, "shouting.width")["sample_values"]
+    assert view_col(svc, "state_labels.shown")["sample_values"] == ["plain-state"]
 
 
 def test_inherited_pii_through_views_of_views():
