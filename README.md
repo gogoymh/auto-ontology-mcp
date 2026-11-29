@@ -624,7 +624,7 @@ The server writes in exactly one place: `~/.auto-ontology-mcp/knowledge.sqlite`,
 2. **Read-only connections.** SQLite opens with `mode=ro`, PostgreSQL with `default_transaction_read_only`, DuckDB with `read_only`, MySQL with a read-only session, and Oracle runs `SET TRANSACTION READ ONLY` at the start of every transaction. A PL/SQL function declared `PRAGMA AUTONOMOUS_TRANSACTION` can still write outside that transaction, so on Oracle a read-only account matters even more.
 3. **Rollback.** Every transaction is rolled back.
 
-Queries time out after 30 seconds and return at most 500 rows (100 by default).
+Queries time out after 30 seconds and return at most 500 rows (100 by default). A text value over 100,000 characters is cut in the result, and SQLite refuses to build a value over 50 MB.
 
 Over HTTP, a token is required to reach the server from anywhere but localhost: without one, requests addressed to any other host are refused as DNS-rebinding protection, which also means a tunnel will not work until you set `--token`.
 
