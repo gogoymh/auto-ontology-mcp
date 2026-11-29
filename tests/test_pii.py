@@ -17,7 +17,7 @@ import pytest
 
 from auto_ontology_mcp import catalog
 from auto_ontology_mcp.catalog import PiiPatterns
-from auto_ontology_mcp.profiling import pii_column_names
+from auto_ontology_mcp.profiling import pii_column_names, pii_name_rule
 from auto_ontology_mcp.service import OntologyError, OntologyService
 
 CANARY = "pii-canary-7f3a9c"
@@ -35,6 +35,17 @@ def people_db(tmp_path: Path) -> Path:
     con.commit()
     con.close()
     return path
+
+
+@pytest.fixture()
+def unnamed_db(people_db: Path) -> Path:
+    """The same data under names no rule matches, for tags only a pattern sets."""
+    con = sqlite3.connect(people_db)
+    con.execute("ALTER TABLE users RENAME COLUMN email TO login")
+    con.execute("ALTER TABLE users RENAME COLUMN phone TO desk")
+    con.commit()
+    con.close()
+    return people_db
 
 
 class Recorder:
@@ -150,13 +161,88 @@ def test_canary_all_columns_pii_skips_the_sample(settings, people_db):
     assert column(svc, "status")["sample_values"] is None
 
 
+# ------------------------------------------------------------------ tags by column name
+
+
+@pytest.mark.parametrize(
+    "name,category",
+    [
+        ("ssn", "government_id"),
+        ("passport_number", "government_id"),
+        ("email", "email_address"),
+        ("customer_email", "email_address"),
+        ("E-Mail", "email_address"),
+        ("EmailAddress", "email_address"),
+        ("phone", "phone_number"),
+        ("homePhone", "phone_number"),
+        ("mobile_number", "phone_number"),
+        ("date_of_birth", "date_of_birth"),
+        ("DOB", "date_of_birth"),
+        ("card_number", "payment_card"),
+        ("credit_card_number", "payment_card"),
+        ("iban", "banking"),
+        ("user_password", "credential"),
+        ("ip_address", "online_identifier"),
+        ("email_verified", None),
+        ("no_email", None),
+        ("email_address_hash", None),
+        ("phone_type", None),
+        ("username", None),
+        ("name", None),
+        ("address", None),
+        ("id", None),
+        ("card_count", None),
+        ("", None),
+    ],
+)
+def test_name_rules(name, category):
+    assert pii_name_rule(name) == category
+
+
+def test_auto_tag_withholds_values(settings, people_db):
+    svc = new_service(settings)
+    rec = Recorder(svc)
+    out = svc.add_datasource("people", f"sqlite:///{people_db}")
+    assert out["scan"]["pii_columns"] == ["users.email", "users.phone"]
+    svc.scan_datasource("people")
+    with pytest.raises(OntologyError, match="tagged PII"):
+        svc.lookup_values("users.email")
+    assert CANARY not in rec.text() and CANARY not in store_dump(svc)
+    assert column(svc, "status")["sample_values"] and "closed" in rec.text()
+
+
+def test_scan_result_lists_auto_tagged(settings, people_db):
+    svc = new_service(settings)
+    out = svc.add_datasource("people", f"sqlite:///{people_db}", pii_columns=["users.status", "users.email"])
+    assert out["scan"]["pii_auto_tagged"] == {"users.phone": "phone_number"}
+    assert out["scan"]["pii_columns"] == ["users.email", "users.phone", "users.status"]
+    # A re-scan, with or without profiling, still says which tags came from the names.
+    assert svc.scan_datasource("people", profile=False)["pii_auto_tagged"] == {"users.phone": "phone_number"}
+
+
+def test_auto_tag_off_switch(settings, people_db):
+    svc = new_service(settings)
+    svc.add_datasource("people", f"sqlite:///{people_db}")
+    assert column(svc, "phone")["pii"] == 1
+    for out in (svc.scan_datasource("people", pii_columns=["!users.phone"]), svc.scan_datasource("people")):
+        assert out["pii_auto_tagged"] == {"users.email": "email_address"}
+        phone = column(svc, "phone")
+        assert phone["pii"] == 0 and phone["sample_values"]
+    # A server restarted on the same store does not put the tag back either.
+    assert column(new_service(settings), "phone")["pii"] == 0
+    # From the environment, before anything was ever scanned.
+    svc2 = new_service(settings, pii_columns=("!email", "!phone"))
+    out = svc2.add_datasource("people2", f"sqlite:///{people_db}")
+    assert "pii_auto_tagged" not in out["scan"] and "pii_columns" not in out["scan"]
+
+
 # ------------------------------------------------------------------ unreadable tags
 
 
-def test_unreadable_tags_skip_sampling_and_clear_profiles(settings, people_db, monkeypatch):
+def test_unreadable_tags_skip_sampling_and_clear_profiles(settings, unnamed_db, monkeypatch):
     svc = new_service(settings)
-    svc.add_datasource("people", f"sqlite:///{people_db}")
-    assert column(svc, "email")["sample_values"] and column(svc, "status")["sample_values"]
+    svc.add_datasource("people", f"sqlite:///{unnamed_db}")
+    assert column(svc, "login")["sample_values"] and column(svc, "status")["sample_values"]
 
     def unreadable(columns):
         raise LookupError("tag store unavailable")
@@ -166,7 +252,7 @@ def test_unreadable_tags_skip_sampling_and_clear_profiles(settings, people_db, m
     out = svc.scan_datasource("people", tables=["users"])
     assert not any("LIMIT" in s for s in rec.statements), rec.statements
     assert any("Could not read the PII tags of users" in w for w in out["warnings"])
-    for name in ("id", "email", "phone", "status"):
+    for name in ("id", "login", "desk", "status"):
         c = column(svc, name)
         assert c["sample_values"] is None and c["is_unique"] is None and c["min_value"] is None, c
     assert CANARY not in store_dump(svc)
@@ -175,17 +261,17 @@ def test_unreadable_tags_skip_sampling_and_clear_profiles(settings, people_db, m
 # ------------------------------------------------------------------ tags added after a scan
 
 
-def test_tagged_later_clears_stored_samples(settings, people_db):
+def test_tagged_later_clears_stored_samples(settings, unnamed_db):
     svc = new_service(settings)
-    svc.add_datasource("people", f"sqlite:///{people_db}")
-    assert CANARY in json.dumps(column(svc, "email")["sample_values"])
+    svc.add_datasource("people", f"sqlite:///{unnamed_db}")
+    assert CANARY in json.dumps(column(svc, "login")["sample_values"])
 
-    out = svc.scan_datasource("people", profile=False, pii_columns=["users.email"])
-    assert out["pii_columns"] == ["users.email"]
-    email = column(svc, "email")
-    assert email["pii"] == 1 and email["sample_values"] is None and email["is_unique"] is None
+    out = svc.scan_datasource("people", profile=False, pii_columns=["users.login"])
+    assert out["pii_columns"] == ["users.login"]
+    login = column(svc, "login")
+    assert login["pii"] == 1 and login["sample_values"] is None and login["is_unique"] is None
     assert column(svc, "status")["sample_values"]
-    assert column(svc, "phone")["sample_values"]  # not tagged
+    assert column(svc, "desk")["sample_values"]  # not tagged
 
     # A client without the pattern does not lift the tag, and a later full scan keeps it out.
     svc2 = new_service(settings)
@@ -193,19 +279,19 @@ def test_tagged_later_clears_stored_samples(settings, people_db):
     svc2.store.update("datasource", svc2.ds("people")["id"], {"pii_columns": None})
     rec = Recorder(svc2)
     svc2.scan_datasource("people")
-    assert column(svc2, "email")["pii"] == 1
+    assert column(svc2, "login")["pii"] == 1
     assert "@example.invalid" not in rec.text()
 
 
-def test_tagged_later_by_environment_on_startup(settings, people_db):
+def test_tagged_later_by_environment_on_startup(settings, unnamed_db):
     svc = new_service(settings)
-    svc.add_datasource("people", f"sqlite:///{people_db}")
-    assert column(svc, "phone")["sample_values"]
-    svc2 = new_service(settings, pii_columns=("phone",))
-    phone = column(svc2, "phone")
-    assert phone["pii"] == 1 and phone["sample_values"] is None
+    svc.add_datasource("people", f"sqlite:///{unnamed_db}")
+    assert column(svc, "desk")["sample_values"]
+    svc2 = new_service(settings, pii_columns=("desk",))
+    desk = column(svc2, "desk")
+    assert desk["pii"] == 1 and desk["sample_values"] is None
     with pytest.raises(OntologyError, match="tagged PII"):
-        svc2.lookup_values("users.phone")
+        svc2.lookup_values("users.desk")
 
 
 def test_untag_with_exclusion(settings, people_db):

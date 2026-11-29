@@ -8,10 +8,16 @@ Columns tagged PII are never profiled, following Auto Ontology's PII value
 withholding (87583ba9, 3eb8fa6b): their values stay out of the sample query, the
 DISTINCT probes and the store, and when the tags cannot be read nothing is
 sampled and every stored value profile is cleared.
+
+:func:`pii_name_rule` follows the direct rules of Auto Ontology's
+``pii_detection/rules.py``: a column whose whole name says it holds personal data
+is tagged by the scan, from the name alone. Its table-dependent rules (``name``,
+``address``, ``id`` on a person table) and its LLM step are not carried over.
 """
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import datetime
 from typing import Any, Iterable
@@ -61,6 +67,35 @@ EMPTY_PROFILE: dict[str, Any] = {
     "value_set_complete": False,
     "needs_distinct_probe": False,
 }
+
+
+# Role or channel words that may lead a field name (customer_email, home phone).
+_PII_PREFIXES = (
+    "preferred|personal|primary|secondary|alternate|business|billing|shipping|mailing|customer|"
+    "employee|contact|patient|member|person|client|user|household|home|work|postal"
+)
+# (category, names with separators removed). The whole column name has to match: a part of it
+# would also tag email_verified, phone_type or email_address_hash.
+_PII_NAME_RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (category, re.compile(f"(?:{_PII_PREFIXES})*(?:{names})"))
+    for category, names in (
+        ("government_id", "ssn|socialsecurity(?:number)?|passport(?:number)?|drivers?license|taxpayerid|taxid|nationalid"),
+        ("email_address", "email(?:address)?"),
+        ("phone_number", "phone(?:number)?|telephone|mobile(?:phone|number)?|cellphone|fax(?:number)?"),
+        ("date_of_birth", "dateofbirth|birthdate|dob"),
+        ("payment_card", "creditcard(?:number)?|debitcard(?:number)?|cardnumber"),
+        ("banking", "bankaccount(?:number)?|iban|swiftcode"),
+        ("credential", "password|passcode|pincode"),
+        ("biometric", "fingerprint|biometric|retinascan|faceprint"),
+        ("online_identifier", "ipaddress|macaddress"),
+    )
+)
+
+
+def pii_name_rule(column: str) -> str | None:
+    """The category of personal data a column's name states, or None."""
+    name = re.sub(r"[^a-z0-9]+", "", column.lower())
+    return next((category for category, rule in _PII_NAME_RULES if rule.fullmatch(name)), None)
 
 
 def pii_column_names(columns: Iterable[dict[str, Any]]) -> set[str]:
