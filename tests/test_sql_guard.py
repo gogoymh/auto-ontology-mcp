@@ -118,12 +118,17 @@ def test_file_uri_datasource_is_read_only(svc, demo_path):
     f"sqlite:///file:{{demo_path}}%3F?uri=true",
     # the decoded '#' lands in a query value, which pysqlite appends after the '?'
     f"sqlite:///file:{{demo_path}}?uri=true&foo=1%23x&mode=rwc",
+    # ... and so does one in a query key
+    f"sqlite:///file:{{demo_path}}?uri=true&foo%23=1&mode=rwc",
+    f"sqlite:///file:{{demo_path}}?uri=true&%23=1",
 ])
 def test_file_uri_fragment_or_query_in_path_is_refused(svc, demo_path, url):
     # A decoded '#' anywhere would turn the appended mode=ro into a URI fragment
     # SQLite ignores, i.e. a writable datasource, so add_datasource must refuse it.
-    with pytest.raises(OntologyError):
-        svc.add_datasource("bad", url.format(demo_path=demo_path), scan=False)
+    full = url.format(demo_path=demo_path)
+    found = "?" if "%3F" in full else "#"
+    with pytest.raises(OntologyError, match=f"must not contain a '\\{found}'"):
+        svc.add_datasource("bad", full, scan=False)
 
 
 def test_file_uri_preserves_other_query_options(svc, demo_path):

@@ -160,11 +160,14 @@ def _readonly_engine(url: str, timeout_s: int, oracle_client_lib: str | None = N
         db = parsed.database
         if db and db != ":memory:":
             if db.startswith("file:"):
-                # make_url decodes %xx, so a '#' in the database part or in a query value
-                # would swallow the appended mode=ro into a fragment; refuse those ('?' in a
-                # value is harmless, only the first '?' starts the query).
-                if "?" in db or "#" in db or any("#" in str(v) for v in parsed.query.values()):
+                # make_url decodes %xx, so a '#' in the database part or in a query key or value
+                # would swallow the appended mode=ro into a fragment; refuse those ('?' in the
+                # query is harmless, only the first '?' starts it).
+                query_text = [str(part) for item in parsed.query.items() for part in item]
+                if "#" in db or any("#" in part for part in query_text):
                     raise ValueError(f"SQLite file: URI must not contain a '#': {db}")
+                if "?" in db:
+                    raise ValueError(f"SQLite file: URI path must not contain a '?': {db}")
                 # Keep the user's URI options (immutable, nolock, vfs), overriding only mode;
                 # with uri=true SQLAlchemy appends the query to url.database, so mode must sit
                 # in the query dict or pysqlite sees 'file:...?mode=ro?immutable=1'.
