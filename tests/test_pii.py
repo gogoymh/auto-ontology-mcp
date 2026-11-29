@@ -2448,6 +2448,252 @@ def test_unchanged_unscanned_catalog_view_keeps_samples(settings, lineage_db, ho
     assert all("nested" in s for s in rec.statements), rec.statements
 
 
+# users with login and status in each other's place: a star over it hands them out in that order.
+REORDER_USERS = (
+    "CREATE TEMP TABLE kept AS SELECT * FROM users",
+    "DROP TABLE users",
+    "CREATE TABLE users (id INTEGER PRIMARY KEY, status TEXT, desk TEXT, login TEXT)",
+    "INSERT INTO users SELECT id, status, desk, login FROM kept",
+    "DROP TABLE kept",
+)
+
+
+def test_reordered_unscanned_catalog_table_is_traced_again(settings, lineage_db, hold_wal, caplog):
+    # The whole database is scanned, then users changes the order of its columns. Only everything, a
+    # star over it, is scanned again: the star follows the columns the database has now.
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", pii_columns=list(LINEAGE_PII))
+    assert_inherited(svc)
+
+    redefine(lineage_db, *REORDER_USERS)
+    caplog.set_level(logging.INFO)
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["everything"])
+    reply = svc.describe_table("everything")
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(reply).casefold()
+    assert [c["name"] for c in view_cols(svc, "everything")] == ["id", "status", "desk", "login"]
+    assert out["pii_inherited"] == INHERITED
+    login = view_col(svc, "everything.login")
+    assert login["pii"] == 1 and login["pii_from"] == ["users.login"] and login["sample_values"] is None
+    with pytest.raises(OntologyError, match="tagged PII"):
+        svc.lookup_values("everything.login")
+    status = view_col(svc, "everything.status")
+    assert status["pii"] == 0 and status["pii_from"] is None and set(status["sample_values"]) == {"open", "closed"}
+    assert view_col(svc, "everything.id")["sample_values"]
+    # users was read for its column names alone: no statement is about anything but everything, and
+    # the catalog keeps users as the first scan read it.
+    assert rec.statements and all("everything" in s for s in rec.statements), rec.statements
+    assert [c["name"] for c in view_cols(svc, "users")] == ["id", "login", "desk", "status"]
+    assert "Read again the columns of 1 catalog tables of people that the scan did not read and its views read; 0 could not be read" in caplog.messages
+
+    # The tags hold over a restart, from the lineage stored for the view.
+    svc = new_service(settings)
+    assert view_col(svc, "everything.login")["pii_from"] == ["users.login"]
+    assert view_col(svc, "everything.status")["pii"] == 0
+
+
+@pytest.mark.parametrize("first", [None, ["users", "relabelled"]])
+def test_reordered_catalog_table_behind_unscanned_views(settings, lineage_db, hold_wal, first):
+    # relabelled reads everything, the star over users, by its column names. users changes the order
+    # of its columns and only relabelled is scanned again. everything is in the catalog like users,
+    # or a filter kept it out from the start.
+    redefine(lineage_db, "CREATE VIEW relabelled AS SELECT login AS l, status AS s FROM everything")
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", tables=first, pii_columns=list(LINEAGE_PII))
+    assert view_col(svc, "relabelled.l")["pii_from"] == ["users.login"]
+    assert set(view_col(svc, "relabelled.s")["sample_values"]) == {"open", "closed"}
+
+    redefine(lineage_db, *REORDER_USERS)
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["relabelled"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(svc.describe_table("relabelled")).casefold()
+    assert out["pii_inherited"]["relabelled.l"] == ["users.login"]
+    handle = view_col(svc, "relabelled.l")
+    assert handle["pii"] == 1 and handle["pii_from"] == ["users.login"] and handle["sample_values"] is None
+    state = view_col(svc, "relabelled.s")
+    assert state["pii"] == 0 and set(state["sample_values"]) == {"open", "closed"}
+    if first is None:
+        # everything, the catalog view on the way, follows the new order too, and was not read for its rows.
+        assert out["pii_inherited"]["everything.login"] == ["users.login"]
+        assert view_col(svc, "everything.login")["sample_values"] is None
+        status = view_col(svc, "everything.status")
+        assert status["pii"] == 0 and set(status["sample_values"]) == {"open", "closed"}
+    assert rec.statements and all("relabelled" in s for s in rec.statements), rec.statements
+
+
+@pytest.mark.parametrize("unknown", ["error", "unlisted", "ambiguous"])
+def test_unreadable_unscanned_catalog_table_is_not_sampled(settings, lineage_db, monkeypatch, unknown):
+    # As above, but when the views are scanned again users and states cannot be read: their columns
+    # fail, or the database lists no such table, or two whose names differ in case. states has no
+    # tagged column, and plain, which paired reads beside users, can still be read.
+    redefine(
+        lineage_db,
+        "CREATE TABLE plain (code INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO plain VALUES (1, 'plain-note')",
+        "CREATE VIEW paired AS SELECT u.status AS state, p.note AS shown FROM users u, plain p",
+    )
+    svc = new_service(settings)
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", pii_columns=list(LINEAGE_PII))
+    assert_inherited(svc)
+    assert set(view_col(svc, "paired.state")["sample_values"]) == {"open", "closed"}
+
+    redefine(lineage_db, *REORDER_USERS)
+    inspector = sa.engine.reflection.Inspector
+    name = "get_columns" if unknown == "error" else "get_table_names"
+    read = getattr(inspector, name)
+
+    def unreadable(self, *args, **kwargs):
+        if unknown == "unlisted":
+            return [table for table in read(self, *args, **kwargs) if table not in ("users", "states")]
+        if unknown == "ambiguous":
+            return [*read(self, *args, **kwargs), "Users", "States"]
+        if args[0] not in ("users", "states"):
+            return read(self, *args, **kwargs)
+        raise RuntimeError("cannot be read")
+
+    monkeypatch.setattr(inspector, name, unreadable)
+    rec = Recorder(svc)
+    views = ["everything", "paired", "state_labels"]
+    svc.scan_datasource("people", tables=views)
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert not any("LIMIT" in s and "everything" in s for s in rec.statements), rec.statements
+    columns = view_cols(svc, "everything")
+    assert {c["name"] for c in columns} == {"id", "login", "desk", "status"}
+    # What users and states hold is unknown now, and so is what a view reads from them.
+    for c in [*columns, view_col(svc, "paired.state"), view_col(svc, "state_labels.shown")]:
+        assert c["pii"] == 1 and c["pii_from"] == ["unknown sources"] and c["sample_values"] is None, c["name"]
+    assert CANARY not in json.dumps([svc.describe_table(view) for view in views]).casefold()
+    # The column beside them comes from a table that was read again: it is sampled.
+    shown = view_col(svc, "paired.shown")
+    assert shown["pii"] == 0 and shown["sample_values"] == ["plain-note"]
+    # The catalog keeps the tables as the first scan read them, and a view that was not scanned its samples.
+    assert [c["name"] for c in view_cols(svc, "users")] == ["id", "login", "desk", "status"]
+    assert set(view_col(svc, "users.status")["sample_values"]) == {"open", "closed"}
+    assert view_col(svc, "states.label")["sample_values"] == ["plain-state"]
+    assert set(view_col(svc, "contacts.status")["sample_values"]) == {"open", "closed"}
+
+    # Once the tables can be read again, only the columns that hand out login and desk stay withheld.
+    monkeypatch.undo()
+    out = svc.scan_datasource("people", tables=views)
+    assert out["pii_inherited"] == INHERITED
+    assert view_col(svc, "everything.login")["pii_from"] == ["users.login"]
+    assert view_col(svc, "everything.desk")["pii_from"] == ["users.desk"]
+    for label in ("everything.status", "paired.state"):
+        c = view_col(svc, label)
+        assert c["pii"] == 0 and set(c["sample_values"]) == {"open", "closed"}, label
+    assert view_col(svc, "state_labels.shown")["sample_values"] == ["plain-state"]
+    assert_no_canary(svc, settings)
+
+
+def test_view_over_table_a_full_scan_cannot_read_is_not_sampled(settings, lineage_db, monkeypatch):
+    # No filter this time: the scan reads every view, and users, whose columns changed their order,
+    # fails. Its catalog rows are kept, and the views over it are not traced by them.
+    svc = new_service(settings)
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", pii_columns=list(LINEAGE_PII))
+    assert_inherited(svc)
+
+    redefine(lineage_db, *REORDER_USERS)
+    inspector = sa.engine.reflection.Inspector
+    read = inspector.get_columns
+
+    def unreadable(self, *args, **kwargs):
+        if args[0] != "users":
+            return read(self, *args, **kwargs)
+        raise RuntimeError("cannot be read")
+
+    monkeypatch.setattr(inspector, "get_columns", unreadable)
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people")
+
+    assert any("Could not read" in w and "users" in w and "its catalog entry is kept" in w for w in out["warnings"])
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert [c["name"] for c in view_cols(svc, "users")] == ["id", "login", "desk", "status"]
+    # nested reads users through contacts: withheld as well. A count hands out no value of users,
+    # whatever its columns are.
+    for view in VIEWS_OVER_USERS:
+        for c in view_cols(svc, view):
+            if (view, c["name"]) == ("counted", "logins"):
+                assert c["pii"] == 0 and c["sample_values"]
+                continue
+            assert c["pii"] == 1 and c["pii_from"] == ["unknown sources"] and c["sample_values"] is None, (view, c["name"])
+    assert view_col(svc, "state_labels.shown")["sample_values"] == ["plain-state"]
+
+    monkeypatch.undo()
+    out = svc.scan_datasource("people")
+    assert out["pii_inherited"] == INHERITED
+    assert_inherited(svc)
+    assert_no_canary(svc, settings)
+
+
+def test_unscanned_catalog_table_that_became_a_view_is_traced_through(settings, lineage_db, hold_wal):
+    # facade is a table of harmless words when the whole database is scanned. It is then dropped for
+    # a view of that name that hands login out as its word, and only shown, which reads it, is
+    # scanned again.
+    redefine(
+        lineage_db,
+        "CREATE TABLE facade (id INTEGER PRIMARY KEY, word TEXT)",
+        "INSERT INTO facade VALUES (1, 'plain-word')",
+        "CREATE VIEW shown AS SELECT id AS n, word AS w FROM facade",
+    )
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", pii_columns=list(LINEAGE_PII))
+    assert view_col(svc, "shown.w")["sample_values"] == ["plain-word"]
+
+    redefine(lineage_db, "DROP TABLE facade", "CREATE VIEW facade AS SELECT id, login AS word FROM users")
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["shown"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(svc.describe_table("shown")).casefold()
+    assert out["pii_inherited"]["shown.w"] == ["users.login"]
+    word = view_col(svc, "shown.w")
+    assert word["pii"] == 1 and word["pii_from"] == ["users.login"] and word["sample_values"] is None
+    # Its neighbour comes from users.id: it is sampled again.
+    number = view_col(svc, "shown.n")
+    assert number["pii"] == 0 and number["sample_values"]
+    assert any("LIMIT" in s and "shown" in s for s in rec.statements), rec.statements
+
+
+def test_unchanged_unscanned_catalog_table_keeps_samples(settings, lineage_db, hold_wal):
+    # Nothing changed in the database: scanning everything again leaves every tag and sample as they were.
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", pii_columns=list(LINEAGE_PII))
+    assert_inherited(svc)
+    ds_id = svc.ds("people")["id"]
+    traced = {t["name"]: (t["view_sources"], t["view_lineage"]) for t in svc.store.tables(ds_id)}
+    sampled = {label: view_col(svc, label)["sample_values"] for label in SAMPLED}
+    users = view_cols(svc, "users")
+
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["everything"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert out["pii_inherited"] == INHERITED
+    assert_inherited(svc)
+    assert {t["name"]: (t["view_sources"], t["view_lineage"]) for t in svc.store.tables(ds_id)} == traced
+    assert {label: view_col(svc, label)["sample_values"] for label in SAMPLED} == sampled
+    # everything was profiled again. users was read for its column names alone: no statement is
+    # about anything but everything, and its catalog rows are as they were.
+    assert any("LIMIT" in s and "everything" in s for s in rec.statements), rec.statements
+    assert all("everything" in s for s in rec.statements), rec.statements
+    assert view_cols(svc, "users") == users
+
+
 def test_inherited_pii_through_views_of_views():
     def view(name, sources, lineage):
         return {"id": name, "schema_name": "", "name": name, "table_type": "view", "view_sources": sources, "view_lineage": lineage}
