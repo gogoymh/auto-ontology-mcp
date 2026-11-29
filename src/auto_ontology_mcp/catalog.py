@@ -228,8 +228,8 @@ class Scanner:
     ) -> dict[str, Any]:
         """Read the schema. With *tables*, only matching tables and views are read; tables
         scanned earlier that fall outside the filter stay in the catalog untouched. Of what a
-        scanned view reads outside the catalog, only the column names and a view's definition are
-        read, to trace its columns. *workers* reads and profiles that many tables at once; the
+        scanned view reads that the scan does not, only the column names and a view's definition
+        are read, to trace its columns. *workers* reads and profiles that many tables at once; the
         result does not depend on it. *auto_pii* tags columns by their names as well as by *pii*."""
         workers = max(1, workers or self.workers)
         engine = self.connections.engine(ds)
@@ -535,26 +535,31 @@ class Scanner:
         names; *outside* reads what it names that the catalog lacks. Only the lineage is kept: a
         definition can hold values in its literals.
 
-        A catalog view the scan left out is traced again where a view just read reads it (see
-        _reread_views): the lineage the catalog kept for it is that of an earlier scan, and its
-        definition may hand out other columns by now. One that cannot be read is stored as a view
-        of unknown sources, so nothing that comes through it is sampled.
+        What the catalog holds and the scan did not read is read again where a view just read
+        reads it (see _reread): the catalog has it as an earlier scan left it. A view's definition
+        may hand out other columns by now, so it is traced again, and one that cannot be read is
+        stored as a view of unknown sources: nothing that comes through it is sampled. A table may
+        have other columns, or the same in another order, which is the order a star over it hands
+        them out in: the views are traced by the column names it has now, and the catalog keeps its
+        rows as they are. Where a table cannot be read, what a view reads from it is untraced, and
+        the view is stored as one of unknown sources, so those columns are not sampled either.
         """
         views = [t for t in extracted if t["kind"] == "view"]
         if not views:
             return
         dialect = sqlglot_dialect(backend)
-        reread = self._reread_views(ds, views, set(table_ids.values()), outside)
+        reread, tables, blind = self._reread(ds, views, table_ids, outside)
         again = {table_id: view for table_id, view in reread.items() if view is not None}
         of_table: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for c in [*self.store.columns_for_datasource(ds["id"]), *builtin_columns(backend)]:
-            # A view read again is traced by the columns it has now, as is a star over it.
-            if c["table_id"] not in again:
+            # What was read again is traced by the columns it has now, as is a star over it. A table
+            # that could not be read has none to go by.
+            if c["table_id"] not in again and c["table_id"] not in tables:
                 of_table[c["table_name"].casefold()].append(c)
-        for view in again.values():
-            of_table[view["name"].casefold()] += [
-                {"schema_name": view["schema"], "table_name": view["name"], "name": c["name"], "data_type": None}
-                for c in view["columns"]
+        for source in [*again.values(), *(table for table in tables.values() if table is not None)]:
+            of_table[source["name"].casefold()] += [
+                {"schema_name": source["schema"], "table_name": source["name"], "name": c["name"], "data_type": None}
+                for c in source["columns"]
             ]
 
         def lineage_of(view: dict[str, Any]) -> dict[str, list[list[str]] | None] | None:
@@ -565,9 +570,14 @@ class Scanner:
         traced_again = {table_id: lineage_of(view) for table_id, view in again.items()}
         with self.store.tx() as con:
             for t, lineage in zip(views, lineages):
-                self.store.update("catalog_table", table_ids[t["schema"], t["name"]], {"view_lineage": lineage}, con)
+                table_id = table_ids[t["schema"], t["name"]]
+                values: dict[str, Any] = {"view_lineage": lineage}
+                if table_id in blind:
+                    values["view_sources"] = None
+                self.store.update("catalog_table", table_id, values, con)
             for table_id, view in reread.items():
-                values = {"view_sources": view and view["view_sources"], "view_lineage": traced_again.get(table_id)}
+                sources = None if view is None or table_id in blind else view["view_sources"]
+                values = {"view_sources": sources, "view_lineage": traced_again.get(table_id)}
                 self.store.update("catalog_table", table_id, values, con)
         traced = sum(lineage is not None for lineage in lineages)
         logger.info("Traced the column lineage of %d of %d views of %s", traced, len(views), ds["name"])
@@ -576,50 +586,79 @@ class Scanner:
                 "Traced again %d catalog views of %s that the scan left out and its views read; %d could not be read",
                 len(reread), ds["name"], len(reread) - len(again),
             )
+        if tables:
+            logger.info(
+                "Read again the columns of %d catalog tables of %s that the scan did not read and its views read; "
+                "%d could not be read",
+                len(tables), ds["name"], sum(table is None for table in tables.values()),
+            )
+        if blind:
+            logger.warning(
+                "%d views of %s read a table that could not be read again: their columns over it are withheld "
+                "until a scan can read it",
+                len(blind), ds["name"],
+            )
 
-    def _reread_views(
-        self, ds: dict[str, Any], views: list[dict[str, Any]], scanned: set[str],
+    def _reread(
+        self, ds: dict[str, Any], views: list[dict[str, Any]], table_ids: dict[tuple[str, str], str],
         outside: Callable[[str, str, str], dict[str, Any] | None],
-    ) -> dict[str, dict[str, Any] | None]:
-        """The catalog views outside *scanned*, the ids of what this scan read, that *views* read:
-        by id, each as *outside* reads it from the database now, or None where it cannot be read
-        as a view.
+    ) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, Any] | None], set[str]]:
+        """What the catalog holds that this scan did not read (*table_ids* has what it read) and
+        *views* read, as *outside* reads it from the database now: the views by id, then the tables
+        by id, each None where it cannot be read as what the catalog has it as. Last, the ids of
+        the catalog views that read a table that cannot be read.
 
-        Followed from view to view, through those the catalog lacks too: any of them can read a
-        view the catalog holds. No row is read, only definitions and column names.
+        Followed from view to view, through those the catalog lacks too: any of them can read
+        something the catalog holds. No row is read, only definitions and column names.
         """
         by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for t in self.store.tables(ds["id"]):
             by_name[t["name"].casefold()].append(t)
+        scanned = set(table_ids.values())
         reread: dict[str, dict[str, Any] | None] = {}
+        tables: dict[str, dict[str, Any] | None] = {}
+        blind: set[str] = set()
         walked: set[tuple[str, str]] = set()
-        queue = list(views)
+        # Each view with its id in the catalog, None for one the catalog does not hold as a view.
+        queue: list[tuple[dict[str, Any], str | None]] = [(view, table_ids[view["schema"], view["name"]]) for view in views]
+
+        def follow(source: dict[str, Any] | None) -> None:
+            if source is not None and source["kind"] == "view" and (source["schema"], source["name"]) not in walked:
+                walked.add((source["schema"], source["name"]))
+                queue.append((source, None))
+
         while queue:
-            view = queue.pop()
+            view, view_id = queue.pop()
             for db, name in view.get("view_sources") or []:
                 hits = [
                     t for t in by_name.get(name.casefold(), [])
                     if not db or not t["schema_name"] or t["schema_name"].casefold() == db.casefold()
                 ]
                 if not hits:
-                    source = outside(db, name, view["schema"])
-                    if source is not None and source["kind"] == "view" and (source["schema"], source["name"]) not in walked:
-                        walked.add((source["schema"], source["name"]))
-                        queue.append(source)
+                    follow(outside(db, name, view["schema"]))
                 for t in hits:
-                    if t["table_type"] != "view" or t["id"] in scanned or t["id"] in reread:
+                    if t["id"] in scanned:
                         continue
-                    source = outside(t["schema_name"] or "", t["name"], "")
-                    reread[t["id"]] = source if source is not None and source["kind"] == "view" else None
-                    if reread[t["id"]] is None:
-                        logger.warning(
-                            "Could not read view %s.%s again, which the scan left out and a scanned view reads: "
-                            "its sources are unknown until it can be read",
-                            t["schema_name"] or "", t["name"],
-                        )
-                    else:
-                        queue.append(source)
-        return reread
+                    kind = "view" if t["table_type"] == "view" else "table"
+                    found = reread if kind == "view" else tables
+                    if t["id"] not in found:
+                        source = outside(t["schema_name"] or "", t["name"], "")
+                        found[t["id"]] = source if source is not None and source["kind"] == kind else None
+                        if found[t["id"]] is None:
+                            logger.warning(
+                                "Could not read %s %s.%s again, which the scan did not read and a scanned view reads: %s",
+                                kind, t["schema_name"] or "", t["name"],
+                                "its sources are unknown until it can be read" if kind == "view"
+                                else "the view columns over it are withheld until it can be read",
+                            )
+                        if kind == "view" and found[t["id"]] is not None:
+                            queue.append((source, t["id"]))
+                        elif kind == "table":
+                            # A view by now: the views over it are traced through it, to what it reads.
+                            follow(source)
+                    if kind == "table" and found[t["id"]] is None and view_id is not None:
+                        blind.add(view_id)
+        return reread, tables, blind
 
     def _column_index(self, ds: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
         return {
