@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import sqlglot
 from sqlglot import TokenType, exp
@@ -738,11 +738,18 @@ def mask_text(text: str | None, values: Iterable[str]) -> str | None:
     return text
 
 
-def mask_pii_literals(sql: str, columns: list[dict[str, Any]], dialect: str | None) -> MaskedSql:
+def mask_pii_literals(
+    sql: str,
+    columns: list[dict[str, Any]],
+    dialect: str | None,
+    pick: Callable[[exp.Expression], exp.Expression] | None = None,
+    pretty: bool = False,
+) -> MaskedSql:
     """Replace the literals *sql* compares with a PII column of the catalog by "?".
 
     SQL that compares none is returned as written; masked SQL is written again without its
-    comments. When the columns cannot be resolved, every literal goes.
+    comments. When the columns cannot be resolved, every literal goes. *pick* chooses the part
+    of the masked tree to write, when *sql* is a wrapper around it.
     """
     pii = [c for c in columns if c.get("pii")]
     if not pii:
@@ -775,7 +782,94 @@ def mask_pii_literals(sql: str, columns: list[dict[str, Any]], dialect: str | No
     for i in sorted(masked):
         values.append(str(literals[i].this))
         literals[i].replace(exp.var("?"))
-    return MaskedSql(tree.sql(dialect=dialect, comments=False), sorted(used), values)
+    out = pick(tree) if pick else tree
+    return MaskedSql(out.sql(dialect=dialect, comments=False, pretty=pretty), sorted(used), values)
+
+
+def mask_pii_code(
+    code: str, columns: list[dict[str, Any]], dialect: str | None, table: tuple[str | None, str] | None = None
+) -> MaskedSql:
+    """mask_pii_literals for one stored piece of SQL: a statement, or a fragment read over *table*.
+
+    A fragment without a *table* is read over the tables it names and one that has the PII column
+    it names. Code that compares no PII literal, or does not parse, is returned as written.
+    """
+    words = {w.casefold() for w in re.findall(r"\w+", code)}
+    named = [c for c in columns if c.get("pii") and str(c["name"]).casefold() in words]
+    if not named:
+        return MaskedSql(code)
+    lead = re.match(r"\s*(?:(?:where|and|or|having)\b)?\s*", code, re.IGNORECASE).group()
+    body = code[len(lead) :].rstrip()
+    tail = code[len(lead) + len(body) :]
+    try:
+        tree = parse_one(body, dialect)
+    except Exception:  # noqa: BLE001
+        return MaskedSql(code)
+    pretty = "\n" in body
+    if not isinstance(tree, (exp.Condition, exp.Alias)):
+        found = mask_pii_literals(body, columns, dialect, pretty=pretty)
+    else:
+        if table:
+            tables = [table]
+        else:
+            qualifiers = {c.table.casefold() for c in tree.find_all(exp.Column) if c.table}
+            hit = next((c for c in named if c["table_name"].casefold() in qualifiers), named[0])
+            tables = [(hit.get("schema_name"), hit["table_name"])]
+            for c in columns:
+                key = (c.get("schema_name"), c["table_name"])
+                if c["table_name"].casefold() in qualifiers - {t.casefold() for _, t in tables}:
+                    tables.append(key)
+        sources = ", ".join(
+            exp.table_(exp.to_identifier(name, quoted=True), db=exp.to_identifier(schema, quoted=True) if schema else None)
+            .as_(name)
+            .sql(dialect=dialect)
+            for schema, name in tables
+        )
+        wrapped = f"SELECT (\n{body}\n) AS aoq FROM {sources}"
+        found = mask_pii_literals(wrapped, columns, dialect, pick=lambda t: t.selects[0].this.this, pretty=pretty)
+    if not found.values or found.sql == UNREADABLE_SQL:
+        return MaskedSql(code)
+    return MaskedSql(lead + found.sql + tail, found.columns, found.values)
+
+
+# Fenced blocks, then inline code spans.
+_MARKDOWN_CODE = re.compile(
+    r"(?ms)(?P<open>^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n)(?P<block>.*?)(?P<close>\n[ \t]*(?P=fence)|\Z)"
+    r"|(?<!`)`(?!`)(?P<span>[^`\n]+)`(?!`)"
+)
+
+
+def mask_pii_markdown(text: str, catalogs: list[tuple[list[dict[str, Any]], str | None]]) -> MaskedSql:
+    """Mask the PII literals compared in the code blocks and spans of markdown *text*.
+
+    Prose names no datasource, so each piece of code is read against every catalog in *catalogs*.
+    """
+    used: set[str] = set()
+    values: list[str] = []
+
+    def statement(code: str) -> str:
+        for columns, dialect in catalogs:
+            found = mask_pii_code(code, columns, dialect)
+            used.update(found.columns)
+            values.extend(found.values)
+            code = found.sql
+        return code
+
+    def code_of(code: str) -> str:
+        try:
+            cuts = [t.start for t in sqlglot.tokenize(code) if t.token_type == TokenType.SEMICOLON]
+        except Exception:  # noqa: BLE001
+            cuts = []
+        pieces = [code[a:b] for a, b in zip([0, *(c + 1 for c in cuts)], [*cuts, len(code)])]
+        return ";".join(statement(p) if p.strip() else p for p in pieces)
+
+    def replace(m: re.Match[str]) -> str:
+        if m.group("span") is not None:
+            return f"`{code_of(m.group('span'))}`"
+        return m.group("open") + code_of(m.group("block")) + m.group("close")
+
+    masked = _MARKDOWN_CODE.sub(replace, text)
+    return MaskedSql(masked, sorted(used), values)
 
 
 def _quoted_strings(tree: exp.Expression, columns: list[dict[str, Any]]) -> None:
@@ -858,9 +952,19 @@ def _compared_literals(tree: exp.Expression, columns: list[dict[str, Any]]) -> t
             hit = collect(child) or hit
         return hit
 
+    def counted(node: exp.Expression) -> bool:
+        """Under a COUNT with no condition between: COUNT(CASE WHEN email = 'x' …) compares it."""
+        while node.parent is not None:
+            node = node.parent
+            if isinstance(node, exp.Count):
+                return True
+            if isinstance(node, (exp.Predicate, exp.Case, exp.If, exp.Nullif)):
+                return False
+        return False
+
     used: set[str] = set()
     for column in tree.find_all(exp.Column):
-        if column.find_ancestor(exp.Count):
+        if counted(column):
             continue  # a count of the column is not its value
         found = sources(column)
         if found and collect(comparison(column)):

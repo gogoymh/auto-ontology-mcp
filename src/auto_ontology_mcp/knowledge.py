@@ -18,6 +18,7 @@ written to.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -30,6 +31,8 @@ from .errors import KnowledgeError
 from .naming import clean_label, to_label
 from .store import new_id, now
 from .textindex import INDEX_TABLES, TextIndex
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # pragma: no cover
     from .service import OntologyService
@@ -934,6 +937,12 @@ class Knowledge:
         term = self._find_term(ds, label)
         stamp = now()
         created = term is None
+        # Code in the definition and the body is stored without the values compared with PII columns.
+        old_body = "" if created else term.get("body") or ""
+        new_body = old_body if body is None else body
+        if append_body:
+            new_body = (new_body.rstrip() + "\n\n" + append_body.strip()).strip()
+        (description, new_body), pii_masked = self.svc.mask_prose(description, new_body)
         if created:
             tid = new_id("term")
             self.store.insert(
@@ -941,7 +950,7 @@ class Knowledge:
                 {
                     "id": tid, "datasource_id": ds["id"], "name": label, "description": description or "",
                     "synonyms": [s.strip() for s in synonyms or [] if s.strip()], "status": status or "draft",
-                    "kind": "concept", "body": (body or append_body or None), "created_at": stamp, "updated_at": stamp,
+                    "kind": "concept", "body": (new_body or None), "created_at": stamp, "updated_at": stamp,
                     "certified_at": stamp if status == "certified" else None,
                 },
             )
@@ -952,12 +961,7 @@ class Knowledge:
             if description is not None and description != (term.get("description") or ""):
                 values["description"] = description
                 meaning = True
-            new_body = term.get("body") or ""
-            if body is not None:
-                new_body = body
-            if append_body:
-                new_body = (new_body.rstrip() + "\n\n" + append_body.strip()).strip()
-            if new_body != (term.get("body") or ""):
+            if new_body != old_body:
                 values["body"] = new_body
                 meaning = True
             if synonyms:
@@ -1026,6 +1030,9 @@ class Knowledge:
             self.index.sync()
         view = self.svc.get_term(tid, datasource=ds["name"])
         out = {"created": created, "stub_concepts_created": stubs, "relations_removed": removed, "concept": view}
+        if pii_masked:
+            logger.info("Masked PII values in the concept %s: %s", tid, ", ".join(pii_masked))
+            out["pii_masked"] = pii_masked
         if replaced:
             out["originals_replaced"] = replaced
         return out

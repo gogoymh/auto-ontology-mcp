@@ -683,3 +683,164 @@ def test_startup_masks_legacy_queries_once(settings, unnamed_db, monkeypatch, ho
     caplog.clear()
     new_service(settings)
     assert message not in caplog.messages
+
+
+# ------------------------------------------------------------------ SQL attributes and concept bodies
+
+
+def modeled_people(settings, path: Path, **changes) -> OntologyService:
+    svc = people(settings, path, **changes)
+    svc.save_table_terms(
+        "users",
+        [{"name": "Account", "description": "One user.", "columns": [{"column": "id", "display_name": "Account ID"}]}],
+    )
+    return svc
+
+
+def attributes(svc: OntologyService) -> dict[str, dict]:
+    return {a["name"]: a for a in svc.store.sql_attributes_for_datasource(svc.ds("people")["id"])}
+
+
+def concept(svc: OntologyService, name: str = "Vip Rule") -> dict:
+    return svc.store.one("SELECT description, body FROM term WHERE name = ?", (name,))
+
+
+def all_bytes(settings) -> bytes:
+    """Every store file the server writes, the knowledge store and WALs included."""
+    return b"".join(p.read_bytes() for p in settings.home.glob("*") if p.is_file() and p.name != "people.sqlite")
+
+
+@pytest.mark.parametrize(
+    "kind,expression,stored",
+    [
+        ("measure", f"SUM(CASE WHEN users.email = '{EMAIL}' THEN 1 ELSE 0 END)", "SUM(CASE WHEN users.email = ? THEN 1 ELSE 0 END)"),
+        ("measure", f"COUNT(CASE WHEN email = '{EMAIL}' THEN 1 END)", "COUNT(CASE WHEN email = ? THEN 1 END)"),
+        ("filter", f"users.email = '{EMAIL}' AND users.status = 'open'", "users.email = ? AND users.status = 'open'"),
+        ("dimension", f"CASE users.email WHEN '{EMAIL}' THEN 'a' END", None),
+        ("query", f"SELECT id FROM users WHERE email = '{EMAIL}'", "SELECT id FROM users WHERE email = ?"),
+    ],
+)
+def test_sql_attribute_masks_pii(settings, people_db, kind, expression, stored):
+    svc = modeled_people(settings, people_db)
+    out = svc.save_sql_attribute("Account", "Vip", expression, f"Counts {EMAIL}", kind)
+    assert out["pii_masked"] == ["users.email"]
+    saved = attributes(svc)["Vip"]
+    assert saved["expression"] == out["sql_attribute"]["expression"]
+    assert "?" in saved["expression"] and (stored is None or saved["expression"] == stored)
+    assert saved["description"] == "Counts [pii]"
+    assert "?" in saved["validation"]["probe"]
+    assert CANARY not in store_dump(svc)
+    assert CANARY.encode() not in all_bytes(settings)
+    # The stored form saves again, from the call and from the attribute itself.
+    assert "pii_masked" not in svc.save_sql_attribute("Account", "Vip", saved["expression"], kind=kind)
+    assert "pii_masked" not in svc.save_sql_attribute("Account", "Vip", kind=kind)
+
+
+BODY = f"""Rows of {EMAIL} are VIP.
+
+```sql
+SELECT id
+FROM users
+WHERE email = '{EMAIL}' AND status = 'open';
+SELECT 1
+```
+
+Filter with `users.phone = '{CANARY}-555-1'` or `WHERE email IN ('{EMAIL}')`."""
+
+
+def test_concept_body_masks_pii(settings, people_db):
+    svc = modeled_people(settings, people_db)
+    out = svc.knowledge.save_concept("Vip Rule", f"About {EMAIL}: `email = '{EMAIL}'`", body=BODY)
+    assert out["pii_masked"] == ["users.email", "users.phone"]
+    row = concept(svc)
+    assert row["description"] == "About [pii]: `email = ?`"
+    assert "Rows of [pii] are VIP." in row["body"]
+    assert "status = 'open'" in row["body"] and "SELECT 1\n```" in row["body"]
+    assert "`users.phone = ?`" in row["body"] and "`WHERE email IN (?)`" in row["body"]
+    svc.knowledge.save_concept("Vip Rule", append_body=f"Also `email <> '{EMAIL}'`.")
+    assert concept(svc)["body"].endswith("Also `email <> ?`.")
+    assert CANARY not in store_dump(svc)
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+def test_masked_ontology_exports_and_imports(settings, people_db, tmp_path):
+    svc = modeled_people(settings, people_db)
+    svc.save_sql_attribute("Account", "Vip", f"users.email = '{EMAIL}'", kind="filter")
+    svc.knowledge.save_concept("Vip Rule", "VIP accounts.", body=BODY, datasource="people")
+    document = svc.export_ontology("people")["document"]
+    assert CANARY not in document and "users.email = ?" in document and "[pii]" in document
+
+    other = replace(settings, home=tmp_path / "other", store_path=tmp_path / "other" / "ontology.db")
+    target = people(other, people_db)
+    report = target.import_ontology(document, "people")
+    assert report["skipped"] == []
+    assert attributes(target)["Vip"]["expression"] == "users.email = ?"
+    assert concept(target)["body"] == concept(svc)["body"]
+
+
+def store_attributes_and_bodies(svc: OntologyService) -> None:
+    svc.save_sql_attribute("Account", "Vip", f"login = '{EMAIL}'", f"Is {EMAIL}", "filter")
+    svc.save_sql_attribute("Account", "Gone", f"login = '{EMAIL}'", kind="filter")
+    svc.save_sql_attribute("Account", "Gone", delete=True)
+    svc.knowledge.save_concept("Vip Rule", f"About {EMAIL}", body=f"`login = '{EMAIL}'`")
+
+
+def assert_attributes_and_bodies_masked(svc: OntologyService, settings) -> None:
+    saved = attributes(svc)["Vip"]
+    assert (saved["expression"], saved["description"]) == ("login = ?", "Is [pii]")
+    assert concept(svc) == {"description": "About [pii]", "body": "`login = ?`"}
+    assert CANARY not in store_dump(svc)
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+def test_tagging_masks_stored_attributes_and_bodies(settings, unnamed_db, hold_wal):
+    svc = modeled_people(settings, unnamed_db)
+    hold_wal()
+    store_attributes_and_bodies(svc)
+    assert CANARY.encode() in (settings.home / "knowledge.sqlite").read_bytes()
+    svc.scan_datasource("people", profile=False, pii_columns=["login", "desk"])
+    assert_attributes_and_bodies_masked(svc, settings)
+
+
+def test_startup_masks_legacy_attributes_and_bodies(settings, unnamed_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: the column tagged, the text as written, no mark of this pass.
+    svc = modeled_people(settings, unnamed_db, pii_columns=("login", "desk"))
+    with monkeypatch.context() as m:
+        m.setattr(service_module, "mask_pii_code", lambda code, *args: MaskedSql(code))
+        m.setattr(service_module, "mask_pii_markdown", lambda text, catalogs: MaskedSql(text))
+        store_attributes_and_bodies(svc)
+    con = sqlite3.connect(settings.store_path)
+    con.execute("DELETE FROM meta WHERE key = 'mask_prose'")
+    con.commit()
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO, logger=service_module.logger.name)
+    svc = new_service(settings)
+    assert_attributes_and_bodies_masked(svc, settings)
+    message = "Masked PII values in 1 SQL attributes and 1 Terms"
+    assert caplog.messages.count(message) == 1
+    caplog.clear()
+    new_service(settings)
+    assert message not in caplog.messages
+
+
+def test_plain_attributes_and_bodies_are_kept(settings, people_db):
+    svc = modeled_people(settings, people_db)
+    for kind, expression in (
+        ("measure", "COUNT(users.email)"),
+        ("filter", "users.status = 'open' -- open ones"),
+        ("filter", "users.email IS NOT NULL AND users.status IN ('open')"),
+        ("query", "SELECT email FROM users WHERE id > 3"),
+    ):
+        out = svc.save_sql_attribute("Account", "Plain", expression, "Open ones, 'open'.", kind)
+        assert "pii_masked" not in out
+        assert attributes(svc)["Plain"]["expression"] == expression
+    body = (
+        "Call `email` 'open'; `status = 'open'`; `COUNT(email) > 3`.\n\n"
+        "```python\nif email == 'x':  # not SQL\n    pass\n```\n\n```sql\nSELECT email  -- all\nFROM users;\n```"
+    )
+    out = svc.knowledge.save_concept("Vip Rule", "Plain `status = 'open'`.", body=body)
+    assert "pii_masked" not in out
+    assert concept(svc) == {"description": "Plain `status = 'open'`.", "body": body}
