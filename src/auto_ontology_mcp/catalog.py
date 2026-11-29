@@ -719,7 +719,8 @@ class Scanner:
         columns it comes from in ``pii_from`` (see sqlcheck.inherited_pii). Such a tag is not the
         column's own: it goes when its sources are untagged, and a ``!`` pattern on the view column
         keeps it off. ``pii_inherited`` lists these columns. A source a table filter left out of the
-        catalog is judged by its name: the patterns, then with *auto* the name rules.
+        catalog is judged by its name: the patterns, then with *auto* the name rules. So is a column
+        that a cataloged table has gained since the scan that read it.
         """
         tagged, untagged, cleared = [], [], 0
         by_name: dict[str, str] = {}
