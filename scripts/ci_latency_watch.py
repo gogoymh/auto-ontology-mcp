@@ -1,4 +1,4 @@
-"""Summarize the latest completed pull_request runs of ci.yml using an authenticated gh."""
+"""Summarize the latest completed ci.yml runs (pull_request, schedule, main push) using an authenticated gh."""
 
 from __future__ import annotations
 
@@ -15,6 +15,12 @@ from zoneinfo import ZoneInfo
 from ci_semantic_timing import gh
 
 STEP = "Compare benchmark with baseline"
+# gh run list filters for every kind of run that counts as a latency sample.
+EVENTS = {
+    "pull_request": (),
+    "schedule": (),
+    "push": ("--branch", "main"),
+}
 LATENCY_ROW = re.compile(
     r"^- (\w+)\s+[\d.]+ -> [\d.]+ \([+-][\d.]+ms, ([\d.]+|inf)x\)( \[SLOWDOWN\])?$"
 )
@@ -88,6 +94,7 @@ def parse_run(run: dict, log: str, failed_steps: list[tuple[str, str]]) -> dict:
     return {
         "id": run["databaseId"],
         "url": run["url"],
+        "event": run["event"],
         "conclusion": run["conclusion"],
         "gated": gated,
         "cpu": cpu,
@@ -117,6 +124,13 @@ def aggregate(runs: list[dict]) -> dict:
         "summary": {
             "runs_with_benchmark": sum(bool(r["ratios"]) for r in runs),
             "gated_count": sum(r["gated"] and bool(r["ratios"]) for r in runs),
+            "gated_by_event": {
+                event: sum(
+                    r["event"] == event and r["gated"] and bool(r["ratios"])
+                    for r in runs
+                )
+                for event in EVENTS
+            },
         },
         "categories": categories,
         "over_2x": sorted(
@@ -131,22 +145,27 @@ def aggregate(runs: list[dict]) -> dict:
 
 
 def collect(limit: int) -> dict:
-    runs = json.loads(
-        gh(
-            "run",
-            "list",
-            "--workflow",
-            "ci.yml",
-            "--event",
-            "pull_request",
-            "--status",
-            "completed",
-            "--limit",
-            str(limit),
-            "--json",
-            "databaseId,url,conclusion,attempt",
+    runs = []
+    # gh takes one --event at a time: ask per event, then keep the newest across all.
+    for event, filters in EVENTS.items():
+        runs += json.loads(
+            gh(
+                "run",
+                "list",
+                "--workflow",
+                "ci.yml",
+                "--event",
+                event,
+                *filters,
+                "--status",
+                "completed",
+                "--limit",
+                str(limit),
+                "--json",
+                "databaseId,url,conclusion,attempt,createdAt,event",
+            )
         )
-    )
+    runs = sorted(runs, key=lambda r: r["createdAt"], reverse=True)[:limit]
     rows = []
     for run in runs:
         view = ("run", "view", str(run["databaseId"]), "--attempt", str(run["attempt"]))

@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import ci_latency_watch as watch  # noqa: E402
@@ -14,8 +15,10 @@ def line(step, message):
     return f"test\t{step}\t\ufeff2026-11-29T07:44:31.298Z {message}"
 
 
-def metadata(run_id, conclusion):
+def metadata(run_id, conclusion, event="pull_request"):
     return {
+        "createdAt": f"2026-11-29T0{run_id}:00:00Z",
+        "event": event,
         "databaseId": run_id,
         "url": f"https://example.test/{run_id}",
         "conclusion": conclusion,
@@ -34,8 +37,24 @@ DOUBLE = line(watch.STEP, "  - validate_sql      3.000 -> 6.000 (+3.000ms, 2.00x
 BELOW = line(watch.STEP, "  - vector_sync      5.000 -> 4.000 (-1.000ms, 0.80x)")
 
 
-def test_collect_latest_pr_runs(monkeypatch):
-    runs = [metadata(3, "failure"), metadata(2, "success"), metadata(1, "failure")]
+def test_daily_schedule_is_declared_next_to_pr_and_main_push():
+    ci = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+    # YAML 1.1 reads the bare key "on" as True.
+    triggers = yaml.safe_load(ci.read_text(encoding="utf-8"))[True]
+    assert "pull_request" in triggers
+    assert triggers["push"] == {"branches": ["main"]}
+    [entry] = triggers["schedule"]
+    minute, hour, *days = entry["cron"].split()
+    assert 0 <= int(minute) < 60 and 0 <= int(hour) < 24
+    assert days == ["*", "*", "*"]
+
+
+def test_collect_latest_runs_across_events(monkeypatch):
+    listed = {
+        "pull_request": [metadata(3, "failure"), metadata(0, "success")],
+        "schedule": [metadata(2, "success", "schedule")],
+        "push": [metadata(1, "failure", "push")],
+    }
     pytest_step = "Run uv run pytest -q"
     logs = {
         "3": "\n".join(
@@ -57,17 +76,20 @@ def test_collect_latest_pr_runs(monkeypatch):
 
     def fake_gh(*args):
         if args[:2] == ("run", "list"):
+            event = args[5]
+            branch = ("--branch", "main") if event == "push" else ()
             assert args[2:-2] == (
                 "--workflow",
                 "ci.yml",
                 "--event",
-                "pull_request",
+                event,
+                *branch,
                 "--status",
                 "completed",
                 "--limit",
-                "10",
+                "3",
             )
-            return json.dumps(runs)
+            return json.dumps(listed[event])
         assert args[:2] == ("run", "view") and args[3:5] == ("--attempt", "1")
         if args[-1] == "--log":
             return logs[args[2]]
@@ -81,8 +103,18 @@ def test_collect_latest_pr_runs(monkeypatch):
         )
 
     monkeypatch.setattr(watch, "gh", fake_gh)
-    report = watch.collect(10)
-    assert report["summary"] == {"gated_count": 1, "runs_with_benchmark": 2}
+    report = watch.collect(3)
+    # Newest first across events; run 0 falls past the limit.
+    assert [(r["id"], r["event"]) for r in report["runs"]] == [
+        (3, "pull_request"),
+        (2, "schedule"),
+        (1, "push"),
+    ]
+    assert report["summary"] == {
+        "gated_count": 1,
+        "runs_with_benchmark": 2,
+        "gated_by_event": {"pull_request": 1, "schedule": 0, "push": 0},
+    }
     assert report["over_2x"] == ["vector_sync"]
     assert report["categories"]["vector_sync"] == {
         "count": 2,

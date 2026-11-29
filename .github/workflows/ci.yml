@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Once a day (18:17 UTC) so latency samples pile up without PRs; off the hour to avoid queue delays.
+    - cron: "17 18 * * *"
 
 jobs:
   test:
