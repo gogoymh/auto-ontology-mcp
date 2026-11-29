@@ -1667,10 +1667,14 @@ def test_untraced_view_over_pii_is_not_sampled(settings, lineage_db, monkeypatch
         # It may read one, for all the server can tell.
         assert shown["pii"] == 1 and shown["sample_values"] is None
 
-    # Without a tagged column there is nothing to withhold, whatever a view reads.
+    # Without a tagged column there is nothing to withhold, where the server can tell what a view reads.
     svc.add_datasource("untagged", f"sqlite:///{lineage_db}")
     handle = view_col(svc, "contacts.handle", "untagged")
-    assert handle["pii"] == 0 and CANARY in json.dumps(handle["sample_values"])
+    if unknown == "lineage":
+        assert handle["pii"] == 0 and CANARY in json.dumps(handle["sample_values"])
+    else:
+        # It may read a table no scan has seen, with columns the name rules would tag.
+        assert handle["pii"] == 1 and handle["sample_values"] is None
 
 
 def test_startup_clears_legacy_view_samples(settings, lineage_db, monkeypatch, hold_wal, caplog):
@@ -1778,8 +1782,23 @@ def catalog_columns(spec: dict[tuple[str, str], list[str]]) -> list[dict]:
         # A whole row holds every column, so that one column is unknown.
         ("postgres", "public", "SELECT row_to_json(u.*) AS doc, u.id FROM users u", ["doc", "id"],
          {"doc": None, "id": [["public", "users", "id"]]}),
-        # Unknown as a whole: a table outside the catalog, other columns than the view has, no SQL.
-        ("postgres", "public", "SELECT secret AS handle FROM elsewhere", ["handle"], None),
+        # A table outside the catalog is read by the names the definition gives its columns.
+        ("postgres", "public", "SELECT secret AS handle FROM elsewhere", ["handle"],
+         {"handle": [["public", "elsewhere", "secret"]]}),
+        ("sqlite", "", 'SELECT "login" AS handle, o.label FROM elsewhere e JOIN other AS o ON e.id = o.id',
+         ["handle", "label"], None),
+        ("sqlite", "", 'SELECT "login" AS handle FROM elsewhere', ["handle"], {"handle": [["", "elsewhere", "login"]]}),
+        ("sqlite", "", "SELECT e.login AS handle, users.status FROM elsewhere e JOIN users ON e.id = users.id",
+         ["handle", "status"], {"handle": [["", "elsewhere", "login"]], "status": [["", "users", "status"]]}),
+        ("sqlite", "", "WITH c AS (SELECT login AS x FROM elsewhere) SELECT x AS handle FROM c", ["handle"],
+         {"handle": [["", "elsewhere", "login"]]}),
+        # Unknown as a whole: columns the definition does not tell (a star, a whole row, a bare name of
+        # two tables or of a subquery), other columns than the view has, no SQL.
+        ("postgres", "public", "SELECT * FROM elsewhere", ["handle"], None),
+        ("postgres", "public", "SELECT e.*, e.id AS n FROM elsewhere e", ["id", "n"], None),
+        ("postgres", "public", "SELECT row_to_json(elsewhere) AS doc FROM elsewhere", ["doc"], None),
+        ("sqlite", "", "SELECT login FROM elsewhere, other", ["login"], None),
+        ("sqlite", "", "SELECT (SELECT max(login) FROM elsewhere) AS h FROM users", ["h"], None),
         ("postgres", "public", "SELECT id, login FROM users", ["id"], None),
         ("postgres", "public", "CREATE VIEW broken AS (((", ["id"], None),
         ("postgres", "public", None, ["id"], None),
@@ -1794,6 +1813,108 @@ def test_view_lineage_keeps_oracle_names():
     columns = catalog_columns({("", "USERS"): ["ID", "LOGIN"]})
     found = view_lineage("SELECT id, login AS handle FROM users", columns, "oracle", ["ID", "HANDLE"])
     assert found == {"ID": [["", "USERS", "ID"]], "HANDLE": [["", "USERS", "LOGIN"]]}
+
+
+def test_view_over_unscanned_table_inherits_pattern(settings, lineage_db, hold_wal):
+    svc = new_service(settings)
+    hold_wal()
+    rec = Recorder(svc)
+    out = svc.add_datasource(
+        "people", f"sqlite:///{lineage_db}", tables=["contacts", "nested"], pii_columns=["users.login"]
+    )
+    replies = [svc.describe_table("contacts"), svc.describe_table("nested")]
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(replies).casefold()
+    assert out["scan"]["pii_inherited"] == {"contacts.handle": ["users.login"], "nested.inner_handle": ["users.login"]}
+    handle = view_col(svc, "contacts.handle")
+    assert handle["pii"] == 1 and handle["sample_values"] is None
+    with pytest.raises(OntologyError, match="tagged PII"):
+        svc.lookup_values("contacts.handle")
+    # Its neighbour, which reads no column the pattern names, is sampled.
+    assert set(view_col(svc, "contacts.status")["sample_values"]) == {"open", "closed"}
+
+    # The tag holds over a restart, from the stored lineage.
+    svc = new_service(settings)
+    assert view_col(svc, "contacts.handle")["pii_from"] == ["users.login"]
+
+
+def test_view_over_unscanned_table_inherits_name_rule(settings, people_db, hold_wal):
+    con = sqlite3.connect(people_db)
+    con.execute("CREATE VIEW reach AS SELECT email AS contact, status FROM users")
+    con.commit()
+    con.close()
+    svc = new_service(settings)
+    hold_wal()
+    rec = Recorder(svc)
+    out = svc.add_datasource("people", f"sqlite:///{people_db}", tables=["reach"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert out["scan"]["pii_inherited"] == {"reach.contact": ["users.email"]}
+    assert view_col(svc, "reach.status")["sample_values"]
+
+    svc.scan_datasource("people", tables=["reach"], pii_columns=["!users.email"])
+    contact = view_col(svc, "reach.contact")
+    assert contact["pii"] == 0 and contact["pii_from"] is None and CANARY in json.dumps(contact["sample_values"])
+
+
+@pytest.mark.parametrize("unknown", ["definition", "lineage", "star", "join"])
+def test_untraced_view_over_unscanned_table_is_not_sampled(settings, lineage_db, monkeypatch, unknown):
+    con = sqlite3.connect(lineage_db)
+    con.execute("CREATE VIEW joined AS SELECT login AS handle, label FROM users, states")
+    con.commit()
+    con.close()
+    view = {"definition": "contacts", "lineage": "contacts", "star": "everything", "join": "joined"}[unknown]
+    if unknown == "definition":
+        monkeypatch.setattr(sa.engine.reflection.Inspector, "get_view_definition", lambda *a, **k: None)
+    elif unknown == "lineage":
+        monkeypatch.setattr(catalog, "view_lineage", lambda *a, **k: None)
+    svc = new_service(settings)
+    rec = Recorder(svc)
+    # No pattern at all: the name rules alone could tag what the view reads.
+    svc.add_datasource("people", f"sqlite:///{lineage_db}", tables=[view])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert not any("LIMIT" in s and view in s for s in rec.statements), rec.statements
+    columns = view_cols(svc, view)
+    assert columns
+    for c in columns:
+        assert c["pii"] == 1 and c["pii_from"] and c["sample_values"] is None, c["name"]
+    assert CANARY not in json.dumps(svc.describe_table(view)).casefold()
+
+
+def test_startup_clears_samples_of_views_over_unscanned_tables(settings, lineage_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: no lineage for a view over a table outside the catalog,
+    # and its values sampled.
+    with monkeypatch.context() as old:
+        old.setattr(catalog, "view_lineage", lambda *a, **k: None)
+        old.setattr(catalog, "inherited_pii", lambda *a, **k: {})
+        svc = new_service(settings)
+        svc.add_datasource("people", f"sqlite:///{lineage_db}", tables=["contacts"], pii_columns=["users.login"])
+    con = sqlite3.connect(settings.store_path)
+    con.execute("UPDATE meta SET value = 0 WHERE key = 'scrub_pending'")
+    con.commit()
+    con.execute("VACUUM")
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO)
+    svc = new_service(settings)
+    assert_scrubbed(settings)
+    assert_no_canary(svc, settings)
+    assert caplog.messages.count(SCRUBBED) == 1
+    for c in view_cols(svc, "contacts"):
+        assert c["pii"] == 1 and c["sample_values"] is None, c["name"]
+
+    # The next scan reads the lineage: only the column that hands out login stays withheld.
+    svc.scan_datasource("people", tables=["contacts"])
+    assert view_col(svc, "contacts.handle")["pii_from"] == ["users.login"]
+    assert view_col(svc, "contacts.status")["sample_values"]
+    assert_no_canary(svc, settings)
 
 
 def test_inherited_pii_through_views_of_views():
