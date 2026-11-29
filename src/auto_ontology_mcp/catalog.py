@@ -720,7 +720,8 @@ class Scanner:
         column's own: it goes when its sources are untagged, and a ``!`` pattern on the view column
         keeps it off. ``pii_inherited`` lists these columns. A source a table filter left out of the
         catalog is judged by its name: the patterns, then with *auto* the name rules. So is a column
-        that a cataloged table has gained since the scan that read it.
+        that a cataloged table or view has gained since the scan that read it; a view column the names
+        say nothing of is followed through the view's lineage.
         """
         tagged, untagged, cleared = [], [], 0
         by_name: dict[str, str] = {}
@@ -744,9 +745,11 @@ class Scanner:
                     excluded.add(c["id"])
             tables = [*self.store.tables(ds["id"]), *builtin_tables(ds.get("dialect"))]
 
-            def outside(schema: str, table: str, column: str) -> bool:
+            def outside(schema: str, table: str, column: str) -> bool | None:
                 decision = patterns.decide(schema, table, column) if patterns else None
-                return bool(auto and pii_name_rule(column)) if decision is None else decision
+                if decision is None:
+                    return True if auto and pii_name_rule(column) else None
+                return decision
 
             judged = auto or bool(patterns and patterns.include)
             origins = inherited_pii(tables, columns, own, excluded, outside if judged else None)
