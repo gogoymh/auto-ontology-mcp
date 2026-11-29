@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 import sqlglot
 from sqlglot import TokenType, exp
@@ -832,6 +832,63 @@ def mask_pii_code(
     return MaskedSql(lead + found.sql + tail, found.columns, found.values)
 
 
+def _value_columns(node: exp.Expression) -> Iterator[exp.Column]:
+    """The columns whose values can come out of *node*: not those it only counts, tests or sorts by."""
+    if isinstance(node, exp.Column):
+        yield node
+        return
+    if isinstance(node, (exp.Count, exp.CountIf, exp.ApproxDistinct, exp.Predicate, exp.Where, exp.Ordered)):
+        return
+    if isinstance(node, exp.Select):
+        children = node.expressions
+    elif isinstance(node, exp.Case):
+        children = [*(i.args.get("true") for i in node.args.get("ifs") or []), node.args.get("default")]
+    elif isinstance(node, exp.If):
+        children = [node.args.get("true"), node.args.get("false")]
+    elif isinstance(node, (exp.Nullif, exp.Window)):
+        children = [node.this]
+    else:
+        children = node.iter_expressions()
+    for child in list(children):
+        if child is not None:
+            yield from _value_columns(child)
+
+
+def pii_outputs(
+    expression: str, columns: list[dict[str, Any]], dialect: str | None, table: tuple[str | None, str]
+) -> list[str]:
+    """The PII columns whose values the fragment *expression*, read over *table*, can return.
+
+    When it cannot be resolved, every PII column it names counts.
+    """
+    words = {w.casefold() for w in re.findall(r"\w+", expression)}
+    named = sorted({f"{c['table_name']}.{c['name']}" for c in columns if c.get("pii") and str(c["name"]).casefold() in words})
+    schema, name = table
+
+    def identifier(part: str, quote: bool) -> exp.Identifier:
+        # Oracle and Snowflake fold an unquoted name, so a quoted "users" would match no column there.
+        return exp.to_identifier(part, quoted=quote or not re.fullmatch(r"[a-z_][a-z0-9_]*", part))
+
+    for quote in (False, True):  # the second try is for a name that is a reserved word
+        source = exp.table_(identifier(name, quote), db=identifier(schema, quote) if schema else None)
+        try:
+            tree = parse_one(f"SELECT (\n{expression}\n) AS aoq FROM {source.as_(identifier(name, quote)).sql(dialect=dialect)}", dialect)
+            if dialect == "sqlite":
+                _quoted_strings(tree, columns)
+            analysis = analyze(tree, columns, dialect)
+            if not analysis.qualified:
+                continue
+            sources = _pii_lineage(analysis.tree, columns, _value_columns)
+            projection = analysis.tree.selects[0]
+            # A whole row (users::text, to_json(users)) holds every column of its table.
+            if any(isinstance(n, (exp.Star, exp.TableColumn)) and not n.find_ancestor(exp.Count) for n in projection.walk()):
+                return sorted({f"{c['table_name']}.{c['name']}" for c in columns if c.get("pii")})
+            return sorted(set().union(*(sources(c) for c in _value_columns(projection))))
+        except Exception:  # noqa: BLE001
+            continue
+    return named
+
+
 # Fenced blocks, then inline code spans.
 _MARKDOWN_CODE = re.compile(
     r"(?ms)(?P<open>^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n)(?P<block>.*?)(?P<close>\n[ \t]*(?P=fence)|\Z)"
@@ -881,8 +938,10 @@ def _quoted_strings(tree: exp.Expression, columns: list[dict[str, Any]]) -> None
             col.replace(exp.Literal.string(col.name))
 
 
-def _compared_literals(tree: exp.Expression, columns: list[dict[str, Any]]) -> tuple[set[int], set[str]]:
-    """The numbered literals of a qualified *tree* that are compared with PII, and those columns."""
+def _pii_lineage(
+    tree: exp.Expression, columns: list[dict[str, Any]], reads: Callable[[exp.Expression], Iterable[exp.Column]]
+) -> Callable[[exp.Column], set[str]]:
+    """The PII columns that feed a column of a qualified *tree*; *reads* picks what a projection takes from it."""
     scopes = {id(scope.expression): scope for scope in traverse_scope(tree)}
     by_table: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for c in columns:
@@ -926,7 +985,14 @@ def _compared_literals(tree: exp.Expression, columns: list[dict[str, Any]]) -> t
             picked = projections[ordinal : ordinal + 1]
         if not picked:
             return by_name(name)
-        return set().union(*(sources(c, depth) for p in picked for c in p.find_all(exp.Column)))
+        return set().union(*(sources(c, depth) for p in picked for c in reads(p)))
+
+    return sources
+
+
+def _compared_literals(tree: exp.Expression, columns: list[dict[str, Any]]) -> tuple[set[int], set[str]]:
+    """The numbered literals of a qualified *tree* that are compared with PII, and those columns."""
+    sources = _pii_lineage(tree, columns, lambda p: p.find_all(exp.Column))
 
     def comparison(node: exp.Expression) -> exp.Expression:
         """The predicate around *node*, or else the whole expression it is part of."""

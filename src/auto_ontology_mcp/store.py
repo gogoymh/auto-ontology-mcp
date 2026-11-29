@@ -229,6 +229,11 @@ UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
     AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_prose')
     AND (EXISTS (SELECT 1 FROM sql_attribute) OR EXISTS (SELECT 1 FROM term WHERE body IS NOT NULL));
 INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_prose', 1);
+-- Likewise for the values measures over PII columns returned, which were stored with their validation.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_measure')
+    AND EXISTS (SELECT 1 FROM sql_attribute);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_measure', 1);
 """
 
 JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec"}
