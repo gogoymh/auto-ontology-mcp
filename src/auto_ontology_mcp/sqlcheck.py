@@ -786,35 +786,79 @@ def mask_pii_literals(
     return MaskedSql(out.sql(dialect=dialect, comments=False, pretty=pretty), sorted(used), values)
 
 
-def pii_reads(sql: str, columns: list[dict[str, Any]], dialect: str | None) -> list[str]:
-    """The PII columns whose values the database touches to run *sql*, so its error can quote them.
+def _table_refs(tree: exp.Expression) -> list[tuple[str, str]]:
+    """The (schema, name) of every table or view *tree* reads; references to its own CTEs are left out."""
+    ctes = list(tree.find_all(exp.CTE))
 
-    When *sql* cannot be resolved, every PII column counts if it names one of them, or takes
-    a star from their table.
+    def is_cte(table: exp.Table) -> bool:
+        if table.db:
+            return False
+        around = [table]
+        while around[-1].parent is not None:
+            around.append(around[-1].parent)
+        inside = {id(node) for node in around}
+        # Visible from where its WITH is; inside its own body the name is the real table, unless recursive.
+        return any(
+            cte.alias.casefold() == table.name.casefold() and id(cte.parent.parent) in inside
+            and (id(cte) not in inside or bool(cte.parent.args.get("recursive")))
+            for cte in ctes
+        )
+
+    return [(t.db, t.name) for t in tree.find_all(exp.Table) if not is_cte(t)]
+
+
+def view_sources(definition: str | None, dialect: str | None) -> list[tuple[str, str]] | None:
+    """The tables and views a view reads, from its definition; None when that cannot be told."""
+    try:
+        tree = parse_one(definition or "", dialect)
+        query = tree.expression if isinstance(tree, exp.Create) else tree
+        return sorted(set(_table_refs(query))) if isinstance(query, exp.Query) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def pii_reads(sql: str, tables: list[dict[str, Any]], columns: list[dict[str, Any]], dialect: str | None) -> list[str]:
+    """What *sql* reads that can put PII into its database error.
+
+    A database can quote any value of a row it was reading, a column computed from a tagged one
+    included, so every table with a PII column counts, and so does a view over one. What cannot
+    be traced counts too: SQL that does not parse, a view whose sources are unknown, and a name
+    no longer in the catalog.
     """
-    pii = [c for c in columns if c.get("pii")]
+    pii = {c.get("table_id") for c in columns if c.get("pii")}
     if not pii:
         return []
-    labels = sorted({f"{c['table_name']}.{c['name']}" for c in pii})
-    if sql == UNREADABLE_SQL:
-        return labels
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for t in tables:
+        by_name.setdefault(t["name"].casefold(), []).append(t)
+    tainted = {t["id"] for t in tables if t["id"] in pii}
 
-    def names(key: str) -> bool:
-        return any(re.search(rf"(?<![^\W_]){re.escape(str(c[key]))}(?![^\W_])", sql, re.IGNORECASE) for c in pii)
+    def risky(refs: Iterable[tuple[str, str]]) -> list[str]:
+        found = set()
+        for db, name in refs:
+            hits = [
+                t for t in by_name.get(name.casefold(), [])
+                if not db or not t.get("schema_name") or t["schema_name"].casefold() == db.casefold()
+            ]
+            if not hits or any(t["id"] in tainted for t in hits):
+                found.add(f"{db}.{name}" if db else name)
+        return sorted(found)
 
-    star = "*" in re.sub(r"(?i)\bcount\s*\(\s*\*\s*\)", "", sql)
-    unresolved = labels if names("name") or (star and names("table_name")) else []
+    # Views of views: until no more turn out to read PII.
+    views = [t for t in tables if t.get("table_type") == "view"]
+    while True:
+        more = {
+            v["id"] for v in views
+            if v["id"] not in tainted and (v.get("view_sources") is None or risky(v["view_sources"]))
+        }
+        if not more:
+            break
+        tainted |= more
     try:
-        analysis = analyze(parse_one(sql, dialect), columns, dialect)
-        if not analysis.qualified:
-            return unresolved
-        # A star left unexpanded, or a whole row (users::text), can hold any column.
-        if any(isinstance(n, (exp.Star, exp.TableColumn)) and not n.find_ancestor(exp.Count) for n in analysis.tree.walk()):
-            return labels
-        sources = _pii_lineage(analysis.tree, columns, lambda p: p.find_all(exp.Column))
-        return sorted(set().union(*(sources(c) for c in analysis.tree.find_all(exp.Column))))
+        refs = _table_refs(parse_one(sql, dialect))
     except Exception:  # noqa: BLE001
-        return unresolved
+        return ["unreadable SQL"]
+    return risky(refs)
 
 
 def mask_pii_code(

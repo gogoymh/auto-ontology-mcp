@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS catalog_table (
     is_junction INTEGER NOT NULL DEFAULT 0,
     junction_reason TEXT,
     profiled_at TEXT,
+    view_sources TEXT,
     UNIQUE (datasource_id, schema_name, name)
 );
 
@@ -253,15 +254,23 @@ UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
         OR EXISTS (SELECT 1 FROM relationship WHERE evidence LIKE '%value probe failed:%')
         OR EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'relationship' AND detail LIKE '%value probe failed:%'));
 INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_profiling', 1);
+-- Query errors are now withheld by the tables read, not only by the tagged columns.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_table_error')
+    AND EXISTS (SELECT 1 FROM query_log WHERE error IS NOT NULL);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_table_error', 1);
 """
 
-JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec"}
+JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources"}
 
 # Columns added after the first release; ALTER TABLE brings older stores up to date.
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "datasource": [
         ("table_filter", "TEXT"),
         ("pii_columns", "TEXT"),
+    ],
+    "catalog_table": [
+        ("view_sources", "TEXT"),
     ],
     "catalog_column": [
         ("list_separator", "TEXT"),
