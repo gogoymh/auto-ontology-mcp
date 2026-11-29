@@ -219,6 +219,11 @@ CREATE INDEX IF NOT EXISTS idx_term_table ON term (primary_table_id);
 -- Not 0 while values deleted from the store may still be in its files (see Store.scrub). A store
 -- scanned before this mark existed starts pending: it may hold values an earlier version cleared.
 INSERT OR IGNORE INTO meta (key, value) SELECT 'scrub_pending', EXISTS (SELECT 1 FROM catalog_column);
+
+-- Not 0 while stored queries may hold values of PII columns. A store with queries starts pending:
+-- an earlier version stored them as written.
+INSERT OR IGNORE INTO meta (key, value)
+SELECT 'mask_pending', EXISTS (SELECT 1 FROM query_log) OR EXISTS (SELECT 1 FROM example_query);
 """
 
 JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec"}
@@ -315,6 +320,10 @@ class Store:
     def mark_scrub(self, con: sqlite3.Connection) -> None:
         """Record, in the transaction that deletes values, that the files still hold their bytes."""
         con.execute("UPDATE meta SET value = value + 1 WHERE key = 'scrub_pending'")
+
+    def mark_mask(self, con: sqlite3.Connection) -> None:
+        """Record, in the transaction that tags a column PII, that stored queries may hold its values."""
+        con.execute("UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'")
 
     def scrub(self) -> bool:
         """Rewrite the store and empty its WAL if values were deleted since the last time.

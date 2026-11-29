@@ -581,7 +581,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         note: Annotated[str | None, Field(description="Optional rationale explaining business rules, filters, or exclusions in this SQL.")] = None,
         datasource: DatasourceArg = None,
     ) -> dict[str, Any]:
-        """Store a user-confirmed question and SQL pair so get_query_context surfaces it for similar future questions and suggest_sql_attributes can mine reusable logic from it. Call only after the user confirms an answer is correct; use save_sql_attribute for standalone reusable expressions instead. Validates the SQL against the ontology and database first (saving nothing if validation fails); saving the same question again updates its SQL in place."""
+        """Store a user-confirmed question and SQL pair so get_query_context surfaces it for similar future questions and suggest_sql_attributes can mine reusable logic from it. Call only after the user confirms an answer is correct; use save_sql_attribute for standalone reusable expressions instead. Validates the SQL against the ontology and database first (saving nothing if validation fails); saving the same question again updates its SQL in place. Values compared with PII columns are stored as ? (in the question and note as [pii]) and the columns are listed in pii_masked."""
         return svc.save_example_query(question, sql, note, datasource)
 
     # --------------------------------------------------------- import/export
