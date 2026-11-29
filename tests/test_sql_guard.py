@@ -73,9 +73,15 @@ def test_run_sql_truncates_oversized_values(svc):
 
 
 def test_sqlite_never_builds_an_oversized_value(svc):
-    # Past SQLITE_LIMIT_LENGTH printf yields NULL and replace raises "string or blob too big".
-    assert svc.run_sql("SELECT printf('%.*c', 300000000, 'x') AS v FROM orders LIMIT 1")["rows"] == [[None]]
-    with pytest.raises(Exception, match="too big"):
+    # Past SQLITE_LIMIT_LENGTH a query raises "string or blob too big"; for printf some
+    # SQLite builds return NULL instead.
+    try:
+        rows = svc.run_sql("SELECT printf('%.*c', 300000000, 'x') AS v FROM orders LIMIT 1")["rows"]
+    except OntologyError as exc:
+        assert "too big" in str(exc)
+    else:
+        assert rows == [[None]]
+    with pytest.raises(OntologyError, match="too big"):
         svc.run_sql(
             "SELECT replace(printf('%.*c', 1000000, 'x'), 'x', printf('%.*c', 100, 'y')) AS v FROM orders LIMIT 1"
         )
