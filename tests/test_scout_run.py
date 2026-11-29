@@ -51,7 +51,7 @@ def test_reviewed_check_rejects_bare_sha_grep_and_accepts_reviewed_field(tmp_pat
 
 def test_scheduled_requires_waiting_monday_post_run_mission(tmp_path):
     sched = tmp_path / "scheduled.json"
-    proj = "/Users/minhyeong/preconquer/projects/auto-ontology-mcp"
+    proj = str(tmp_path / "project")
 
     sched.write_text("[]", encoding="utf-8")
     assert runner.scheduled(sched, proj) == 1
@@ -133,3 +133,23 @@ def test_status_distinguishes_no_run_failed_stale_and_updated(tmp_path):
     # 4) Step succeeded and @scout merged the reviewed SHA update -> exit 0.
     state_file.write_text(json.dumps({"reviewed": moved, "reviewed_at": "2026-11-30"}), encoding="utf-8")
     assert runner.status(wf_dir, state_file, baseline=base) == 0
+
+
+def test_scheduled_defaults_to_the_main_checkout(tmp_path, monkeypatch):
+    monkeypatch.delenv("PQ_PROJECT", raising=False)
+    sched = tmp_path / "scheduled.json"
+    sched.write_text(
+        json.dumps([
+            {
+                "id": "ok0930",
+                "at": "2026-11-30T00:30:00Z",
+                "kind": "mission",
+                "project": runner.default_project(),
+                "state": "waiting",
+                "text": "'Upstream scout' 실행 기록과 scripts/upstream_state.json 확인",
+            }
+        ]),
+        encoding="utf-8",
+    )
+    assert Path(runner.default_project(), ".git").is_dir()
+    assert runner.scheduled(sched) == 0
