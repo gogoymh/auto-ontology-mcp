@@ -559,7 +559,8 @@ class Scanner:
         A view column whose values come from a tagged column is tagged with it, and keeps the
         columns it comes from in ``pii_from`` (see sqlcheck.inherited_pii). Such a tag is not the
         column's own: it goes when its sources are untagged, and a ``!`` pattern on the view column
-        keeps it off. ``pii_inherited`` lists these columns.
+        keeps it off. ``pii_inherited`` lists these columns. A source a table filter left out of the
+        catalog is judged by its name: the patterns, then with *auto* the name rules.
         """
         tagged, untagged, cleared = [], [], 0
         by_name: dict[str, str] = {}
@@ -582,7 +583,13 @@ class Scanner:
                 elif decision is False:
                     excluded.add(c["id"])
             tables = [*self.store.tables(ds["id"]), *builtin_tables(ds.get("dialect"))]
-            origins = inherited_pii(tables, columns, own, excluded)
+
+            def outside(schema: str, table: str, column: str) -> bool:
+                decision = patterns.decide(schema, table, column) if patterns else None
+                return bool(auto and pii_name_rule(column)) if decision is None else decision
+
+            judged = auto or bool(patterns and patterns.include)
+            origins = inherited_pii(tables, columns, own, excluded, outside if judged else None)
             for c in columns:
                 label = labels[c["id"]]
                 origin = origins.get(c["id"])

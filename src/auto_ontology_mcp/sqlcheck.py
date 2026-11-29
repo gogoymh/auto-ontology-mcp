@@ -857,7 +857,8 @@ def pii_tables(tables: list[dict[str, Any]], pii: set[Any]) -> set[Any]:
 
 
 def inherited_pii(
-    tables: list[dict[str, Any]], columns: list[dict[str, Any]], own: set[Any], excluded: Iterable[Any] = ()
+    tables: list[dict[str, Any]], columns: list[dict[str, Any]], own: set[Any], excluded: Iterable[Any] = (),
+    outside: Callable[[str, str, str], bool] | None = None,
 ) -> dict[Any, list[str]]:
     """The view columns that hand out PII, by column id, each with the tagged columns its values come from.
 
@@ -865,11 +866,14 @@ def inherited_pii(
     untagged. A view column inherits from the tagged columns its view's lineage names (see
     view_lineage), through views of views. One that cannot be traced inherits from every source of
     its view that can hold PII (see pii_tables), written "users.*".
+
+    *outside* tells whether a (schema, table, column) of a table the catalog lacks holds PII, from
+    its name alone. Without it such a source is untraced.
     """
     # A value that is not what the scan wrote reads as unknown.
     tables = [{**t, "view_sources": t["view_sources"] if isinstance(t.get("view_sources"), list) else None} for t in tables]
     views = [t for t in tables if t.get("table_type") == "view"]
-    if not own or not views:
+    if not views or (not own and outside is None):
         return {}
     excluded = set(excluded)
     of_table: dict[Any, list[dict[str, Any]]] = {}
@@ -884,8 +888,14 @@ def inherited_pii(
     def label(c: dict[str, Any]) -> str:
         return ".".join(part for part in (c.get("schema_name"), c["table_name"], c["name"]) if part)
 
-    def traced(refs: list[list[str]]) -> set[str] | None:
-        """The tagged columns that feed *refs*; None when one of them is no column of the catalog."""
+    def cataloged(db: str, table: str) -> bool:
+        return any(
+            not db or not t.get("schema_name") or t["schema_name"].casefold() == db.casefold()
+            for t in by_name.get(table.casefold(), [])
+        )
+
+    def traced(refs: list[list[str]], schema: str) -> set[str] | None:
+        """The tagged columns that feed *refs* of a view in *schema*; None when one of them cannot be told."""
         found: set[str] = set()
         for db, table, name in refs:
             hits = [
@@ -893,7 +903,11 @@ def inherited_pii(
                 if not db or not c.get("schema_name") or c["schema_name"].casefold() == db.casefold()
             ]
             if not hits:
-                return None
+                if outside is None or cataloged(db, table):
+                    return None
+                # Unqualified, it is read from the schema of the view.
+                if outside(db or schema, table, name):
+                    found.add(".".join(part for part in (db or schema, table, name) if part))
             for c in hits:
                 found |= {label(c)} if c["id"] in own else origins.get(c["id"], set())
         return found
@@ -915,7 +929,7 @@ def inherited_pii(
                     continue
                 refs = lineage.get(c["name"]) if isinstance(lineage, dict) else None
                 try:
-                    found = None if refs is None else traced(refs)
+                    found = None if refs is None else traced(refs, view.get("schema_name") or "")
                 except (AttributeError, TypeError, ValueError):
                     found = None
                 if found is None:
@@ -1172,6 +1186,46 @@ def _pii_lineage(
     return lambda column: set().union(*(tagged(ref) for ref in sources(column)))
 
 
+def _assumed_columns(query: exp.Expression, columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Catalog-shaped columns of the tables *query* reads that the catalog lacks (a table filter left
+    them out), as far as the query itself tells: those written with the table's name or alias, and the
+    bare ones of a SELECT that reads only that table. Raises LookupError where a star or a whole row
+    would need the table's other columns.
+    """
+    known = {((c.get("schema_name") or "").casefold(), c["table_name"].casefold()) for c in columns}
+
+    def missing(db: str, name: str) -> bool:
+        return not any(t == name.casefold() and (not db or not s or s == db.casefold()) for s, t in known)
+
+    if not any(missing(db, name) for db, name in _table_refs(query)):
+        return []
+    if any(not star.find_ancestor(exp.Count) for star in query.find_all(exp.Star)):
+        raise LookupError("a star over a table outside the catalog")
+    # Where an unqualified table goes when the catalog is keyed by schema (see analyze).
+    schemas = {schema for schema, _ in known}
+    default = next((s for s in ("public", "dbo", "main") if s in schemas), "")
+    found: set[tuple[str, str, str]] = set()
+    for scope in traverse_scope(query):
+        for column in scope.columns:
+            source = None
+            if column.table:
+                around: Scope | None = scope
+                while around is not None and column.table not in around.sources:
+                    around = around.parent
+                source = None if around is None else around.sources[column.table]
+            elif column.name.casefold() in {name.casefold() for name in scope.sources}:
+                raise LookupError("a whole row")
+            # A bare name in a subquery may belong to the query around it: left unresolved.
+            elif len(scope.selected_sources) == 1 and not scope.can_be_correlated:
+                source = next(iter(scope.selected_sources.values()))[1]
+            if (
+                isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)
+                and missing(source.db, source.name)
+            ):
+                found.add((source.db or default, source.name, column.name))
+    return [{"schema_name": s, "table_name": t, "name": n, "data_type": None} for s, t, n in sorted(found)]
+
+
 def view_lineage(
     definition: str | None, columns: list[dict[str, Any]], dialect: str | None, names: list[str]
 ) -> dict[str, list[list[str]] | None] | None:
@@ -1180,14 +1234,18 @@ def view_lineage(
     Read from the view's definition against the catalog *columns*. A column counts when its value can
     come out (login AS handle, UPPER(login), MAX(login)), not when it is only counted or tested. A
     view column that cannot be traced maps to None, and the whole view is None when its definition
-    cannot be read against the catalog.
+    cannot be read. A table outside the catalog is read as far as the definition names its columns
+    (see _assumed_columns).
     """
     try:
         tree = parse_one(definition or "", dialect)
         query = tree.expression if isinstance(tree, exp.Create) else tree
         if not isinstance(query, exp.Query):
             return None
-        if dialect == "sqlite":
+        assumed = _assumed_columns(query, columns)
+        columns = [*columns, *assumed]
+        # Not over a table outside the catalog: its "x" may be a column the query is the only one to name.
+        if dialect == "sqlite" and not assumed:
             _quoted_strings(query, columns)
         analysis = analyze(query, columns, dialect)
         if not analysis.qualified or len(analysis.tree.selects) != len(names):
