@@ -63,13 +63,22 @@ def test_guard_rejects_dangerous_functions(dialect, sql):
 
 
 def test_run_sql_truncates_oversized_values(svc):
-    marker = f"... [{200000:,} chars truncated]"
+    marker = f"... [truncated, {200000:,} chars in total]"
     cell = svc.run_sql("SELECT printf('%.*c', 200000, 'x') AS v FROM orders LIMIT 1")["rows"][0][0]
     assert cell[:_MAX_VALUE_CHARS] == "x" * _MAX_VALUE_CHARS
     assert cell.endswith(marker)
     assert len(cell) == _MAX_VALUE_CHARS + len(marker)
     status = svc.run_sql("SELECT status FROM orders LIMIT 1")["rows"][0][0]
     assert status in {"Delivered", "Shipped", "Placed", "Cancelled", "Returned"}
+
+
+def test_sqlite_never_builds_an_oversized_value(svc):
+    # Past SQLITE_LIMIT_LENGTH printf yields NULL and replace raises "string or blob too big".
+    assert svc.run_sql("SELECT printf('%.*c', 300000000, 'x') AS v FROM orders LIMIT 1")["rows"] == [[None]]
+    with pytest.raises(Exception, match="too big"):
+        svc.run_sql(
+            "SELECT replace(printf('%.*c', 1000000, 'x'), 'x', printf('%.*c', 100, 'y')) AS v FROM orders LIMIT 1"
+        )
 
 
 @pytest.mark.parametrize(
