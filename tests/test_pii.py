@@ -1870,24 +1870,30 @@ OUTSIDE = {
     [
         # Through a view to a table of the catalog, and through two views to a table outside it.
         ("SELECT handle AS h, status FROM contacts", ["h", "status"],
-         {"h": [["", "users", "login"]], "status": [["", "users", "status"]]}),
-        ("SELECT HANDLE FROM Contacts", ["HANDLE"], {"HANDLE": [["", "users", "login"]]}),
-        ("SELECT n2 FROM chain", ["n2"], {"n2": [["", "accounts", "secret"]]}),
+         {"h": [["", "contacts", "handle", [["", "users", "login"]]]],
+          "status": [["", "contacts", "status", [["", "users", "status"]]]]}),
+        ("SELECT HANDLE FROM Contacts", ["HANDLE"],
+         {"HANDLE": [["", "contacts", "handle", [["", "users", "login"]]]]}),
+        ("SELECT n2 FROM chain", ["n2"],
+         {"n2": [["", "chain", "n2", [["", "holders", "nick", [["", "accounts", "secret"]]]]]]}),
         ("SELECT upper(nick) || plan AS both, 1 AS one, count(nick) AS n FROM holders", ["both", "one", "n"],
-         {"both": [["", "accounts", "plan"], ["", "accounts", "secret"]], "one": [], "n": []}),
+         {"both": [["", "holders", "nick", [["", "accounts", "secret"]]],
+                   ["", "holders", "plan", [["", "accounts", "plan"]]]], "one": [], "n": []}),
         ("SELECT handle FROM contacts UNION ALL SELECT nick FROM holders", ["handle"],
-         {"handle": [["", "accounts", "secret"], ["", "users", "login"]]}),
+         {"handle": [["", "contacts", "handle", [["", "users", "login"]]],
+                     ["", "holders", "nick", [["", "accounts", "secret"]]]]}),
         # With the columns of what is outside the catalog: a star, also over a star, and a bare name of two tables.
         ("SELECT * FROM accounts", ["id", "secret", "plan"],
          {"id": [["", "accounts", "id"]], "secret": [["", "accounts", "secret"]], "plan": [["", "accounts", "plan"]]}),
         ("SELECT * FROM wide", ["id", "secret", "plan"],
-         {"id": [["", "accounts", "id"]], "secret": [["", "accounts", "secret"]], "plan": [["", "accounts", "plan"]]}),
+         {c: [["", "wide", c, [["", "accounts", c]]]] for c in ("id", "secret", "plan")}),
         ("SELECT secret, label FROM accounts, states", ["secret", "label"],
          {"secret": [["", "accounts", "secret"]], "label": [["", "states", "label"]]}),
         # Unknown, column by column: a source that cannot be read, a view whose definition cannot, one
         # that never ends at a table, and a name that is not in the database.
         ("SELECT c.handle, u.status, o.x FROM contacts c JOIN users u ON u.id = c.id JOIN opaque o ON o.id = u.id",
-         ["handle", "status", "x"], {"handle": [["", "users", "login"]], "status": [["", "users", "status"]], "x": None}),
+         ["handle", "status", "x"],
+         {"handle": [["", "contacts", "handle", [["", "users", "login"]]]], "status": [["", "users", "status"]], "x": None}),
         ("SELECT x FROM broken", ["x"], {"x": None}),
         ("SELECT x FROM loop", ["x"], {"x": None}),
         ("SELECT missing FROM nowhere", ["missing"], {"missing": None}),
@@ -1905,7 +1911,8 @@ def test_traced_lineage_through_views_outside_the_catalog(definition, names, exp
         # A source is named with the schema it was found in, whatever the definition leaves out.
         ("SELECT secret FROM sales.accounts", ["secret"], {"secret": [["sales", "accounts", "secret"]]}),
         ("SELECT secret FROM accounts", ["secret"], {"secret": [["sales", "accounts", "secret"]]}),
-        ("SELECT nick FROM sales.holders", ["nick"], {"nick": [["sales", "accounts", "secret"]]}),
+        ("SELECT nick FROM sales.holders", ["nick"],
+         {"nick": [["sales", "holders", "nick", [["sales", "accounts", "secret"]]]]}),
         # users of the catalog and sales.users outside it are not told apart: both are unknown.
         ("SELECT a.secret, u.login FROM sales.users a JOIN users u ON u.id = a.id", ["secret", "login"],
          {"secret": None, "login": None}),
@@ -1925,7 +1932,7 @@ def test_traced_lineage_keeps_oracle_names():
     relations = {("", "ACCOUNTS"): (["ID", "SECRET"], None), ("", "HOLDERS"): (["NICK"], "SELECT secret AS nick FROM accounts")}
     for definition in ("SELECT nick FROM holders", "SELECT * FROM holders"):
         found = trace("oracle", "", {("", "USERS"): ["ID", "LOGIN"]}, relations, definition, ["NICK"])
-        assert found == {"NICK": [["", "ACCOUNTS", "SECRET"]]}, definition
+        assert found == {"NICK": [["", "HOLDERS", "NICK", [["", "ACCOUNTS", "SECRET"]]]]}, definition
 
 
 def test_view_over_unscanned_table_inherits_pattern(settings, lineage_db, hold_wal):
@@ -2846,6 +2853,132 @@ def test_unnamed_new_column_of_unscanned_catalog_table(settings, star_db, hold_w
     assert motto["pii"] == 0 and motto["sample_values"] == ["plain-motto"]
     remark = view_col(svc, "everything.remark")
     assert remark["pii"] == 1 and remark["pii_from"] == ["users.*"] and remark["sample_values"] is None
+
+
+def flat_lineage(monkeypatch) -> None:
+    """traced_lineage as the previous version stored it: nothing of the views it passes through."""
+    real = catalog.traced_lineage
+
+    def flat(refs):
+        for ref in refs:
+            yield from flat(ref[3]) if len(ref) == 4 else [ref]
+
+    def traced(view, columns_of, outside, dialect):
+        lineage = real(view, columns_of, outside, dialect)
+        return {name: None if refs is None else list(flat(refs)) for name, refs in (lineage or {}).items()}
+
+    monkeypatch.setattr(catalog, "traced_lineage", traced)
+
+
+@pytest.mark.parametrize("view,reach,shown", [("relayed", "reach", "shown"), ("onward", "far", "near")])
+def test_column_of_view_outside_catalog_inherits_pattern(settings, star_db, hold_wal, view, reach, shown):
+    # The pattern names a column of all_states, which no scan has read: only *view* is added.
+    add_column(star_db, "states", "contact", f"{CANARY}-contact")
+    redefine(
+        star_db,
+        "CREATE VIEW relayed AS SELECT contact AS reach, label AS shown FROM all_states",
+        "CREATE VIEW onward AS SELECT reach AS far, shown AS near FROM relayed",
+    )
+    svc = new_service(settings)
+    hold_wal()
+    rec = Recorder(svc)
+    out = svc.add_datasource("people", f"sqlite:///{star_db}", tables=[view], pii_columns=["all_states.contact"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(svc.describe_table(view)).casefold()
+    assert out["scan"]["pii_inherited"] == {f"{view}.{reach}": ["all_states.contact"]}
+    tagged = view_col(svc, f"{view}.{reach}")
+    assert tagged["pii"] == 1 and tagged["sample_values"] is None
+    assert view_col(svc, f"{view}.{shown}")["sample_values"] == ["plain-state"]
+
+    # The tag holds over a restart, from the stored lineage.
+    svc = new_service(settings)
+    assert view_col(svc, f"{view}.{reach}")["pii_from"] == ["all_states.contact"]
+    assert view_col(svc, f"{view}.{shown}")["sample_values"] == ["plain-state"]
+
+
+def test_column_of_view_outside_catalog_inherits_name_rule(settings, star_db, hold_wal):
+    # No rule matches reach, nor way, the name mailed gives it: only all_states.email tells.
+    add_column(star_db, "states", "reach", f"{CANARY}-reach")
+    redefine(
+        star_db,
+        "DROP VIEW all_states",
+        "CREATE VIEW all_states AS SELECT label, reach AS email FROM states",
+        "CREATE VIEW mailed AS SELECT email AS way, label AS shown FROM all_states",
+    )
+    svc = new_service(settings)
+    hold_wal()
+    rec = Recorder(svc)
+    out = svc.add_datasource("people", f"sqlite:///{star_db}", tables=["mailed"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert out["scan"]["pii_inherited"] == {"mailed.way": ["all_states.email"]}
+    assert view_col(svc, "mailed.way")["sample_values"] is None
+    assert view_col(svc, "mailed.shown")["sample_values"] == ["plain-state"]
+
+
+def test_excluded_column_of_view_outside_catalog(settings, star_db, hold_wal):
+    add_column(star_db, "states", "contact", "plain-contact")
+    redefine(star_db, "CREATE VIEW relayed AS SELECT contact AS reach FROM all_states")
+    svc = new_service(settings)
+    hold_wal()
+    out = svc.add_datasource(
+        "people", f"sqlite:///{star_db}", tables=["relayed"], pii_columns=["states.contact", "!all_states.contact"]
+    )
+
+    assert "relayed.reach" not in out["scan"].get("pii_inherited", {})
+    reach = view_col(svc, "relayed.reach")
+    assert reach["pii"] == 0 and reach["sample_values"] == ["plain-contact"]
+
+
+@pytest.mark.parametrize("cataloged_since", [False, True])
+def test_startup_withholds_lineage_traced_past_views_outside_catalog(
+    settings, star_db, monkeypatch, hold_wal, caplog, cataloged_since
+):
+    # A store as the previous version left it: relayed traced to states, past all_states, and reach sampled.
+    add_column(star_db, "states", "contact", f"{CANARY}-contact")
+    redefine(
+        star_db,
+        "CREATE VIEW relayed AS SELECT contact AS reach, label AS shown FROM all_states",
+    )
+    with monkeypatch.context() as old:
+        flat_lineage(old)
+        svc = new_service(settings)
+        svc.add_datasource(
+            "people", f"sqlite:///{star_db}", tables=["relayed", "state_labels"], pii_columns=["all_states.contact"]
+        )
+        if cataloged_since:
+            svc.scan_datasource("people", tables=["all_states"], pii_columns=["all_states.contact"])
+    assert view_col(svc, "relayed.reach")["pii"] == 0
+    con = sqlite3.connect(settings.store_path)
+    con.execute("DELETE FROM meta WHERE key = 'lineage_through'")
+    con.execute("UPDATE meta SET value = 0 WHERE key = 'scrub_pending'")
+    con.commit()
+    con.execute("VACUUM")
+    con.close()
+    hold_wal()
+
+    caplog.set_level(logging.INFO)
+    svc = new_service(settings)
+    for c in view_cols(svc, "relayed"):
+        assert c["pii"] == 1 and c["sample_values"] is None, c["name"]
+    # Lineage that ends at what the view names is kept.
+    assert view_col(svc, "state_labels.shown")["sample_values"] == ["plain-state"]
+    if not cataloged_since:
+        assert_scrubbed(settings)
+        assert_no_canary(svc, settings)
+        assert caplog.messages.count(SCRUBBED) == 1
+
+    # The next scan keeps the column of all_states in the lineage.
+    svc.scan_datasource("people", tables=["relayed"])
+    assert view_col(svc, "relayed.reach")["pii_from"] == ["all_states.contact"]
+    assert view_col(svc, "relayed.shown")["sample_values"] == ["plain-state"]
+
+    # Done once: the next start keeps what that scan traced.
+    svc = new_service(settings)
+    assert view_col(svc, "relayed.shown")["sample_values"] == ["plain-state"]
 
 
 def test_inherited_pii_through_views_of_views():

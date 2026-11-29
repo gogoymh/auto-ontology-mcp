@@ -721,7 +721,8 @@ class Scanner:
         keeps it off. ``pii_inherited`` lists these columns. A source a table filter left out of the
         catalog is judged by its name: the patterns, then with *auto* the name rules. So is a column
         that a cataloged table or view has gained since the scan that read it; a view column the names
-        say nothing of is followed through the view's lineage.
+        say nothing of is followed through the view's lineage. A column of a view the catalog lacks that
+        a view reads is judged and followed the same way.
         """
         tagged, untagged, cleared = [], [], 0
         by_name: dict[str, str] = {}
