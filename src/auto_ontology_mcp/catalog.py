@@ -491,10 +491,12 @@ class Scanner:
         A column tagged after it was profiled keeps nothing profiling derived from its values:
         a stale ``is_unique`` would still make it a key candidate. Idempotent, and run with no
         patterns it is the backfill for tags set before this pass existed. With *auto*, a column
-        no pattern decides is also tagged when its name matches a rule.
+        no pattern decides is also tagged when its name matches a rule. ``pii_auto_tagged`` lists
+        every column a rule matched; only the ones newly tagged are logged.
         """
         tagged, untagged, cleared = [], [], 0
         by_name: dict[str, str] = {}
+        new_by_name: dict[str, str] = {}
         with self.store.tx() as con:
             for c in self.store.columns_for_datasource(ds["id"]):
                 label = f"{_qualified_label(c)}.{c['name']}"
@@ -506,6 +508,8 @@ class Scanner:
                 if pii != bool(c.get("pii")):
                     self.store.update("catalog_column", c["id"], {"pii": pii}, con)
                     (tagged if pii else untagged).append(label)
+                    if rule:
+                        new_by_name[label] = rule
                 if pii and _holds_values(c):
                     self.store.update("catalog_column", c["id"], _stored_empty_profile(), con)
                     cleared += 1
@@ -514,8 +518,8 @@ class Scanner:
                 "PII tags on %s: %d tagged, %d untagged, %d value profiles cleared",
                 ds["name"], len(tagged), len(untagged), cleared,
             )
-        if by_name:
-            logger.info("PII tags on %s by column name: %s", ds["name"], by_name)
+        if new_by_name:
+            logger.info("PII tags on %s by column name: %s", ds["name"], new_by_name)
         pii_columns = sorted(
             f"{_qualified_label(c)}.{c['name']}" for c in self.store.columns_for_datasource(ds["id"]) if c.get("pii")
         )

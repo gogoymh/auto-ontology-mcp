@@ -9,6 +9,7 @@ move, so a server that samples nothing cannot pass for one that withholds the ri
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -234,6 +235,78 @@ def test_auto_tag_off_switch(settings, people_db):
     svc2 = new_service(settings, pii_columns=("!email", "!phone"))
     out = svc2.add_datasource("people2", f"sqlite:///{people_db}")
     assert "pii_auto_tagged" not in out["scan"] and "pii_columns" not in out["scan"]
+
+
+# ------------------------------------------------------------------ name rules at server start
+
+
+def scanned_without_name_rules(settings, path: Path, monkeypatch, **add) -> OntologyService:
+    """A store as a version without name rules left it."""
+    with monkeypatch.context() as m:
+        m.setattr(catalog, "pii_name_rule", lambda _name: None)
+        svc = new_service(settings)
+        svc.add_datasource("people", f"sqlite:///{path}", **add)
+    assert CANARY in json.dumps(column(svc, "email")["sample_values"])
+    assert CANARY in json.dumps(column(svc, "phone")["sample_values"])
+    return svc
+
+
+def test_startup_tags_scanned_columns_by_name(settings, people_db, monkeypatch):
+    scanned_without_name_rules(settings, people_db, monkeypatch)
+    svc = new_service(settings)
+    for name in ("email", "phone"):
+        c = column(svc, name)
+        assert c["pii"] == 1 and c["sample_values"] is None and c["is_unique"] is None, c
+        with pytest.raises(OntologyError, match="tagged PII"):
+            svc.lookup_values(f"users.{name}")
+    assert CANARY not in store_dump(svc)
+    assert column(svc, "status")["sample_values"] and not column(svc, "status")["pii"]
+
+
+@pytest.mark.parametrize("source", ["datasource", "environment"])
+def test_startup_keeps_saved_off_switch(settings, people_db, monkeypatch, source):
+    add = {"pii_columns": ["!users.phone"]} if source == "datasource" else {}
+    before = column(scanned_without_name_rules(settings, people_db, monkeypatch, **add), "phone")
+    env = {"pii_columns": ("!phone",)} if source == "environment" else {}
+    svc = new_service(settings, **env)
+    after = column(svc, "phone")
+    assert after["pii"] == 0 and after["sample_values"] == before["sample_values"]
+    assert after["is_unique"] == before["is_unique"]
+    assert svc.lookup_values("users.phone")["top_values"]
+    assert column(svc, "email")["pii"] == 1  # the rest is still tagged
+
+
+def test_startup_logs_columns_tagged_by_name(settings, people_db, monkeypatch, caplog):
+    scanned_without_name_rules(settings, people_db, monkeypatch)
+    caplog.set_level(logging.INFO, logger=catalog.logger.name)
+    caplog.clear()
+    new_service(settings)
+    messages = [r.getMessage() for r in caplog.records if r.getMessage().startswith("PII tags on")]
+    assert messages == [
+        "PII tags on people: 2 tagged, 0 untagged, 2 value profiles cleared",
+        "PII tags on people by column name: {'users.email': 'email_address', 'users.phone': 'phone_number'}",
+    ]
+    caplog.clear()
+    new_service(settings)
+    assert not [r for r in caplog.records if r.getMessage().startswith("PII tags on")]
+
+
+def test_knowledge_store_is_not_tagged_by_name(settings):
+    svc = new_service(settings)
+    svc.knowledge.define_entity("Friend", [{"name": "name", "type": "text"}, {"name": "email", "type": "text"}], table="friends")
+    svc.knowledge.add_records("Friend", [{"name": "Kim", "email": "kim@example.invalid"}])
+
+    def found(service: OntologyService) -> bool:
+        return "kim@example.invalid" in json.dumps(service.lookup_values("friends.email", datasource="knowledge"))
+
+    svc2 = new_service(settings)
+    assert found(svc2)
+    assert "pii_auto_tagged" not in svc2.scan_datasource("knowledge")
+    assert found(svc2)
+    # A pattern still tags it.
+    svc3 = new_service(settings, pii_columns=("friends.email",))
+    with pytest.raises(OntologyError, match="tagged PII"):
+        svc3.lookup_values("friends.email", datasource="knowledge")
 
 
 # ------------------------------------------------------------------ unreadable tags
