@@ -268,6 +268,22 @@ UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
         OR EXISTS (SELECT 1 FROM relationship WHERE evidence LIKE '%value probe failed:%')
         OR EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'relationship' AND detail LIKE '%value probe failed:%'));
 INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_view_error', 1);
+
+-- A scan now follows a view through the views outside the catalog, to the tables under them. Lineage
+-- stored earlier may end at a column of such a view, whose name tells nothing of what it hands out:
+-- lineage that names anything outside the catalog is unknown once, until the next scan.
+UPDATE catalog_table SET view_lineage = NULL
+WHERE view_lineage IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'lineage_outside')
+    AND CASE WHEN json_valid(view_lineage) THEN EXISTS (
+        SELECT 1 FROM json_each(catalog_table.view_lineage) AS col,
+            json_each(CASE WHEN col.type = 'array' THEN col.value ELSE '[]' END) AS ref
+        WHERE NOT EXISTS (
+            SELECT 1 FROM catalog_table AS t
+            WHERE t.datasource_id = catalog_table.datasource_id
+                AND lower(t.name) = lower(CASE WHEN ref.type = 'array' THEN json_extract(ref.value, '$[1]') END)
+        )
+    ) ELSE 1 END;
+INSERT OR IGNORE INTO meta (key, value) VALUES ('lineage_outside', 1);
 """
 
 JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from"}
