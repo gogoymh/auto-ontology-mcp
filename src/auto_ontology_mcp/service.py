@@ -74,6 +74,12 @@ def _shared_parent_note(shared: dict[str, Any]) -> str:
     )
 
 
+def _tags_by_name(ds: dict[str, Any]) -> bool:
+    """Whether column names alone tag PII. Not in the knowledge store: its values were saved to be
+    found again, and search and fetch return them anyway. Patterns still tag its columns."""
+    return ds["name"] != KNOWLEDGE_DS
+
+
 # The prepared documents cost about 0.9 KB per field (measured at 20,000 documents). A cache entry
 # is kept below this size, so a large catalog is rebuilt per call rather than held in memory.
 DOCS_CACHE_MAX_FIELDS = 20_000
@@ -108,10 +114,10 @@ class OntologyService:
         self._apply_pii_tags()
 
     def _apply_pii_tags(self) -> None:
-        """Tag PII columns already in the catalog, so patterns set since the last scan hold at once."""
+        """Tag PII columns already in the catalog, so patterns and name rules hold without a re-scan."""
         for ds in self.store.datasources():
             try:
-                self.scanner.tag_pii(ds, self._pii_patterns(ds))
+                self.scanner.tag_pii(ds, self._pii_patterns(ds), auto=_tags_by_name(ds))
             except Exception:  # noqa: BLE001
                 logger.warning("Could not apply PII tags to %s", ds["name"], exc_info=True)
 
@@ -356,7 +362,7 @@ class OntologyService:
             ds = {**ds, "pii_columns": merged}
         table_filter, filter_source = self._table_filter(ds, tables)
         summary = self.scanner.scan(
-            ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds), auto_pii=True
+            ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds), auto_pii=_tags_by_name(ds)
         )
         if table_filter is not None:
             summary["table_filter_source"] = filter_source
