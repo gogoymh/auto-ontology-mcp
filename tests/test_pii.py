@@ -2694,6 +2694,102 @@ def test_unchanged_unscanned_catalog_table_keeps_samples(settings, lineage_db, h
     assert view_cols(svc, "users") == users
 
 
+@pytest.fixture()
+def star_db(lineage_db: Path) -> Path:
+    """lineage_db with all_states, a star over states, a table without a tagged column."""
+    redefine(lineage_db, "CREATE VIEW all_states AS SELECT * FROM states")
+    return lineage_db
+
+
+def add_column(path: Path, table: str, column: str, value: str) -> None:
+    redefine(path, f"ALTER TABLE {table} ADD COLUMN {column} TEXT", f"UPDATE {table} SET {column} = '{value}'")
+
+
+def test_new_column_of_unscanned_catalog_table_inherits_pattern(settings, star_db, hold_wal):
+    # The whole database is scanned, then states gains contact. Only all_states is scanned again, with
+    # a pattern on a column the catalog's states does not have.
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{star_db}", pii_columns=list(LINEAGE_PII))
+    add_column(star_db, "states", "contact", f"{CANARY}-contact")
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["all_states"], pii_columns=["states.contact"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(svc.describe_table("all_states")).casefold()
+    assert out["pii_inherited"]["all_states.contact"] == ["states.contact"]
+    contact = view_col(svc, "all_states.contact")
+    assert contact["pii"] == 1 and contact["pii_from"] == ["states.contact"] and contact["sample_values"] is None
+    with pytest.raises(OntologyError, match="tagged PII"):
+        svc.lookup_values("all_states.contact")
+    assert view_col(svc, "all_states.label")["sample_values"] == ["plain-state"]
+
+    # The tag holds over a restart, from the stored lineage.
+    svc = new_service(settings)
+    assert view_col(svc, "all_states.contact")["pii_from"] == ["states.contact"]
+
+
+def test_new_column_of_unscanned_catalog_table_inherits_name_rule(settings, star_db, hold_wal):
+    # No pattern names anything of states. mailed hands the email it gains out under a name no rule
+    # matches, so only the source column's name tells.
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{star_db}", pii_columns=list(LINEAGE_PII))
+    add_column(star_db, "states", "email", f"{CANARY}-email")
+    redefine(star_db, "CREATE VIEW mailed AS SELECT email AS way FROM states")
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["mailed"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert out["pii_inherited"]["mailed.way"] == ["states.email"]
+    assert view_col(svc, "mailed.way")["sample_values"] is None
+
+    svc.scan_datasource("people", tables=["mailed"], pii_columns=["!states.email"])
+    way = view_col(svc, "mailed.way")
+    assert way["pii"] == 0 and way["pii_from"] is None and CANARY in json.dumps(way["sample_values"])
+
+
+def test_new_column_behind_unscanned_catalog_view_inherits_pattern(settings, star_db, hold_wal):
+    # relayed reads contact through all_states, which the catalog keeps without that column, and only
+    # relayed is scanned.
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{star_db}", pii_columns=list(LINEAGE_PII))
+    add_column(star_db, "states", "contact", f"{CANARY}-contact")
+    redefine(star_db, "CREATE VIEW relayed AS SELECT contact AS reach, label AS shown FROM all_states")
+    rec = Recorder(svc)
+    out = svc.scan_datasource("people", tables=["relayed"], pii_columns=["states.contact"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    assert CANARY not in json.dumps(svc.describe_table("relayed")).casefold()
+    assert out["pii_inherited"]["relayed.reach"] == ["states.contact"]
+    reach = view_col(svc, "relayed.reach")
+    assert reach["pii"] == 1 and reach["sample_values"] is None
+    assert view_col(svc, "relayed.shown")["sample_values"] == ["plain-state"]
+
+
+def test_unnamed_new_column_of_unscanned_catalog_table(settings, star_db, hold_wal):
+    # A name no pattern or rule matches tells nothing: the column is untraced as before. states has no
+    # tagged column, users has.
+    svc = new_service(settings)
+    hold_wal()
+    svc.add_datasource("people", f"sqlite:///{star_db}", pii_columns=list(LINEAGE_PII))
+    add_column(star_db, "states", "motto", "plain-motto")
+    add_column(star_db, "users", "remark", f"{CANARY}-remark")
+    rec = Recorder(svc)
+    svc.scan_datasource("people", tables=["all_states", "everything"])
+
+    assert CANARY not in rec.text().casefold()
+    assert_no_canary(svc, settings)
+    motto = view_col(svc, "all_states.motto")
+    assert motto["pii"] == 0 and motto["sample_values"] == ["plain-motto"]
+    remark = view_col(svc, "everything.remark")
+    assert remark["pii"] == 1 and remark["pii_from"] == ["users.*"] and remark["sample_values"] is None
+
+
 def test_inherited_pii_through_views_of_views():
     def view(name, sources, lineage):
         return {"id": name, "schema_name": "", "name": name, "table_type": "view", "view_sources": sources, "view_lineage": lineage}

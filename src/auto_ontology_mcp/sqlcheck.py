@@ -867,8 +867,10 @@ def inherited_pii(
     view_lineage), through views of views. One that cannot be traced inherits from every source of
     its view that can hold PII (see pii_tables), written "users.*".
 
-    *outside* tells whether a (schema, table, column) of a table the catalog lacks holds PII, from
-    its name alone. Without it such a source is untraced.
+    *outside* tells whether a (schema, table, column) the catalog lacks holds PII, from its name
+    alone: a column of a table outside the catalog, or one a cataloged table has gained since it was
+    read. Without it such a source is untraced, as is a column of a cataloged table it does not tag.
+    A column a cataloged view has gained is followed through that view's lineage.
     """
     # A value that is not what the scan wrote reads as unknown.
     tables = [{**t, "view_sources": t["view_sources"] if isinstance(t.get("view_sources"), list) else None} for t in tables]
@@ -888,13 +890,37 @@ def inherited_pii(
     def label(c: dict[str, Any]) -> str:
         return ".".join(part for part in (c.get("schema_name"), c["table_name"], c["name"]) if part)
 
-    def cataloged(db: str, table: str) -> bool:
-        return any(
-            not db or not t.get("schema_name") or t["schema_name"].casefold() == db.casefold()
-            for t in by_name.get(table.casefold(), [])
-        )
+    def cataloged(db: str, table: str) -> list[dict[str, Any]]:
+        return [
+            t for t in by_name.get(table.casefold(), [])
+            if not db or not t.get("schema_name") or t["schema_name"].casefold() == db.casefold()
+        ]
 
-    def traced(refs: list[list[str]], schema: str) -> set[str] | None:
+    def gained(sources: list[dict[str, Any]], name: str, schema: str, depth: int) -> set[str] | None:
+        """traced for a column *name* that the catalog's *sources* lack: they have changed since."""
+        found: set[str] = set()
+        told = True
+        for t in sources:
+            place = t.get("schema_name") or schema
+            if t.get("table_type") != "view":
+                # A name that tells nothing can be a tagged column renamed: left untraced.
+                if outside is not None and outside(place, t["name"], name):
+                    found.add(".".join(part for part in (place, t["name"], name) if part))
+                else:
+                    told = False
+                continue
+            lineage = t.get("view_lineage")
+            refs = next(
+                (v for k, v in lineage.items() if k.casefold() == name.casefold()), None
+            ) if isinstance(lineage, dict) else None
+            deeper = None if refs is None or depth >= 8 else traced(refs, t.get("schema_name") or "", depth + 1)
+            if deeper is None:
+                told = False
+            else:
+                found |= deeper
+        return found if found or told else None
+
+    def traced(refs: list[list[str]], schema: str, depth: int = 0) -> set[str] | None:
         """The tagged columns that feed *refs* of a view in *schema*; None when one of them cannot be told."""
         found: set[str] = set()
         for db, table, name in refs:
@@ -903,10 +929,16 @@ def inherited_pii(
                 if not db or not c.get("schema_name") or c["schema_name"].casefold() == db.casefold()
             ]
             if not hits:
-                if outside is None or cataloged(db, table):
+                sources = cataloged(db, table)
+                if sources:
+                    more = gained(sources, name, schema, depth)
+                    if more is None:
+                        return None
+                    found |= more
+                elif outside is None:
                     return None
                 # Unqualified, it is read from the schema of the view.
-                if outside(db or schema, table, name):
+                elif outside(db or schema, table, name):
                     found.add(".".join(part for part in (db or schema, table, name) if part))
             for c in hits:
                 found |= {label(c)} if c["id"] in own else origins.get(c["id"], set())
