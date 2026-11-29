@@ -284,6 +284,28 @@ WHERE view_lineage IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'l
         )
     ) ELSE 1 END;
 INSERT OR IGNORE INTO meta (key, value) VALUES ('lineage_outside', 1);
+
+-- Lineage now keeps the columns of the views outside the catalog it passes through, so their names can
+-- be judged. Earlier lineage lacks them: where no ref names a source that is not a table of the
+-- catalog (a view outside it then, cataloged since or not), it is unknown once, until the next scan.
+UPDATE catalog_table SET view_lineage = NULL
+WHERE view_lineage IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'lineage_through')
+    AND CASE WHEN json_valid(view_lineage) AND json_valid(view_sources) THEN EXISTS (
+        SELECT 1 FROM (
+            SELECT lower(CASE WHEN type = 'array' THEN json_extract(value, '$[1]') END) AS name
+            FROM json_each(catalog_table.view_sources)
+        ) AS source
+        WHERE NOT EXISTS (
+            SELECT 1 FROM catalog_table AS t
+            WHERE t.datasource_id = catalog_table.datasource_id
+                AND t.table_type IS NOT 'view' AND lower(t.name) = source.name
+        ) AND NOT EXISTS (
+            SELECT 1 FROM json_each(catalog_table.view_lineage) AS col,
+                json_each(CASE WHEN col.type = 'array' THEN col.value ELSE '[]' END) AS ref
+            WHERE lower(CASE WHEN ref.type = 'array' THEN json_extract(ref.value, '$[1]') END) = source.name
+        )
+    ) ELSE 1 END;
+INSERT OR IGNORE INTO meta (key, value) VALUES ('lineage_through', 1);
 """
 
 JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from"}

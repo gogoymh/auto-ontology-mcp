@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any, Callable, Iterable, Iterator
 
 import sqlglot
@@ -871,7 +872,8 @@ def inherited_pii(
     alone: a column of a table outside the catalog, or one a cataloged table has gained since it was
     read. Without it such a source is untraced, as is a column of a cataloged table it does not tag.
     A column a cataloged view has gained is judged by its name too: True is the source, False (a
-    pattern keeps it untagged) hands out nothing, and None follows the view's lineage.
+    pattern keeps it untagged) hands out nothing, and None follows the view's lineage. So is a column
+    of a view the catalog lacks that the lineage passes through (see traced_lineage).
     """
     # A value that is not what the scan wrote reads as unknown.
     tables = [{**t, "view_sources": t["view_sources"] if isinstance(t.get("view_sources"), list) else None} for t in tables]
@@ -926,10 +928,27 @@ def inherited_pii(
                 found |= deeper
         return found if found or told else None
 
-    def traced(refs: list[list[str]], schema: str, depth: int = 0) -> set[str] | None:
+    def traced(refs: list[list[Any]], schema: str, depth: int = 0) -> set[str] | None:
         """The tagged columns that feed *refs* of a view in *schema*; None when one of them cannot be told."""
         found: set[str] = set()
-        for db, table, name in refs:
+        for ref in refs:
+            if not isinstance(ref, list) or len(ref) not in (3, 4):
+                raise ValueError("not a source of a view column")
+            db, table, name, *through = ref
+            # Unqualified, it is read from the schema of the view.
+            place = db or schema
+            # Through a view the catalog lacked. A table of its name in the catalog is what it was before
+            # it became that view; a view of its name was cataloged since, and is read like any other.
+            if through and not any(t.get("table_type") == "view" for t in cataloged(db, table)):
+                decision = None if outside is None else outside(place, table, name)
+                if decision:
+                    found.add(".".join(part for part in (place, table, name) if part))
+                elif decision is None:
+                    more = traced(through[0], place, depth)
+                    if more is None:
+                        return None
+                    found |= more
+                continue
             hits = [
                 c for c in named.get((table.casefold(), name.casefold()), [])
                 if not db or not c.get("schema_name") or c["schema_name"].casefold() == db.casefold()
@@ -943,9 +962,8 @@ def inherited_pii(
                     found |= more
                 elif outside is None:
                     return None
-                # Unqualified, it is read from the schema of the view.
-                elif outside(db or schema, table, name):
-                    found.add(".".join(part for part in (db or schema, table, name) if part))
+                elif outside(place, table, name):
+                    found.add(".".join(part for part in (place, table, name) if part))
             for c in hits:
                 found |= {label(c)} if c["id"] in own else origins.get(c["id"], set())
         return found
@@ -1318,6 +1336,9 @@ def traced_lineage(
 ) -> dict[str, list[list[str]] | None] | None:
     """view_lineage of *view*, a view as a scan reads it, traced through the views the catalog lacks.
 
+    A column that comes through such a view is [schema, view, column, what feeds that column in turn],
+    so the patterns and name rules can judge the view's column by its name (see inherited_pii).
+
     *columns_of* gives the catalog's columns of the tables of a name. *outside* reads what a
     (schema, name) the catalog lacks is, for a view in a schema: a record like *view*, or None where
     that cannot be told. Its columns let a star over it be traced, and a view among them is followed
@@ -1348,25 +1369,30 @@ def traced_lineage(
         return lineage
     inner: dict[str, dict[str, list[list[str]] | None] | None] = {}
     for column, refs in lineage.items():
-        found: set[tuple[str, str, str]] | None = set()
+        found: list[list[Any]] | None = []
         for db, table, name in refs or []:
             key = table.casefold()
             source = beyond.get(key)
             if key not in beyond:
-                found.add((db, table, name))
+                found.append([db, table, name])
             elif source is None:
                 found = None
             elif source["kind"] != "view":
-                found.add((source["schema"], source["name"], name))
+                found.append([source["schema"], source["name"], name])
             else:
                 if key not in inner:
                     inner[key] = traced_lineage(source, columns_of, outside, dialect, depth + 1)
-                deeper = next((v for k, v in (inner[key] or {}).items() if k.casefold() == name.casefold()), None)
-                found = None if deeper is None else found | {(d, t, n) for d, t, n in deeper}
+                own, deeper = next(
+                    ((k, v) for k, v in (inner[key] or {}).items() if k.casefold() == name.casefold()), (name, None)
+                )
+                if deeper is None:
+                    found = None
+                else:
+                    found.append([source["schema"], source["name"], own, deeper])
             if found is None:
                 break
         if refs is not None:
-            lineage[column] = None if found is None else sorted(list(ref) for ref in found)
+            lineage[column] = None if found is None else [ref for ref, _ in groupby(sorted(found))]
     return lineage
 
 
