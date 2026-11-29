@@ -45,6 +45,7 @@ from .sqlcheck import (
     guard_sources,
     mask_pii_code,
     mask_pii_literals,
+    pii_outputs,
     mask_pii_markdown,
     mask_text,
     normalize_sql,
@@ -159,22 +160,42 @@ class OntologyService:
         table = (tbl.get("schema_name") or None, tbl["name"]) if tbl else None
         return mask_pii_code(expression, columns, self.dialect(ds), table)
 
+    def _measure_pii(self, ds: dict[str, Any], term: dict[str, Any], expression: str, columns: list[dict[str, Any]]) -> list[str]:
+        """The PII columns whose values the measure *expression* can return."""
+        if not any(c.get("pii") for c in columns):
+            return []
+        tbl = self.store.table(term["primary_table_id"]) if term.get("primary_table_id") else None
+        if tbl is None:
+            return []
+        return pii_outputs(expression, columns, self.dialect(ds), (tbl.get("schema_name") or None, tbl["name"]))
+
     def _mask_stored_attributes(self, ds: dict[str, Any]) -> int:
-        """Mask the SQL attributes of *ds* and their changelog entries; how many attributes changed."""
+        """Mask the SQL attributes of *ds* and their changelog entries, and drop the measured values
+        that are PII; how many attributes had a literal masked."""
         columns, dialect = self._query_columns(ds), self.dialect(ds)
         terms = {t["name"]: t for t in self.store.terms(ds["id"])}
         by_id = {t["id"]: t for t in terms.values()}
         attributes = []
+        masked = dropped = 0
         for s in self.store.sql_attributes_for_datasource(ds["id"]):
-            found = self._mask_attribute(ds, by_id[s["term_id"]], s["expression"], columns)
-            if not found.values:
-                continue
+            term = by_id[s["term_id"]]
+            found = self._mask_attribute(ds, term, s["expression"], columns)
             validation = dict(s.get("validation") or {})
-            if validation.get("probe"):
-                validation["probe"] = mask_pii_literals(validation["probe"], columns, dialect).sql
-            attributes.append(
-                (s["id"], {"expression": found.sql, "description": mask_text(s.get("description"), found.values), "validation": validation})
-            )
+            values: dict[str, Any] = {}
+            if found.values:
+                masked += 1
+                if validation.get("probe"):
+                    validation["probe"] = mask_pii_literals(validation["probe"], columns, dialect).sql
+                values = {"expression": found.sql, "description": mask_text(s.get("description"), found.values), "validation": validation}
+            if "value_over_whole_table" in validation:
+                withheld = self._measure_pii(ds, term, s["expression"], columns)
+                if withheld:
+                    dropped += 1
+                    del validation["value_over_whole_table"]
+                    validation["pii_withheld"] = withheld
+                    values["validation"] = validation
+            if values:
+                attributes.append((s["id"], values))
         entries = []
         for row in self.store.all("SELECT seq, detail FROM changelog WHERE entity_type = 'sql_attribute' AND action = 'upsert'"):
             detail = row["detail"] or {}
@@ -190,7 +211,9 @@ class OntologyService:
                     self.store.update("sql_attribute", sid, values, con)
                 con.executemany("UPDATE changelog SET detail = json_set(detail, '$.expression', ?) WHERE seq = ?", entries)
                 self.store.mark_scrub(con)
-        return len(attributes)
+        if dropped:
+            logger.info("Dropped the stored PII values of %d measures of %s", dropped, ds["name"])
+        return masked
 
     def _mask_stored_terms(self) -> int:
         """Mask the definitions and bodies of all Terms; how many Terms changed."""
@@ -1174,6 +1197,7 @@ class OntologyService:
     def _validate_attribute(self, ds: dict[str, Any], term: dict[str, Any], expression: str, kind: str) -> dict[str, Any]:
         dialect = self.dialect(ds)
         tbl = self.store.table(term["primary_table_id"]) if term.get("primary_table_id") else None
+        withheld: list[str] = []
         if kind in ("join", "query"):
             try:
                 tree = guard_readonly(expression, dialect)
@@ -1189,6 +1213,11 @@ class OntologyService:
                 probe = f"SELECT COUNT(*) FROM {frm} WHERE {expression}"
             else:
                 probe = f"SELECT {expression} AS value FROM {frm}"
+                if kind == "measure":
+                    withheld = self._measure_pii(ds, term, expression, self._query_columns(ds))
+                    if withheld:
+                        # The database still checks the expression, but returns only whether it is NULL.
+                        probe = f"SELECT CASE WHEN (\n{expression}\n) IS NULL THEN 0 ELSE 1 END AS value FROM {frm}"
             try:
                 probe_tree = guard_readonly(probe, dialect)
                 guard_sources(probe_tree, self._catalog_tables(ds))
@@ -1209,6 +1238,9 @@ class OntologyService:
         result: dict[str, Any] = {"ok": True, "checked_at": now(), "probe": probe}
         if kind == "filter" and rows:
             result["matching_rows"] = rows[0][0]
+        elif withheld:
+            logger.info("Stored no value of a measure that returns PII: %s", ", ".join(withheld))
+            result["pii_withheld"] = withheld
         elif kind == "measure" and rows:
             result["value_over_whole_table"] = rows[0][0]
         return result

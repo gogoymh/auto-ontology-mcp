@@ -22,7 +22,7 @@ from auto_ontology_mcp import store as store_module
 from auto_ontology_mcp.catalog import PiiPatterns
 from auto_ontology_mcp.profiling import pii_column_names, pii_name_rule
 from auto_ontology_mcp.service import OntologyError, OntologyService
-from auto_ontology_mcp.sqlcheck import MaskedSql
+from auto_ontology_mcp.sqlcheck import MaskedSql, pii_outputs
 
 CANARY = "pii-canary-7f3a9c"
 SCRUBBED = "Scrubbed deleted values from the store files"
@@ -844,3 +844,108 @@ def test_plain_attributes_and_bodies_are_kept(settings, people_db):
     out = svc.knowledge.save_concept("Vip Rule", "Plain `status = 'open'`.", body=body)
     assert "pii_masked" not in out
     assert concept(svc) == {"description": "Plain `status = 'open'`.", "body": body}
+
+
+# ------------------------------------------------------------------ measured values
+
+
+def measured(svc: OntologyService, name: str = "Measure") -> dict:
+    return attributes(svc)[name]["validation"]
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "MAX(users.email)",
+        "MIN(email)",
+        "'x' || MAX(lower(users.email))",
+        "(SELECT MAX(u.email) FROM users u)",
+        "(SELECT MAX(e) FROM (SELECT email AS e FROM users) t)",
+        "MAX(CASE WHEN users.status = 'open' THEN users.phone END)",
+        "MAX(users.email) -- latest",
+    ],
+)
+def test_measure_of_pii_stores_no_value(settings, people_db, expression):
+    svc = modeled_people(settings, people_db)
+    recorder = Recorder(svc)
+    svc.save_sql_attribute("Account", "Measure", expression)
+    validation = measured(svc)
+    assert validation["ok"] and "value_over_whole_table" not in validation and validation["pii_withheld"]
+    assert recorder.statements and CANARY not in recorder.text()
+    assert CANARY not in store_dump(svc)
+    assert CANARY.encode() not in all_bytes(settings)
+    with pytest.raises(OntologyError):  # the database still checks the expression
+        svc.save_sql_attribute("Account", "Bad", "MAX(users.email) + nope(1)")
+
+
+@pytest.mark.parametrize(
+    "expression,value",
+    [
+        ("COUNT(users.email)", 12),
+        ("COUNT(DISTINCT email)", 12),
+        ("COUNT(*)", 12),
+        ("MAX(users.status)", "open"),
+        ("SUM(CASE WHEN users.email IS NOT NULL THEN 1 ELSE 0 END)", 12),
+        ("(SELECT MAX(n) FROM (SELECT COUNT(email) AS n FROM users) t)", 12),
+    ],
+)
+def test_measure_counts_keep_value(settings, people_db, expression, value):
+    svc = modeled_people(settings, people_db)
+    svc.save_sql_attribute("Account", "Measure", expression)
+    assert measured(svc)["value_over_whole_table"] == value
+    assert "pii_withheld" not in measured(svc)
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "postgres", "duckdb", "mysql", "tsql", "oracle", "snowflake", "bigquery"])
+def test_measure_counts_keep_value_in_dialects(dialect):
+    columns = [{"table_name": "users", "schema_name": None, "name": n, "data_type": "TEXT", "pii": n == "email"} for n in ("id", "email")]
+    assert pii_outputs("MAX(users.email)", columns, dialect, (None, "users")) == ["users.email"]
+    assert pii_outputs("COUNT(DISTINCT email)", columns, dialect, (None, "users")) == []
+
+
+def store_measures(svc: OntologyService) -> None:
+    svc.save_sql_attribute("Account", "Measure", "MAX(login)")
+    svc.save_sql_attribute("Account", "Rows", "COUNT(login)")
+
+
+def assert_measures_dropped(svc: OntologyService, settings) -> None:
+    assert "value_over_whole_table" not in measured(svc) and measured(svc)["pii_withheld"] == ["users.login"]
+    assert measured(svc, "Rows")["value_over_whole_table"] == 12
+    assert CANARY not in store_dump(svc)
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+def test_startup_drops_legacy_measure_values(settings, unnamed_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: the column tagged, the value stored, no mark of this pass.
+    svc = modeled_people(settings, unnamed_db, pii_columns=("login", "desk"))
+    with monkeypatch.context() as m:
+        m.setattr(service_module, "pii_outputs", lambda *args: [])
+        store_measures(svc)
+    con = sqlite3.connect(settings.store_path)
+    con.execute("DELETE FROM meta WHERE key = 'mask_measure'")
+    con.commit()
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO, logger=service_module.logger.name)
+    svc = new_service(settings)
+    assert_measures_dropped(svc, settings)
+    message = "Dropped the stored PII values of 1 measures of people"
+    assert caplog.messages.count(message) == 1
+    caplog.clear()
+    new_service(settings)
+    assert message not in caplog.messages
+
+
+@pytest.mark.parametrize("at", ["scan", "startup"])
+def test_tagging_drops_stored_measure_values(settings, unnamed_db, hold_wal, at):
+    svc = modeled_people(settings, unnamed_db)
+    hold_wal()
+    store_measures(svc)
+    assert CANARY in measured(svc)["value_over_whole_table"]
+    if at == "scan":
+        svc.scan_datasource("people", profile=False, pii_columns=["login", "desk"])
+    else:
+        svc = new_service(settings, pii_columns=("login", "desk"))
+    assert_measures_dropped(svc, settings)
