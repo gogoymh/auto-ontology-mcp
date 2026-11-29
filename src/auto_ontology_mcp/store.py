@@ -9,6 +9,7 @@ example queries, a query log and a change log.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import uuid
@@ -16,6 +17,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterator
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -212,6 +215,10 @@ CREATE INDEX IF NOT EXISTS idx_sqlattr_term ON sql_attribute (term_id);
 CREATE INDEX IF NOT EXISTS idx_rel_source ON relationship (source_column_id);
 CREATE INDEX IF NOT EXISTS idx_rel_target ON relationship (target_column_id);
 CREATE INDEX IF NOT EXISTS idx_term_table ON term (primary_table_id);
+
+-- Not 0 while values deleted from the store may still be in its files (see Store.scrub). A store
+-- scanned before this mark existed starts pending: it may hold values an earlier version cleared.
+INSERT OR IGNORE INTO meta (key, value) SELECT 'scrub_pending', EXISTS (SELECT 1 FROM catalog_column);
 """
 
 JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec"}
@@ -269,6 +276,8 @@ def _encode(value: Any) -> Any:
 class Store:
     """Thin data-access layer. One short-lived connection per operation."""
 
+    busy_timeout_s: float = 30
+
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -287,7 +296,7 @@ class Store:
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            con = sqlite3.connect(self.path, timeout=30)
+            con = sqlite3.connect(self.path, timeout=self.busy_timeout_s)
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA foreign_keys = ON")
             try:
@@ -302,6 +311,37 @@ class Store:
                 raise
             finally:
                 con.close()
+
+    def mark_scrub(self, con: sqlite3.Connection) -> None:
+        """Record, in the transaction that deletes values, that the files still hold their bytes."""
+        con.execute("UPDATE meta SET value = value + 1 WHERE key = 'scrub_pending'")
+
+    def scrub(self) -> bool:
+        """Rewrite the store and empty its WAL if values were deleted since the last time.
+
+        SQLite leaves deleted bytes in free pages and in the WAL. ``secure_delete`` reaches neither
+        the WAL's older frames nor pages freed before it was on, so the file is vacuumed instead.
+        When another process keeps the store busy, the mark stays and a later call retries.
+        """
+        with self._lock:
+            con = sqlite3.connect(self.path, timeout=self.busy_timeout_s, isolation_level=None)
+            try:
+                mark = con.execute("SELECT value FROM meta WHERE key = 'scrub_pending'").fetchone()[0]
+                if not mark:
+                    return False
+                con.execute("VACUUM")
+                if con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    logger.warning("Could not empty the WAL of %s: the store is in use, will retry", self.path)
+                    return False
+                # Only the mark read above: a deletion another process made meanwhile stays pending.
+                con.execute("UPDATE meta SET value = 0 WHERE key = 'scrub_pending' AND value = ?", (mark,))
+            except sqlite3.Error as exc:
+                logger.warning("Could not scrub deleted values from %s, will retry: %s", self.path, exc)
+                return False
+            finally:
+                con.close()
+        logger.info("Scrubbed deleted values from the store files")
+        return True
 
     # ------------------------------------------------------------------ generic
     def all(self, sql: str, params: tuple | list = ()) -> list[dict[str, Any]]:

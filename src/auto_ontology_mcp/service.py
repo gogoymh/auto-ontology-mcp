@@ -120,6 +120,7 @@ class OntologyService:
                 self.scanner.tag_pii(ds, self._pii_patterns(ds), auto=_tags_by_name(ds))
             except Exception:  # noqa: BLE001
                 logger.warning("Could not apply PII tags to %s", ds["name"], exc_info=True)
+        self.store.scrub()
 
     def _pii_patterns(self, ds: dict[str, Any], extra: list[str] | None = None) -> PiiPatterns:
         """PII patterns for *ds*: the environment's, the datasource's saved ones, then *extra*."""
