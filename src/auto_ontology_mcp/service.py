@@ -8,7 +8,6 @@ from __future__ import annotations
 import difflib
 import json
 import logging
-import re
 import time
 from collections import defaultdict
 from typing import Any
@@ -23,6 +22,7 @@ from .datasources import (
     Connections,
     builtin_columns,
     builtin_sources,
+    WITHHELD_ERROR,
     error_kind,
     mask_url,
     normalize_url,
@@ -57,8 +57,6 @@ from .store import Store, new_id, now
 from .validation import Validator, limited, qtable
 
 logger = logging.getLogger(__name__)
-# A logged error already withheld: "[pii]", or the error's kind and code before it.
-_WITHHELD_ERROR = re.compile(r"(?:\w+(?: \([\w-]+\))?: )?\[pii\]")
 
 # A search that finds nothing by its own words is remembered this long (seconds) so the next
 # search, usually the model's translation, can offer to save it as a synonym.
@@ -236,7 +234,7 @@ class OntologyService:
 
     def _mask_stored_queries(self) -> None:
         """Mask PII literals in the SQL and prose stored before their columns were tagged, and
-        withhold the stored database errors of the queries that read those columns.
+        withhold the stored database errors of the queries and value probes that read those columns.
 
         Runs only while the store's mark says a column was tagged since the last pass.
         """
@@ -262,7 +260,7 @@ class OntologyService:
                                 values.update({k: mask_text(row[k], masked.values) for k in ("question", extra)})
                             # The message is all that is left of an old error, so its kind is unknown: all of it goes.
                             error = row.get("error")
-                            if error and not _WITHHELD_ERROR.fullmatch(error) and pii_reads(row["sql"], columns, dialect):
+                            if error and not WITHHELD_ERROR.fullmatch(error) and pii_reads(row["sql"], columns, dialect):
                                 values["error"] = "[pii]"
                                 errors += 1
                             if not values:
@@ -287,6 +285,11 @@ class OntologyService:
             except Exception:  # noqa: BLE001
                 failed = True
                 logger.warning("Could not mask PII values in the stored queries of %s, will retry", ds["name"], exc_info=True)
+        try:
+            self.scanner.withhold_probe_errors()
+        except Exception:  # noqa: BLE001
+            failed = True
+            logger.warning("Could not withhold the stored value probe errors, will retry", exc_info=True)
         try:
             terms = self._mask_stored_terms()
             # The knowledge store mirrors Term bodies into its own file.

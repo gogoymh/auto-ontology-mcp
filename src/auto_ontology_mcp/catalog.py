@@ -8,7 +8,9 @@ deterministic half of relationship resolution. Nothing here calls a model.
 from __future__ import annotations
 
 import fnmatch
+import json
 import logging
+import sqlite3
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +22,7 @@ import sqlalchemy as sa
 from . import inference
 from .config import split_patterns
 from .datasources import (
+    WITHHELD_ERROR,
     Connections,
     native_name,
     qualified_name,
@@ -520,6 +523,8 @@ class Scanner:
                 self.store.mark_scrub(con)
             if tagged:
                 self.store.mark_mask(con)
+                # Now, before inference writes over these rows and no longer shows what to scrub.
+                self._withhold_probe_errors(con)
         if tagged or untagged or cleared:
             logger.info(
                 "PII tags on %s: %d tagged, %d untagged, %d value profiles cleared",
@@ -534,6 +539,51 @@ class Scanner:
             "tagged": tagged, "untagged": untagged, "cleared": cleared, "pii_columns": pii_columns,
             "pii_auto_tagged": dict(sorted(by_name.items())),
         }
+
+    def withhold_probe_errors(self) -> None:
+        """Drop the stored database messages of failed value probes that read PII columns."""
+        with self.store.tx() as con:
+            self._withhold_probe_errors(con)
+
+    def _withhold_probe_errors(self, con: sqlite3.Connection) -> None:
+        like = f"%{inference.PROBE_FAILED}%"
+        found = []  # (statement, row id, reasons)
+        for row in con.execute(
+            "SELECT r.id, r.evidence FROM relationship r "
+            "JOIN catalog_column s ON s.id = r.source_column_id JOIN catalog_column t ON t.id = r.target_column_id "
+            "WHERE (s.pii OR t.pii) AND r.evidence LIKE ?",
+            (like,),
+        ):
+            reasons = json.loads(row[1]).get("reasons") or []
+            found.append(("UPDATE relationship SET evidence = json_set(evidence, '$.reasons', json(?)) WHERE id = ?", row[0], reasons))
+        # Reviewing or deleting a relationship copied its reasons into the changelog, under column labels.
+        pii: dict[str, bool] = {}
+        for c in con.execute(
+            "SELECT c.name, c.pii, t.name AS table_name, t.schema_name FROM catalog_column c "
+            "JOIN catalog_table t ON t.id = c.table_id"
+        ):
+            label = f"{_qualified_label(dict(c))}.{c['name']}"
+            pii[label] = pii.get(label, False) or bool(c["pii"])
+        for row in con.execute("SELECT seq, detail FROM changelog WHERE entity_type = 'relationship' AND detail LIKE ?", (like,)):
+            detail = json.loads(row[1])
+            # A column no longer in any catalog may have been PII.
+            if pii.get(detail.get("source"), True) or pii.get(detail.get("target"), True):
+                reasons = detail.get("evidence") or []
+                found.append(("UPDATE changelog SET detail = json_set(detail, '$.evidence', json(?)) WHERE seq = ?", row[0], reasons))
+        withheld = 0
+        for statement, row_id, reasons in found:
+            kept = [
+                inference.PROBE_FAILED + "[pii]"
+                if r.startswith(inference.PROBE_FAILED) and not WITHHELD_ERROR.fullmatch(r[len(inference.PROBE_FAILED):])
+                else r
+                for r in reasons
+            ]
+            if kept != reasons:
+                con.execute(statement, (json.dumps(kept, ensure_ascii=False), row_id))
+                withheld += 1
+        if withheld:
+            self.store.mark_scrub(con)
+            logger.info("Withheld %d stored value probe errors", withheld)
 
     def _profile_table(self, ds: dict[str, Any], table: dict[str, Any], warnings: list[str]) -> bool:
         """Profile one table in place (the knowledge store refreshes its catalog this way)."""
