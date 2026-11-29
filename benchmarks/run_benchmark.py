@@ -1172,12 +1172,18 @@ def _same_machine_class(baseline: dict[str, Any], current: dict[str, Any]) -> bo
     return all(e.get("github_actions") for e in b_envs) == all(e.get("github_actions") for e in c_envs)
 
 
+def _current_cpu(current: dict[str, Any]) -> str | None:
+    envs = current.get("environments") or []
+    return next((str(e["cpu"]) for e in envs if e.get("cpu")), None)
+
+
 def compare_results(
     baseline: dict[str, Any],
     current: dict[str, Any],
     *,
     quality_tolerance: float = 0.0,
     max_latency_ratio: float = 2.5,
+    category_max_latency_ratios: dict[str, float] | None = None,
     min_latency_delta_ms: float = 10.0,
     fail_on_latency: bool = False,
 ) -> dict[str, Any]:
@@ -1225,6 +1231,7 @@ def compare_results(
             }
         )
 
+    overrides = category_max_latency_ratios or {}
     latency_diffs: dict[str, dict[str, Any]] = {}
     latency_regressions: list[dict[str, Any]] = []
     for cat in LATENCY_CATEGORIES:
@@ -1235,6 +1242,7 @@ def compare_results(
                 "current_p50_ms": (current.get("latency_ms", {}).get(cat) or {}).get("p50"),
                 "delta_ms": None,
                 "ratio": None,
+                "max_ratio": None,
                 "regressed": False,
                 "missing": True,
             }
@@ -1243,12 +1251,14 @@ def compare_results(
         c_p50 = float(current["latency_ms"][cat]["p50"])
         delta_ms = round(c_p50 - b_p50, 3)
         ratio = round((c_p50 / b_p50), 3) if b_p50 > 0 else (1.0 if c_p50 == 0 else float("inf"))
-        regressed = ratio > max_latency_ratio and delta_ms > min_latency_delta_ms
+        cat_max_ratio = float(overrides.get(cat, max_latency_ratio))
+        regressed = ratio > cat_max_ratio and delta_ms > min_latency_delta_ms
         entry = {
             "baseline_p50_ms": b_p50,
             "current_p50_ms": c_p50,
             "delta_ms": delta_ms,
             "ratio": ratio,
+            "max_ratio": cat_max_ratio,
             "regressed": regressed,
         }
         latency_diffs[cat] = entry
@@ -1267,7 +1277,9 @@ def compare_results(
     refresh_hint = None
     if latency_regressions:
         slow = ", ".join(
-            f"{r['category']} {r['baseline_p50_ms']:.3f} -> {r['current_p50_ms']:.3f} ms ({r['ratio']:.2f}x)"
+            f"{r['category']} {r['baseline_p50_ms']:.3f} -> {r['current_p50_ms']:.3f} ms "
+            f"({r['ratio']:.2f}x"
+            + (f", limit {r['max_ratio']}x)" if r["max_ratio"] != max_latency_ratio else ")")
             for r in latency_regressions
         )
         refresh_hint = (
@@ -1282,6 +1294,7 @@ def compare_results(
         "failed": failed,
         "baseline_commit": baseline.get("git_commit"),
         "current_commit": current.get("git_commit"),
+        "current_cpu": _current_cpu(current),
         "baseline_repeats": baseline.get("repeats", 1),
         "current_repeats": current.get("repeats", 1),
         "overall": {
@@ -1420,9 +1433,10 @@ def _format_compare_text(cmp: dict[str, Any]) -> str:
     lines = [
         f"Benchmark comparison: {cmp['status'].upper()} "
         f"(overall {ov['baseline']:.4f} -> {ov['current']:.4f}, delta {ov['delta']:+.4f})",
-        "",
-        "Quality delta:",
     ]
+    if cmp.get("current_cpu"):
+        lines.append(f"Runner CPU: {cmp['current_cpu']}")
+    lines += ["", "Quality delta:"]
     for cat in SCORE_CATEGORIES:
         q = cmp["quality"][cat]
         flag = " [REGRESSED]" if q["regressed"] else ""
@@ -1460,6 +1474,10 @@ def _format_compare_markdown(cmp: dict[str, Any]) -> str:
         "",
         f"- Overall score: `{ov['baseline']:.4f}` -> `{ov['current']:.4f}` (`{ov['delta']:+.4f}`)",
         f"- Commits: `{cmp.get('baseline_commit')}` -> `{cmp.get('current_commit')}`",
+    ]
+    if cmp.get("current_cpu"):
+        lines.append(f"- Runner CPU: `{cmp['current_cpu']}`")
+    lines += [
         "",
         "| Category | Baseline | Current | Delta | Status |",
         "|---|---:|---:|---:|---|",
@@ -1495,6 +1513,28 @@ def _format_compare_markdown(cmp: dict[str, Any]) -> str:
     if cmp["failed"]:
         lines += ["", f"Reproduce: `{cmp['reproduce_command']}`"]
     return "\n".join(lines)
+
+
+def _parse_category_ratios(parser: argparse.ArgumentParser, items: list[str] | None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            parser.error(f"invalid --category-max-latency-ratio {raw!r}: expected CATEGORY=RATIO")
+        cat, val_str = raw.split("=", 1)
+        cat = cat.strip()
+        if cat not in LATENCY_CATEGORIES:
+            parser.error(
+                f"unknown latency category {cat!r} in --category-max-latency-ratio "
+                f"(valid: {', '.join(LATENCY_CATEGORIES)})"
+            )
+        try:
+            ratio = float(val_str)
+        except ValueError:
+            parser.error(f"invalid ratio {val_str!r} in --category-max-latency-ratio {raw!r}")
+        if ratio <= 0 or math.isnan(ratio) or math.isinf(ratio):
+            parser.error(f"--category-max-latency-ratio for {cat!r} must be a positive finite number")
+        out[cat] = ratio
+    return out
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1537,6 +1577,13 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quality-tolerance", type=float, default=0.0, help="Allowed quality drop before failure.")
     parser.add_argument("--fail-on-latency", action="store_true", help="Exit 1 on latency regressions.")
     parser.add_argument("--max-latency-ratio", type=float, default=2.5, help="Max p50 latency ratio vs baseline.")
+    parser.add_argument(
+        "--category-max-latency-ratio",
+        action="append",
+        default=[],
+        metavar="CATEGORY=RATIO",
+        help="Per-category max p50 latency ratio override (repeatable, e.g. scan_and_infer=3.0).",
+    )
     parser.add_argument("--min-latency-delta-ms", type=float, default=10.0, help="Min p50 delta (ms) for slowdown.")
     parser.add_argument(
         "--semantic",
@@ -1568,7 +1615,9 @@ def _append_summary(path: Path | None, cmp: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    cat_ratios = _parse_category_ratios(parser, args.category_max_latency_ratio)
 
     if args.compare_only is not None:
         baseline = json.loads(args.compare_only[0].read_text(encoding="utf-8"))
@@ -1578,6 +1627,7 @@ def main(argv: list[str] | None = None) -> int:
             current,
             quality_tolerance=args.quality_tolerance,
             max_latency_ratio=args.max_latency_ratio,
+            category_max_latency_ratios=cat_ratios,
             min_latency_delta_ms=args.min_latency_delta_ms,
             fail_on_latency=args.fail_on_latency,
         )
@@ -1629,6 +1679,7 @@ def main(argv: list[str] | None = None) -> int:
             result,
             quality_tolerance=args.quality_tolerance,
             max_latency_ratio=args.max_latency_ratio,
+            category_max_latency_ratios=cat_ratios,
             min_latency_delta_ms=args.min_latency_delta_ms,
             fail_on_latency=args.fail_on_latency,
         )

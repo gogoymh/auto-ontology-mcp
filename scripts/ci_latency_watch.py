@@ -1,0 +1,216 @@
+"""Summarize the latest completed pull_request runs of ci.yml using an authenticated gh."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from ci_semantic_timing import gh
+
+STEP = "Compare benchmark with baseline"
+LATENCY_ROW = re.compile(
+    r"^- (\w+)\s+[\d.]+ -> [\d.]+ \([+-][\d.]+ms, ([\d.]+|inf)x\)( \[SLOWDOWN\])?$"
+)
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+TIMESTAMP = re.compile(r"^\ufeff?\d{4}-\S+\s*")
+
+
+def parse_run(run: dict, log: str, failed_steps: list[tuple[str, str]]) -> dict:
+    ratios = {}
+    slowdowns = []
+    quality = []
+    errors = {key: [] for key in failed_steps}
+    gated = False
+    cpu = None
+    unnamed = {}
+    for line in log.splitlines():
+        fields = line.split("\t", 2)
+        if len(fields) != 3:
+            continue
+        job, step, raw = fields
+        msg = TIMESTAMP.sub("", ANSI.sub("", raw)).strip()
+        # gh sometimes loses step names; recover them from the "Run ..." group headers.
+        if step == "UNKNOWN STEP":
+            if msg.startswith("##[group]Run "):
+                title = msg.removeprefix("##[group]")
+                unnamed[job] = STEP if "benchmarks/run_benchmark.py" in title else title
+            step = unnamed.get(job, step)
+        if (job, step) in errors:
+            if msg.startswith(("FAILED ", "ERROR ", "##[error]")):
+                errors[job, step].append(msg.removeprefix("##[error]"))
+        if step != STEP:
+            continue
+        if "benchmarks/run_benchmark.py" in msg and "--fail-on-latency" in msg.split():
+            gated = True
+        if msg.startswith("Runner CPU:"):
+            cpu = msg.split(":", 1)[1].strip()
+        if msg.startswith("- ") and msg.endswith("[REGRESSED]"):
+            quality.append(msg.split()[1])
+        match = LATENCY_ROW.fullmatch(msg)
+        if match:
+            category, ratio, slowdown = match.groups()
+            # Keep unbounded ratios representable in strict JSON.
+            ratios[category] = "inf" if ratio == "inf" else float(ratio)
+            if slowdown:
+                slowdowns.append(category)
+
+    reasons = []
+    for (job, step), messages in errors.items():
+        if step == STEP and quality:
+            reasons.append(
+                f"{job} / {step}: quality regression in {', '.join(quality)}"
+            )
+        elif step == STEP and gated and slowdowns:
+            continue
+        else:
+            detail = next(
+                (
+                    m
+                    for m in messages
+                    if not m.startswith("Process completed with exit code")
+                ),
+                None,
+            )
+            reasons.append(
+                f"{job} / {step}: {detail or next(iter(messages), 'step failed')}"
+            )
+    if run["conclusion"] != "success" and not failed_steps:
+        reasons.append(
+            f"workflow conclusion: {run['conclusion']} (no failed step reported)"
+        )
+    return {
+        "id": run["databaseId"],
+        "url": run["url"],
+        "conclusion": run["conclusion"],
+        "gated": gated,
+        "cpu": cpu,
+        "ratios": ratios,
+        "slowdowns": slowdowns,
+        "non_latency_reasons": reasons,
+    }
+
+
+def aggregate(runs: list[dict]) -> dict:
+    categories = {}
+    for run in runs:
+        for name, ratio in run["ratios"].items():
+            entry = categories.setdefault(
+                name, {"count": 0, "max_ratio": None, "gated_max_ratio": None}
+            )
+            entry["count"] += 1
+            if entry["max_ratio"] is None or float(ratio) > float(entry["max_ratio"]):
+                entry.update(max_ratio=ratio, run=run["id"])
+            if run["gated"] and (
+                entry["gated_max_ratio"] is None
+                or float(ratio) > float(entry["gated_max_ratio"])
+            ):
+                entry["gated_max_ratio"] = ratio
+    return {
+        "runs": runs,
+        "summary": {
+            "runs_with_benchmark": sum(bool(r["ratios"]) for r in runs),
+            "gated_count": sum(r["gated"] and bool(r["ratios"]) for r in runs),
+        },
+        "categories": categories,
+        "over_2x": sorted(
+            name for name, entry in categories.items() if float(entry["max_ratio"]) > 2
+        ),
+        "non_latency_failures": [
+            {"id": r["id"], "url": r["url"], "reasons": r["non_latency_reasons"]}
+            for r in runs
+            if r["non_latency_reasons"]
+        ],
+    }
+
+
+def collect(limit: int) -> dict:
+    runs = json.loads(
+        gh(
+            "run",
+            "list",
+            "--workflow",
+            "ci.yml",
+            "--event",
+            "pull_request",
+            "--status",
+            "completed",
+            "--limit",
+            str(limit),
+            "--json",
+            "databaseId,url,conclusion,attempt",
+        )
+    )
+    rows = []
+    for run in runs:
+        view = ("run", "view", str(run["databaseId"]), "--attempt", str(run["attempt"]))
+        failed_steps = []
+        if run["conclusion"] != "success":
+            jobs = json.loads(gh(*view, "--json", "jobs"))["jobs"]
+            failed_steps = [
+                (job["name"], step["name"])
+                for job in jobs
+                for step in job["steps"]
+                if step["conclusion"] in {"failure", "timed_out", "cancelled"}
+            ]
+        rows.append(parse_run(run, gh(*view, "--log"), failed_steps))
+    return aggregate(rows)
+
+
+def check_schedule() -> bool:
+    default_path = (
+        Path(os.getenv("PRECONQUER_HOME", Path.home() / ".preconquer"))
+        / "scheduled.json"
+    )
+    path = Path(os.getenv("PQ_SCHEDULED", default_path))
+    common = subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True
+    )
+    project = os.getenv("PQ_PROJECT", str(Path(common.strip()).parent))
+    for task in json.loads(path.read_text(encoding="utf-8")):
+        if (task.get("state"), task.get("kind"), task.get("project")) != (
+            "waiting",
+            "mission",
+            project,
+        ):
+            continue
+        prompt = task.get("text", "")
+        if "scripts/ci_latency_watch.py --limit 10" not in prompt:
+            continue
+        when = datetime.fromisoformat(task["at"]).astimezone(ZoneInfo("Asia/Seoul"))
+        if when.date() == date(2026, 12, 13):
+            print(f"Scheduled: {when.isoformat()} ({task['id']})")
+            return True
+    print("No latency review scheduled for 2026-12-13 KST", file=sys.stderr)
+    return False
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument("--format", choices=["json"], default="json")
+    parser.add_argument("--check-schedule", action="store_true")
+    args = parser.parse_args()
+    if args.limit < 1:
+        parser.error("--limit must be positive")
+    try:
+        if args.check_schedule:
+            return 0 if check_schedule() else 1
+        print(json.dumps(collect(args.limit), indent=2, allow_nan=False))
+    except subprocess.CalledProcessError as exc:
+        print(f"{exc}: {exc.stderr or ''}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -127,3 +127,59 @@ def test_latency_failure_summary_explains_refresh(tmp_path: Path):
     hint = next(ln for ln in text.splitlines() if ln.startswith("Slower than the baseline"))
     assert "hybrid_search" in hint and "2.5x and 2.0 ms" in hint
     assert "gh workflow run benchmark-baseline.yml" in hint and "benchmarks/baseline.json" in hint
+
+
+def test_category_max_latency_ratio_overrides_single_category_and_keeps_others(tmp_path: Path):
+    base = json.loads(BASELINE.read_text(encoding="utf-8"))
+    summary = tmp_path / "summary.md"
+    flags = _ci_latency_flags()
+
+    # Loosening vector_sync to 3.5x lets a 3.0x run pass while validate_sql still fails past 2.5x.
+    vs_base = base["latency_ms"]["vector_sync"]["p50"]
+    slow_sync = _slowed("vector_sync", vs_base * 3.0 + 3.0)
+    assert _compare_only(tmp_path, slow_sync, summary, extra=flags).returncode == 1
+    relaxed = _compare_only(
+        tmp_path,
+        slow_sync,
+        summary,
+        extra=[*flags, "--category-max-latency-ratio", "vector_sync=3.5"],
+    )
+    assert relaxed.returncode == 0, relaxed.stdout + relaxed.stderr
+    assert "Runner CPU:" in relaxed.stdout
+
+    # Other categories keep the global 2.5x limit under the same override.
+    sql_base = base["latency_ms"]["validate_sql"]["p50"]
+    slow_sql = _slowed("validate_sql", sql_base * 2.7 + 3.0)
+    still_fails = _compare_only(
+        tmp_path,
+        slow_sql,
+        summary,
+        extra=[*flags, "--category-max-latency-ratio", "vector_sync=3.5"],
+    )
+    assert still_fails.returncode == 1
+
+    # Exceeding the per-category limit fails and surfaces the custom limit in the hint.
+    over_custom = _compare_only(
+        tmp_path,
+        _slowed("vector_sync", vs_base * 3.8 + 3.0),
+        summary,
+        extra=[*flags, "--category-max-latency-ratio", "vector_sync=3.5"],
+    )
+    assert over_custom.returncode == 1
+    assert "limit 3.5x" in over_custom.stdout
+
+    # Unknown categories and invalid ratios are rejected with exit code 2.
+    bad_cat = _compare_only(
+        tmp_path,
+        base,
+        summary,
+        extra=["--category-max-latency-ratio", "not_a_category=3.0"],
+    )
+    assert bad_cat.returncode == 2
+    bad_val = _compare_only(
+        tmp_path,
+        base,
+        summary,
+        extra=["--category-max-latency-ratio", "vector_sync=0"],
+    )
+    assert bad_val.returncode == 2
