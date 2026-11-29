@@ -707,3 +707,162 @@ def transpile(sql: str, dialect: str | None) -> str:
 
 def normalize_sql(sql: str) -> str:
     return re.sub(r"\s+", " ", sql or "").strip().rstrip(";").casefold()
+
+
+# ------------------------------------------------------------- PII literals
+# What the query log and the example queries store: the SQL with every literal compared with a
+# PII column replaced by "?".
+
+UNREADABLE_SQL = "[pii] unreadable SQL"
+_LITERALS = (exp.Literal, exp.National, exp.RawString, exp.HexString, exp.BitString, exp.ByteString, exp.UnicodeString)
+# Where the climb from a column to the comparison around it stops.
+_CLAUSES = (exp.Where, exp.Having, exp.Qualify, exp.Join, exp.From, exp.Order, exp.Group, exp.CTE, exp.Connector)
+
+
+@dataclass
+class MaskedSql:
+    sql: str
+    columns: list[str] = field(default_factory=list)  # the PII columns the replaced literals were compared with
+    values: list[str] = field(default_factory=list)  # the replaced literals, to mask in the texts around the SQL
+
+
+def mask_text(text: str | None, values: Iterable[str]) -> str | None:
+    """*text* with each of *values* (a LIKE pattern by its parts) replaced by "[pii]".
+
+    Values under 3 characters are left: they would match all over the text.
+    """
+    parts = {part.strip() for value in values for part in value.split("%")}
+    for part in sorted((p for p in parts if len(p) >= 3), key=len, reverse=True):
+        if text:
+            text = re.sub(re.escape(part), "[pii]", text, flags=re.IGNORECASE)
+    return text
+
+
+def mask_pii_literals(sql: str, columns: list[dict[str, Any]], dialect: str | None) -> MaskedSql:
+    """Replace the literals *sql* compares with a PII column of the catalog by "?".
+
+    SQL that compares none is returned as written; masked SQL is written again without its
+    comments. When the columns cannot be resolved, every literal goes.
+    """
+    pii = [c for c in columns if c.get("pii")]
+    if not pii:
+        return MaskedSql(sql)
+    labels = {f"{c['table_name']}.{c['name']}" for c in pii}
+    words = {str(c[key]) for c in pii for key in ("table_name", "name")}
+    mentions = any(re.search(rf"(?<![^\W_]){re.escape(w)}(?![^\W_])", sql, re.IGNORECASE) for w in words)
+    try:
+        tree = parse_one(sql, dialect)
+    except Exception:  # noqa: BLE001
+        if not mentions:
+            return MaskedSql(sql)
+        return MaskedSql(UNREADABLE_SQL, sorted(labels), re.findall(r"'((?:[^']|'')+)'", sql))
+    if dialect == "sqlite":
+        _quoted_strings(tree, columns)
+    literals = [n for n in tree.walk() if isinstance(n, _LITERALS) and not n.find_ancestor(exp.DataType)]
+    for i, node in enumerate(literals):
+        node.meta["pii_n"] = i
+    try:
+        analysis = analyze(tree, columns, dialect)
+        found = _compared_literals(analysis.tree, columns) if analysis.qualified else None
+    except Exception:  # noqa: BLE001
+        found = None
+    if found is None:
+        found = ({i for i in range(len(literals))}, labels) if mentions else (set(), set())
+    masked, used = found
+    if not masked:
+        return MaskedSql(sql)
+    values = []
+    for i in sorted(masked):
+        values.append(str(literals[i].this))
+        literals[i].replace(exp.var("?"))
+    return MaskedSql(tree.sql(dialect=dialect, comments=False), sorted(used), values)
+
+
+def _quoted_strings(tree: exp.Expression, columns: list[dict[str, Any]]) -> None:
+    """SQLite reads "x" as the string 'x' when nothing is named x. Turn those into literals."""
+    names = {c["name"].casefold() for c in columns}
+    names |= {i.name.casefold() for a in tree.find_all(exp.Alias, exp.TableAlias) for i in a.find_all(exp.Identifier)}
+    for col in list(tree.find_all(exp.Column)):
+        if not col.table and isinstance(col.this, exp.Identifier) and col.this.quoted and col.name.casefold() not in names:
+            col.replace(exp.Literal.string(col.name))
+
+
+def _compared_literals(tree: exp.Expression, columns: list[dict[str, Any]]) -> tuple[set[int], set[str]]:
+    """The numbered literals of a qualified *tree* that are compared with PII, and those columns."""
+    scopes = {id(scope.expression): scope for scope in traverse_scope(tree)}
+    by_table: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for c in columns:
+        by_table.setdefault((c["table_name"].casefold(), c["name"].casefold()), []).append(c)
+
+    def label(c: dict[str, Any]) -> str:
+        return f"{c['table_name']}.{c['name']}"
+
+    def by_name(name: str) -> set[str]:
+        return {label(c) for c in columns if c.get("pii") and c["name"].casefold() == name.casefold()}
+
+    def scope_of(node: exp.Expression) -> Scope | None:
+        while node is not None and id(node) not in scopes:
+            node = node.parent
+        return None if node is None else scopes[id(node)]
+
+    def sources(column: exp.Column, depth: int = 0) -> set[str]:
+        """The PII columns that feed *column*, through CTEs, derived tables and unions."""
+        scope = scope_of(column)
+        while scope is not None and column.table not in scope.sources:
+            scope = scope.parent
+        source = None if scope is None else scope.sources[column.table]
+        if isinstance(source, exp.Table):
+            hits = by_table.get((source.name.casefold(), column.name.casefold()), [])
+            hits = [c for c in hits if not source.db or (c.get("schema_name") or "").casefold() == source.db.casefold()] or hits
+            return {label(c) for c in hits if c.get("pii")} if hits else by_name(column.name)
+        if isinstance(source, Scope) and depth <= 8:
+            return outputs(source, column.name, None, depth + 1)
+        return by_name(column.name)
+
+    def outputs(scope: Scope, name: str, ordinal: int | None, depth: int) -> set[str]:
+        if isinstance(scope.expression, exp.SetOperation):
+            branches = getattr(scope, "set_operation_scopes", None) or scope.union_scopes
+            if ordinal is None:
+                ordinal = _leaf_ordinal(branches[0], name)
+            return set().union(*(outputs(b, name, ordinal, depth) for b in branches))
+        projections = scope.expression.expressions if isinstance(scope.expression, exp.Select) else []
+        if ordinal is None:
+            picked = [p for p in projections if p.alias_or_name.casefold() == name.casefold()]
+        else:
+            picked = projections[ordinal : ordinal + 1]
+        if not picked:
+            return by_name(name)
+        return set().union(*(sources(c, depth) for p in picked for c in p.find_all(exp.Column)))
+
+    def comparison(node: exp.Expression) -> exp.Expression:
+        """The predicate around *node*, or else the whole expression it is part of."""
+        while not isinstance(node, exp.Predicate):
+            parent = node.parent
+            if parent is None or isinstance(parent, _CLAUSES):
+                break
+            if isinstance(parent, exp.Select) and not isinstance(parent.parent, (exp.Subquery, exp.Predicate)):
+                break
+            node = parent
+        return node
+
+    masked: set[int] = set()
+
+    def collect(node: exp.Expression) -> bool:
+        hit = False
+        if isinstance(node, _LITERALS) and "pii_n" in node.meta:
+            masked.add(node.meta["pii_n"])
+            hit = True
+        # A subquery is compared by what it selects; its own filters are comparisons of their own.
+        children = node.expressions if isinstance(node, exp.Select) else node.iter_expressions()
+        for child in list(children):
+            hit = collect(child) or hit
+        return hit
+
+    used: set[str] = set()
+    for column in tree.find_all(exp.Column):
+        if column.find_ancestor(exp.Count):
+            continue  # a count of the column is not its value
+        found = sources(column)
+        if found and collect(comparison(column)):
+            used |= found
+    return masked, used

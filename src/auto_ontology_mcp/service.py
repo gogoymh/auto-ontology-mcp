@@ -35,7 +35,17 @@ from .naming import clean_label, compact, id_base, to_label
 from .profiling import is_numeric_type
 from .search import KINDS as SEARCH_DOC_KINDS, NAME_SUFFIX, Doc, build_docs, doc_text, name_text, search
 from .semantic import LEARN_FLOOR_RATIO, VectorIndex, content_hash
-from .sqlcheck import SqlGuardError, analyze, extract_expressions, first_statement, guard_readonly, guard_sources, normalize_sql
+from .sqlcheck import (
+    SqlGuardError,
+    analyze,
+    extract_expressions,
+    first_statement,
+    guard_readonly,
+    guard_sources,
+    mask_pii_literals,
+    mask_text,
+    normalize_sql,
+)
 from .store import Store, new_id, now
 from .validation import Validator, limited, qtable
 
@@ -120,7 +130,56 @@ class OntologyService:
                 self.scanner.tag_pii(ds, self._pii_patterns(ds), auto=_tags_by_name(ds))
             except Exception:  # noqa: BLE001
                 logger.warning("Could not apply PII tags to %s", ds["name"], exc_info=True)
+        self._mask_stored_queries()
         self.store.scrub()
+
+    def _mask_stored_queries(self) -> None:
+        """Mask PII literals in the queries stored before their columns were tagged.
+
+        Runs only while the store's mark says a column was tagged since the last pass.
+        """
+        mark = self.store.scalar("SELECT value FROM meta WHERE key = 'mask_pending'")
+        if not mark:
+            return
+        logged = examples = 0
+        failed = False
+        for ds in self.store.datasources():
+            try:
+                columns, dialect = self._query_columns(ds), self.dialect(ds)
+                log_rows = self.store.all("SELECT id, sql, question, error FROM query_log WHERE datasource_id = ?", (ds["id"],))
+                example_rows = self.store.examples(ds["id"])
+                with self.store.tx() as con:
+                    changed = 0
+                    for table, rows, extra in (("query_log", log_rows, "error"), ("example_query", example_rows, "note")):
+                        for row in rows:
+                            masked = mask_pii_literals(row["sql"], columns, dialect)
+                            if not masked.values and masked.sql == row["sql"]:
+                                continue
+                            values = {"sql": masked.sql}
+                            values.update({k: mask_text(row[k], masked.values) for k in ("question", extra)})
+                            self.store.update(table, row["id"], values, con)
+                            changed += 1
+                            if table == "query_log":
+                                logged += 1
+                                continue
+                            examples += 1
+                            if values["question"] != row["question"]:
+                                con.execute(
+                                    "UPDATE changelog SET detail = json_set(detail, '$.question', ?) "
+                                    "WHERE entity_type = 'example_query' AND entity_id = ?",
+                                    (values["question"], row["id"]),
+                                )
+                    if changed:
+                        self.store.mark_scrub(con)
+            except Exception:  # noqa: BLE001
+                failed = True
+                logger.warning("Could not mask PII values in the stored queries of %s, will retry", ds["name"], exc_info=True)
+        if not failed:
+            with self.store.tx() as con:
+                # Only the mark read above: a column another process tagged meanwhile stays pending.
+                con.execute("UPDATE meta SET value = 0 WHERE key = 'mask_pending' AND value = ?", (mark,))
+        if logged or examples:
+            logger.info("Masked PII values in %d logged and %d example queries", logged, examples)
 
     def _pii_patterns(self, ds: dict[str, Any], extra: list[str] | None = None) -> PiiPatterns:
         """PII patterns for *ds*: the environment's, the datasource's saved ones, then *extra*."""
@@ -365,6 +424,8 @@ class OntologyService:
         summary = self.scanner.scan(
             ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds), auto_pii=_tags_by_name(ds)
         )
+        self._mask_stored_queries()
+        self.store.scrub()
         if table_filter is not None:
             summary["table_filter_source"] = filter_source
         ds = self.ds(ds["name"])
@@ -2037,13 +2098,17 @@ class OntologyService:
             "more_values_exist": len(rows) > limit,
         }
 
-    def _validator(self, ds: dict[str, Any]) -> Validator:
+    def _query_columns(self, ds: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every column a query on *ds* can name."""
         columns = self.store.columns_for_datasource(ds["id"]) + builtin_columns(ds.get("dialect"))
         if self.knowledge.is_knowledge(ds):
             columns = columns + self.knowledge.index.pseudo_columns(columns)
+        return columns
+
+    def _validator(self, ds: dict[str, Any]) -> Validator:
         return Validator(
             dialect=self.dialect(ds),
-            catalog_columns=columns,
+            catalog_columns=self._query_columns(ds),
             relationships=self.store.relationships(ds["id"], ("accepted", "proposed", "rejected")),
             attributes=self.store.attributes_for_datasource(ds["id"]),
             sql_attributes=self.store.sql_attributes_for_datasource(ds["id"]),
@@ -2081,17 +2146,22 @@ class OntologyService:
         # that skips validate_sql still hears that 0.18 against a 0-1 rate column is 18%, not 0.18%.
         static = validator.validate(sql, probe=False, scale=True, question=question)
         qid = new_id("q")
+        # The query runs as written; the log keeps it without the values compared with PII columns.
+        masked = mask_pii_literals(sql, self._query_columns(ds), dialect)
+        logged_question = mask_text(question, masked.values)
+        if masked.columns:
+            logger.info("Masked PII values in the logged query %s: %s", qid, ", ".join(masked.columns))
         try:
             result = self.connections.run_readonly(ds, first_statement(sql.strip(), dialect), max_rows=cap)
         except Exception as exc:  # noqa: BLE001
             err = short_error(exc)
-            self.store.insert("query_log", {"id": qid, "datasource_id": ds["id"], "question": question, "sql": sql, "status": "error", "error": err, "executed_at": now()})
+            self.store.insert("query_log", {"id": qid, "datasource_id": ds["id"], "question": logged_question, "sql": masked.sql, "status": "error", "error": mask_text(err, masked.values), "executed_at": now()})
             raise OntologyError(f"The database returned an error: {err}. Call validate_sql for details.") from exc
         terms_used = [t["term"] for t in static["grounding"].get("terms", [])]
         self.store.insert(
             "query_log",
             {
-                "id": qid, "datasource_id": ds["id"], "question": question, "sql": sql, "status": "ok",
+                "id": qid, "datasource_id": ds["id"], "question": logged_question, "sql": masked.sql, "status": "ok",
                 "row_count": len(result.rows), "truncated": result.truncated, "terms": terms_used, "executed_at": now(),
             },
         )
@@ -2122,15 +2192,21 @@ class OntologyService:
         q = (question or "").strip()
         if not q:
             raise OntologyError("question is required.")
+        masked = mask_pii_literals(sql.strip(), self._query_columns(ds), self.dialect(ds))
+        q, note = mask_text(q, masked.values), mask_text(note, masked.values)
         prev = self.store.one("SELECT id FROM example_query WHERE datasource_id = ? AND lower(question) = lower(?)", (ds["id"], q))
         if prev:
-            self.store.update("example_query", prev["id"], {"sql": sql.strip(), "note": note})
+            self.store.update("example_query", prev["id"], {"sql": masked.sql, "note": note})
             eid = prev["id"]
         else:
             eid = new_id("ex")
-            self.store.insert("example_query", {"id": eid, "datasource_id": ds["id"], "question": q, "sql": sql.strip(), "note": note, "created_at": now()})
+            self.store.insert("example_query", {"id": eid, "datasource_id": ds["id"], "question": q, "sql": masked.sql, "note": note, "created_at": now()})
         self.store.log("example_query", eid, "upsert", {"question": q})
-        return {"saved": {"id": eid, "question": q}, "examples": len(self.store.examples(ds["id"]))}
+        out = {"saved": {"id": eid, "question": q}, "examples": len(self.store.examples(ds["id"]))}
+        if masked.columns:
+            logger.info("Masked PII values in the example query %s: %s", eid, ", ".join(masked.columns))
+            out["pii_masked"] = masked.columns
+        return out
 
     # ======================================================== export / import
     def export_ontology(self, datasource: str | None = None, fmt: str = "yaml") -> dict[str, Any]:

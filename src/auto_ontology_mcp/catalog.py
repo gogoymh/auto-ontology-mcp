@@ -518,6 +518,8 @@ class Scanner:
                     cleared += 1
             if cleared:
                 self.store.mark_scrub(con)
+            if tagged:
+                self.store.mark_mask(con)
         if tagged or untagged or cleared:
             logger.info(
                 "PII tags on %s: %d tagged, %d untagged, %d value profiles cleared",

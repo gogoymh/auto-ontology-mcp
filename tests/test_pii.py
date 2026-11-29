@@ -17,10 +17,12 @@ from pathlib import Path
 import pytest
 
 from auto_ontology_mcp import catalog
+from auto_ontology_mcp import service as service_module
 from auto_ontology_mcp import store as store_module
 from auto_ontology_mcp.catalog import PiiPatterns
 from auto_ontology_mcp.profiling import pii_column_names, pii_name_rule
 from auto_ontology_mcp.service import OntologyError, OntologyService
+from auto_ontology_mcp.sqlcheck import MaskedSql
 
 CANARY = "pii-canary-7f3a9c"
 SCRUBBED = "Scrubbed deleted values from the store files"
@@ -513,3 +515,171 @@ def test_unreadable_tags_scrub_store_files(settings, unnamed_db, monkeypatch, ho
     monkeypatch.setattr(catalog, "pii_column_names", unreadable)
     svc.scan_datasource("people", tables=["users"])
     assert_scrubbed(settings)
+
+
+# ------------------------------------------------------------------ stored queries
+
+
+EMAIL = f"{CANARY}-1@example.invalid"
+
+
+def logged(svc: OntologyService) -> list[dict]:
+    return svc.store.all("SELECT question, sql, status, error FROM query_log ORDER BY rowid")
+
+
+def people(settings, path: Path, **changes) -> OntologyService:
+    svc = new_service(settings, **changes)
+    svc.add_datasource("people", f"sqlite:///{path}")
+    return svc
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        f"email = '{EMAIL}'",
+        f"'{EMAIL}' = email",
+        f"email IN ('{EMAIL}', 'x')",
+        f"email LIKE '%{CANARY}%'",
+        f"LOWER(email) = LOWER('{EMAIL}')",
+        f"instr(email, '{CANARY}') > 0",
+        f'email = "{EMAIL}"',
+        f"id IN (SELECT id FROM users WHERE phone = '{CANARY}-555-1')",
+        f"'{EMAIL}' IN (SELECT email FROM users)",
+        f"CASE email WHEN '{EMAIL}' THEN 1 END = 1",
+        f"email = '{EMAIL}' -- {EMAIL}",
+    ],
+)
+def test_query_log_masks_comparisons(settings, people_db, where):
+    svc = people(settings, people_db)
+    svc.run_sql(f"SELECT id FROM users WHERE {where}", question=f"Who is {EMAIL} ({CANARY}-555-1)?")
+    row = logged(svc)[-1]
+    assert row["status"] == "ok"
+    assert "?" in row["sql"]
+    assert CANARY not in row["sql"]
+    assert "[pii]" in row["question"]
+    if EMAIL in where:
+        assert EMAIL not in row["question"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"WITH t AS (SELECT email AS e FROM users) SELECT e FROM t WHERE e = '{EMAIL}'",
+        f"SELECT v FROM (SELECT LOWER(email) AS v FROM users) AS d WHERE v = '{EMAIL}'",
+        f"SELECT v FROM (SELECT status AS v FROM users UNION ALL SELECT email FROM users) AS d WHERE v = '{EMAIL}'",
+        f"SELECT SUM(CASE WHEN email = '{EMAIL}' THEN 1 ELSE 0 END) FROM users",
+    ],
+)
+def test_query_log_masks_through_lineage(settings, people_db, sql):
+    svc = people(settings, people_db)
+    svc.run_sql(sql)
+    assert "?" in logged(svc)[-1]["sql"]
+    assert CANARY.encode() not in store_bytes(settings)
+
+
+def test_query_log_masks_failed_queries(settings, people_db):
+    svc = people(settings, people_db)
+    for sql in (
+        f"SELECT id FROM users WHERE email = '{EMAIL}' AND no_such_function(id) = 1",
+        f"SELECT id FROM users WHERE emial = '{EMAIL}'",
+    ):
+        with pytest.raises(OntologyError):
+            svc.run_sql(sql, question=f"Find {EMAIL}")
+    rows = logged(svc)
+    assert [r["status"] for r in rows] == ["error", "error"]
+    assert CANARY not in json.dumps(rows)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT id FROM users WHERE status = 'open'  -- open ones",
+        "SELECT email FROM users WHERE id > 3 LIMIT 5",
+        "SELECT status, COUNT(email) FROM users GROUP BY status HAVING COUNT(email) > 1",
+        "SELECT * FROM users WHERE email IS NOT NULL AND status IN ('open', 'closed')",
+    ],
+)
+def test_query_log_keeps_other_queries(settings, people_db, sql):
+    svc = people(settings, people_db)
+    svc.run_sql(sql, question="How many are open?")
+    assert logged(svc)[-1]["sql"] == sql
+    assert logged(svc)[-1]["question"] == "How many are open?"
+
+
+def test_query_log_keeps_other_literals(settings, people_db):
+    svc = people(settings, people_db)
+    svc.run_sql(f"SELECT id, 'tag' FROM users WHERE status = 'open' AND email <> '{EMAIL}' LIMIT 7")
+    sql = logged(svc)[-1]["sql"]
+    assert "status = 'open'" in sql and "'tag'" in sql and "LIMIT 7" in sql and "email <> ?" in sql
+
+
+def test_example_query_masks_pii(settings, people_db):
+    svc = people(settings, people_db)
+    sql = f"SELECT id FROM users WHERE email = '{EMAIL}' AND status = 'open'"
+    out = svc.save_example_query(f"Open rows of {EMAIL}", sql, note=f"{EMAIL} asked")
+    assert out["pii_masked"] == ["users.email"]
+    assert out["saved"]["question"] == "Open rows of [pii]"
+    [saved] = svc.store.examples(svc.ds("people")["id"])
+    assert saved["sql"] == "SELECT id FROM users WHERE email = ? AND status = 'open'"
+    assert saved["note"] == "[pii] asked"
+    assert CANARY.encode() not in store_bytes(settings)
+    # The masked SQL still saves again, as an import of an export does.
+    again = svc.save_example_query(saved["question"], saved["sql"], saved["note"])
+    assert again["examples"] == 1 and "pii_masked" not in again
+    assert "pii_masked" not in svc.save_example_query("Open rows", "SELECT id FROM users WHERE status = 'open'")
+
+
+def store_queries(svc: OntologyService) -> None:
+    sql = f"SELECT id FROM users WHERE login = '{EMAIL}' AND status = 'open'"
+    svc.run_sql(sql, question=f"Find {EMAIL}")
+    svc.save_example_query(f"Rows of {EMAIL}", sql, note=f"for {EMAIL}")
+
+
+def assert_queries_masked(svc: OntologyService) -> None:
+    [row] = logged(svc)
+    [saved] = svc.store.examples(svc.ds("people")["id"])
+    assert row["sql"] == saved["sql"] == "SELECT id FROM users WHERE login = ? AND status = 'open'"
+    assert (row["question"], saved["question"], saved["note"]) == ("Find [pii]", "Rows of [pii]", "for [pii]")
+
+
+def test_tagging_masks_stored_queries_on_scan(settings, unnamed_db, hold_wal):
+    svc = people(settings, unnamed_db)
+    hold_wal()
+    store_queries(svc)
+    assert CANARY.encode() in store_bytes(settings)
+    svc.scan_datasource("people", profile=False, pii_columns=["login", "desk"])
+    assert_queries_masked(svc)
+    assert_scrubbed(settings)
+
+
+def test_tagging_masks_stored_queries_on_startup(settings, unnamed_db, hold_wal):
+    store_queries(people(settings, unnamed_db))
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+    svc = new_service(settings, pii_columns=("login", "desk"))
+    assert_queries_masked(svc)
+    assert_scrubbed(settings)
+
+
+def test_startup_masks_legacy_queries_once(settings, unnamed_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: the column tagged, the queries as written, no mask mark.
+    svc = people(settings, unnamed_db, pii_columns=("login", "desk"))
+    with monkeypatch.context() as m:
+        m.setattr(service_module, "mask_pii_literals", lambda sql, columns, dialect: MaskedSql(sql))
+        store_queries(svc)
+    con = sqlite3.connect(settings.store_path)
+    con.execute("DELETE FROM meta WHERE key = 'mask_pending'")
+    con.commit()
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO, logger=service_module.logger.name)
+    svc = new_service(settings)
+    assert_queries_masked(svc)
+    assert_scrubbed(settings)
+    message = "Masked PII values in 1 logged and 1 example queries"
+    assert caplog.messages.count(message) == 1
+    caplog.clear()
+    new_service(settings)
+    assert message not in caplog.messages
