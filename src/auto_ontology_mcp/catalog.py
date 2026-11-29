@@ -24,6 +24,7 @@ from .config import split_patterns
 from .datasources import (
     WITHHELD_ERROR,
     Connections,
+    builtin_tables,
     error_kind,
     native_name,
     qualified_name,
@@ -39,7 +40,7 @@ from .profiling import (
     pii_name_rule,
     profile_rows,
 )
-from .sqlcheck import transpile, view_sources
+from .sqlcheck import pii_tables, transpile, view_sources
 from .store import Store, new_id, now
 
 logger = logging.getLogger(__name__)
@@ -177,16 +178,10 @@ PROFILING_FAILED = " failed: "
 
 def _profiling_warning(table: str, exc: BaseException, pii: bool) -> str:
     """The warning of a failed profile. A database can quote a value in its message, even of a column
-    left out of the SELECT (a generated column computed from it), so a table with PII keeps none of it.
+    left out of the SELECT (a generated column computed from it, a view's), so a table with PII and a
+    view over one keep none of it.
     """
     return f"{PROFILING}{table}{PROFILING_FAILED}{f'{error_kind(exc)}: [pii]' if pii else short_error(exc)}"
-
-
-def _may_hold_pii(columns: list[dict[str, Any]]) -> bool:
-    try:
-        return bool(pii_column_names(columns))
-    except Exception:  # noqa: BLE001
-        return True
 
 
 def _qualified_label(c: dict[str, Any]) -> str:
@@ -553,8 +548,7 @@ class Scanner:
             if tagged:
                 self.store.mark_mask(con)
                 # Now, before inference writes over these rows and no longer shows what to scrub.
-                self._withhold_probe_errors(con)
-                self._withhold_scan_errors(con)
+                self._withhold_errors(con)
         if tagged or untagged or cleared:
             logger.info(
                 "PII tags on %s: %d tagged, %d untagged, %d value profiles cleared",
@@ -571,31 +565,72 @@ class Scanner:
         }
 
     def withhold_errors(self) -> None:
-        """Drop the stored database messages of failed value probes and profiles of tables with PII columns."""
+        """Drop the stored database messages of failed value probes and profiles of tables with PII
+        columns and of the views over them."""
         with self.store.tx() as con:
-            self._withhold_probe_errors(con)
-            self._withhold_scan_errors(con)
+            self._withhold_errors(con)
 
-    def _withhold_probe_errors(self, con: sqlite3.Connection) -> None:
+    def _withhold_errors(self, con: sqlite3.Connection) -> None:
+        holds_pii = self._pii_tables(con)
+        self._withhold_probe_errors(con, holds_pii)
+        self._withhold_scan_errors(con, holds_pii)
+
+    def _pii_tables(self, con: sqlite3.Connection, datasource_id: str | None = None) -> set[str]:
+        """The tables and views whose database errors can quote PII (see sqlcheck.pii_tables), of one
+        datasource or of all. Read through *con*, so the tags its transaction set count.
+        """
+        pii = {row[0] for row in con.execute("SELECT DISTINCT table_id FROM catalog_column WHERE pii")}
+        by_datasource: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in con.execute(
+            "SELECT t.id, t.datasource_id, t.schema_name, t.name, t.table_type, t.view_sources, d.dialect "
+            "FROM catalog_table t JOIN datasource d ON d.id = t.datasource_id "
+            "WHERE ?1 IS NULL OR t.datasource_id = ?1",
+            (datasource_id,),
+        ):
+            table = dict(row)
+            try:
+                table["view_sources"] = json.loads(table["view_sources"] or "null")
+            except ValueError:
+                table["view_sources"] = None  # unknown, like a view scanned before its sources were kept
+            by_datasource[table["datasource_id"]].append(table)
+        found: set[str] = set()
+        for tables in by_datasource.values():
+            # Without a tagged column a datasource has nothing to withhold, whatever its views read.
+            if any(t["id"] in pii for t in tables):
+                found |= pii_tables(tables + builtin_tables(tables[0]["dialect"]), pii)
+        return found
+
+    def _can_quote_pii(self, ds: dict[str, Any], table: dict[str, Any]) -> bool:
+        """Whether the database error of a read of *table* can quote PII. Unreadable tags count."""
+        try:
+            if pii_column_names(self.store.columns(table["id"])):
+                return True
+            with self.store.tx() as con:
+                return table["id"] in self._pii_tables(con, ds["id"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not tell whether %s holds PII, its error is withheld: %s", table["name"], error_kind(exc))
+            return True
+
+    def _withhold_probe_errors(self, con: sqlite3.Connection, holds_pii: set[str]) -> None:
         like = f"%{inference.PROBE_FAILED}%"
         found = []  # (statement, row id, reasons)
         for row in con.execute(
-            "SELECT r.id, r.evidence FROM relationship r "
+            "SELECT r.id, r.evidence, s.table_id, t.table_id FROM relationship r "
             "JOIN catalog_column s ON s.id = r.source_column_id JOIN catalog_column t ON t.id = r.target_column_id "
-            "WHERE r.evidence LIKE ? AND EXISTS "
-            "(SELECT 1 FROM catalog_column c WHERE c.table_id IN (s.table_id, t.table_id) AND c.pii)",
+            "WHERE r.evidence LIKE ?",
             (like,),
         ):
-            reasons = json.loads(row[1]).get("reasons") or []
-            found.append(("UPDATE relationship SET evidence = json_set(evidence, '$.reasons', json(?)) WHERE id = ?", row[0], reasons))
+            if row[2] in holds_pii or row[3] in holds_pii:
+                reasons = json.loads(row[1]).get("reasons") or []
+                found.append(("UPDATE relationship SET evidence = json_set(evidence, '$.reasons', json(?)) WHERE id = ?", row[0], reasons))
         # Reviewing or deleting a relationship copied its reasons into the changelog, under column labels.
         pii: dict[str, bool] = {}
         for c in con.execute(
-            "SELECT c.name, EXISTS (SELECT 1 FROM catalog_column p WHERE p.table_id = t.id AND p.pii) AS pii, "
-            "t.name AS table_name, t.schema_name FROM catalog_column c JOIN catalog_table t ON t.id = c.table_id"
+            "SELECT c.name, t.id, t.name AS table_name, t.schema_name "
+            "FROM catalog_column c JOIN catalog_table t ON t.id = c.table_id"
         ):
             label = f"{_qualified_label(dict(c))}.{c['name']}"
-            pii[label] = pii.get(label, False) or bool(c["pii"])
+            pii[label] = pii.get(label, False) or c["id"] in holds_pii
         for row in con.execute("SELECT seq, detail FROM changelog WHERE entity_type = 'relationship' AND detail LIKE ?", (like,)):
             detail = json.loads(row[1])
             # A column no longer in any catalog may have been PII.
@@ -617,13 +652,14 @@ class Scanner:
             self.store.mark_scrub(con)
             logger.info("Withheld %d stored value probe errors", withheld)
 
-    def _withhold_scan_errors(self, con: sqlite3.Connection) -> None:
+    def _withhold_scan_errors(self, con: sqlite3.Connection, holds_pii: set[str]) -> None:
         """The profiling warnings each scan kept in the changelog."""
         pii: dict[tuple[str, str], bool] = {}  # (datasource id, table name) of the cataloged tables
-        for c in con.execute(
-            "SELECT t.datasource_id, t.name, c.pii FROM catalog_column c JOIN catalog_table t ON t.id = c.table_id"
+        for t in con.execute(
+            "SELECT t.datasource_id, t.name, t.id FROM catalog_table t "
+            "WHERE EXISTS (SELECT 1 FROM catalog_column c WHERE c.table_id = t.id)"
         ):
-            pii[c[0], c[1]] = pii.get((c[0], c[1]), False) or bool(c[2])
+            pii[t[0], t[1]] = pii.get((t[0], t[1]), False) or t[2] in holds_pii
         found = []  # (warnings, changelog seq)
         for row in con.execute(
             "SELECT seq, entity_id, detail FROM changelog "
@@ -669,8 +705,7 @@ class Scanner:
             try:
                 return self._probe_table(ds, table)
             except Exception as exc:  # noqa: BLE001
-                pii = _may_hold_pii(self.store.columns(table["id"]))
-                return _Probe({}, None, [_profiling_warning(table["name"], exc, pii)], False)
+                return _Probe({}, None, [_profiling_warning(table["name"], exc, self._can_quote_pii(ds, table))], False)
 
         if workers > 1 and len(tables) > 1:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="profile") as pool:
@@ -710,7 +745,9 @@ class Scanner:
                     max_rows=self.sample_rows,
                 )
             except Exception as exc:  # noqa: BLE001
-                return _Probe({}, None, [_profiling_warning(table["name"], exc, bool(pii))], False)
+                # A view has no tagged column of its own: what it reads decides.
+                holds_pii = bool(pii) or self._can_quote_pii(ds, table)
+                return _Probe({}, None, [_profiling_warning(table["name"], exc, holds_pii)], False)
             stats.update(profile_rows(columns, result.columns, result.rows, pii))
         else:
             logger.info("Every column of %s is tagged PII: skipping value sampling", table["name"])
@@ -778,8 +815,10 @@ class Scanner:
         filtered scan stays fast on a large catalog."""
         tables = self.store.tables(ds["id"])
         columns_by_table = {t["id"]: self.store.columns(t["id"]) for t in tables}
+        with self.store.tx() as con:
+            holds_pii = self._pii_tables(con, ds["id"])
         for t in tables:
-            t["pii"] = any(c.get("pii") for c in columns_by_table[t["id"]])
+            t["pii"] = t["id"] in holds_pii
 
         # 1. Primary keys the schema does not declare.
         inferred_pks = []

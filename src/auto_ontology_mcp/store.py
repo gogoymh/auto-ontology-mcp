@@ -259,6 +259,13 @@ UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
     AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_table_error')
     AND EXISTS (SELECT 1 FROM query_log WHERE error IS NOT NULL);
 INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_table_error', 1);
+-- Profiling and value probe errors are now withheld for the views over tables with PII columns too.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_view_error')
+    AND (EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'datasource' AND detail LIKE '%Profiling % failed: %')
+        OR EXISTS (SELECT 1 FROM relationship WHERE evidence LIKE '%value probe failed:%')
+        OR EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'relationship' AND detail LIKE '%value probe failed:%'));
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_view_error', 1);
 """
 
 JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources"}

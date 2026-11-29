@@ -106,6 +106,11 @@ def builtin_sources(backend: str | None) -> list[tuple[str, str]]:
     return [("", "DUAL"), ("SYS", "DUAL")] if is_oracle(backend) else []
 
 
+def builtin_tables(backend: str | None) -> list[dict[str, Any]]:
+    """Catalog-shaped tables of the builtin row sources: with the catalog, all a query or a view can read."""
+    return [{"id": None, "schema_name": "", "name": name} for _, name in builtin_sources(backend)]
+
+
 def builtin_columns(backend: str | None) -> list[dict[str, Any]]:
     """Catalog-shaped columns of the builtin row sources, so validation can resolve ``DUAL.DUMMY``.
 

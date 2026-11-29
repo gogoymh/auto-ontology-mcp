@@ -333,7 +333,8 @@ PROBE_FAILED = "value probe failed: "
 
 
 def _holds_pii(candidate: Candidate) -> bool:
-    # A table with a PII column counts: a column computed from it can quote it without being tagged.
+    # A table with a PII column counts, and a view over one: a column computed from it can quote it
+    # without being tagged.
     return any(side.get("pii") or side["table"].get("pii") for side in (candidate.source, candidate.target))
 
 

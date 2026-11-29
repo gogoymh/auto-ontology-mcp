@@ -1359,3 +1359,175 @@ def test_tagging_withholds_stored_profiling_errors(settings, probe_db, hold_wal,
         svc = new_service(settings, pii_columns=("orders.raw",))
     assert scan_warnings(svc)[0] == PROFILING_FAILED + "[pii]"
     assert CANARY not in json.dumps(scan_warnings(svc))
+
+
+# ------------------------------------------------------------------ errors of views over tables with PII
+
+
+PLAIN = "plain-path-52b1"
+WITHHELD = "OperationalError: [pii]"
+VIEWS_OVER_PII = ("order_users", "buyers", "order_refs")  # buyers reads order_users, the others read orders
+
+
+@pytest.fixture()
+def ref_view_db(view_db: Path) -> Path:
+    """view_db with a view whose user_id joins users, and the same over a table without PII that fails alike."""
+    con = sqlite3.connect(view_db)
+    con.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY, path TEXT)")
+    con.executemany("INSERT INTO tickets VALUES (?, ?)", [(1, "$.a"), (2, PLAIN)])
+    con.execute("ALTER TABLE tickets ADD COLUMN user_id INTEGER AS (json_extract('{}', path))")
+    con.execute("CREATE VIEW order_refs AS SELECT user_id FROM orders")
+    con.execute("CREATE VIEW ticket_refs AS SELECT user_id FROM tickets")
+    con.commit()
+    con.close()
+    return view_db
+
+
+def profiling_errors(svc: OntologyService) -> dict[str, list[str]]:
+    """What the changelog keeps of each failed profile, by table or view, one entry a scan."""
+    rows = svc.store.all("SELECT detail FROM changelog WHERE entity_type = 'datasource' AND action = 'scan' ORDER BY seq")
+    kept: dict[str, list[str]] = {}
+    for row in rows:
+        for warning in row["detail"]["warnings"]:
+            head, failed, error = warning.partition(catalog.PROFILING_FAILED)
+            if failed and head.startswith(catalog.PROFILING):
+                kept.setdefault(head[len(catalog.PROFILING):], []).append(error)
+    return kept
+
+
+def _probe_errors(reasons_by_source: list[tuple[str, list[str]]]) -> dict[str, str]:
+    start = inference.PROBE_FAILED
+    return {source: r[len(start):] for source, reasons in reasons_by_source for r in reasons if r.startswith(start)}
+
+
+def probe_errors(svc: OntologyService) -> dict[str, str]:
+    """What each relationship keeps of its failed value probe, by source column."""
+    rels = svc.store.relationships(svc.ds("people")["id"], ("proposed", "accepted", "rejected"))
+    return _probe_errors([(f"{r['source_table']}.{r['source_column']}", r["evidence"]["reasons"]) for r in rels])
+
+
+def reviewed_probe_errors(svc: OntologyService) -> dict[str, str]:
+    """The same as the changelog keeps it for the reviewed relationships."""
+    rows = svc.store.all("SELECT detail FROM changelog WHERE entity_type = 'relationship' ORDER BY seq")
+    return _probe_errors([(row["detail"]["source"], row["detail"]["evidence"]) for row in rows])
+
+
+def review_failed_probes(svc: OntologyService) -> None:
+    """Reviewing a relationship copies its reasons into the changelog."""
+    for rel in svc.store.relationships(svc.ds("people")["id"], ("proposed",)):
+        if any(r.startswith(inference.PROBE_FAILED) for r in rel["evidence"]["reasons"]):
+            svc.set_relationship("update", relationship_id=rel["id"], description="checked")
+
+
+def test_profiling_error_of_view_over_pii_table_is_withheld(settings, ref_view_db):
+    svc = new_service(settings, pii_columns=("orders.raw",))
+    out = svc.add_datasource("people", f"sqlite:///{ref_view_db}")
+    errors = profiling_errors(svc)
+    for view in VIEWS_OVER_PII:
+        assert f"Profiling {view} failed: {WITHHELD}" in out["scan"]["warnings"]
+        assert errors[view] == [WITHHELD]
+    assert CANARY not in json.dumps(out)
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+def test_probe_error_of_view_over_pii_table_is_withheld(settings, ref_view_db):
+    svc = probing(settings, ref_view_db, pii_columns=("orders.raw",))
+    assert probe_errors(svc)["order_refs.user_id"] == WITHHELD
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+def test_probe_error_of_view_keeps_kind_and_code():
+    def run(sql):
+        raise db_error("DataError", CANARY, pgcode="22P02")
+
+    view = {"name": "order_refs", "schema_name": None, "pii": True}  # as the scanner marks a view over PII
+    users = {"name": "users", "schema_name": None, "pii": False}
+    candidate = Candidate(
+        source={"name": "user_id", "table": view, "pii": 0}, target={"name": "id", "table": users, "pii": 0},
+        name_score=0.9, role=None,
+    )
+    probe_containment(candidate, run=run, qualify=lambda t: t["name"], quote=lambda n: n)
+    assert candidate.reasons == ["value probe failed: DataError (22P02): [pii]"]
+
+
+@pytest.mark.parametrize("tags", [("orders.raw",), ()])
+def test_view_error_without_pii_is_kept(settings, ref_view_db, tags):
+    svc = people(settings, ref_view_db, pii_columns=tags)
+    for name in ("tickets", "ticket_refs"):
+        assert PLAIN in profiling_errors(svc)[name][0]
+        assert PLAIN in probe_errors(svc)[f"{name}.user_id"]
+    if not tags:
+        # Nothing is tagged, so no value counts as PII: the views over orders keep their messages too.
+        assert CANARY in profiling_errors(svc)["order_refs"][0]
+        assert CANARY in probe_errors(svc)["order_refs.user_id"]
+
+
+@pytest.mark.parametrize("definition", [None, "CREATE VIEW broken AS ((("])
+def test_error_of_unknown_view_is_withheld(settings, ref_view_db, monkeypatch, definition):
+    monkeypatch.setattr(sa.engine.reflection.Inspector, "get_view_definition", lambda *a, **k: definition)
+    svc = people(settings, ref_view_db, pii_columns=("orders.raw",))
+    assert profiling_errors(svc)["ticket_refs"] == [WITHHELD]
+    assert probe_errors(svc)["ticket_refs.user_id"] == WITHHELD
+    # A table is no view: what it reads is known, and tickets has no PII.
+    assert PLAIN in profiling_errors(svc)["tickets"][0]
+    assert PLAIN in probe_errors(svc)["tickets.user_id"]
+
+
+def assert_view_errors_withheld(svc: OntologyService, settings) -> None:
+    errors, probes, reviewed = profiling_errors(svc), probe_errors(svc), reviewed_probe_errors(svc)
+    for view in VIEWS_OVER_PII:
+        assert errors[view] == ["[pii]"]
+    assert probes["order_refs.user_id"] == reviewed["order_refs.user_id"] == "[pii]"
+    # The view over the table without PII keeps what the database said.
+    assert PLAIN in errors["ticket_refs"][0]
+    assert PLAIN in probes["ticket_refs.user_id"] and PLAIN in reviewed["ticket_refs.user_id"]
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+def tables_with_tagged_columns(tables, pii):
+    """What counted before views were followed."""
+    return {t["id"] for t in tables if t["id"] in pii}
+
+
+def test_startup_withholds_legacy_view_errors(settings, ref_view_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: the views' messages as written, no pass pending, no mark of this one.
+    with monkeypatch.context() as m:
+        m.setattr(catalog, "pii_tables", tables_with_tagged_columns)
+        svc = people(settings, ref_view_db, pii_columns=("orders.raw",))
+        review_failed_probes(svc)
+    assert CANARY in profiling_errors(svc)["order_refs"][0]
+    assert CANARY in probe_errors(svc)["order_refs.user_id"] and CANARY in reviewed_probe_errors(svc)["order_refs.user_id"]
+    con = sqlite3.connect(settings.store_path)
+    assert con.execute("SELECT value FROM meta WHERE key = 'mask_pending'").fetchone()[0] == 0
+    con.execute("DELETE FROM meta WHERE key = 'mask_view_error'")
+    con.commit()
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO)
+    svc = new_service(settings)
+    assert_view_errors_withheld(svc, settings)
+    # The table's own messages were withheld when they were written.
+    assert profiling_errors(svc)["orders"] == [WITHHELD]
+    assert probe_errors(svc)["orders.user_id"] == WITHHELD
+    messages = ("Withheld the stored profiling errors of 1 scans", "Withheld 2 stored value probe errors")
+    for message in messages:
+        assert caplog.messages.count(message) == 1
+    caplog.clear()
+    new_service(settings)
+    assert not set(messages) & set(caplog.messages)
+
+
+@pytest.mark.parametrize("at", ["scan", "startup"])
+def test_tagging_withholds_stored_view_errors(settings, ref_view_db, hold_wal, at):
+    svc = people(settings, ref_view_db)
+    hold_wal()
+    review_failed_probes(svc)
+    assert CANARY in profiling_errors(svc)["order_refs"][0]
+    if at == "scan":
+        svc.scan_datasource("people", profile=False, pii_columns=["orders.raw"])
+    else:
+        svc = new_service(settings, pii_columns=("orders.raw",))
+    # The reviewed relationships are not probed again, so the scan only withholds what is stored.
+    assert_view_errors_withheld(svc, settings)
