@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS catalog_table (
     junction_reason TEXT,
     profiled_at TEXT,
     view_sources TEXT,
+    view_lineage TEXT,
     UNIQUE (datasource_id, schema_name, name)
 );
 
@@ -79,6 +80,7 @@ CREATE TABLE IF NOT EXISTS catalog_column (
     value_set_complete INTEGER NOT NULL DEFAULT 0,
     list_separator TEXT,
     pii INTEGER NOT NULL DEFAULT 0,
+    pii_from TEXT,
     UNIQUE (table_id, name)
 );
 
@@ -268,7 +270,7 @@ UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
 INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_view_error', 1);
 """
 
-JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources"}
+JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from"}
 
 # Columns added after the first release; ALTER TABLE brings older stores up to date.
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
@@ -278,10 +280,12 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     ],
     "catalog_table": [
         ("view_sources", "TEXT"),
+        ("view_lineage", "TEXT"),
     ],
     "catalog_column": [
         ("list_separator", "TEXT"),
         ("pii", "INTEGER NOT NULL DEFAULT 0"),
+        ("pii_from", "TEXT"),
     ],
     "column_attribute": [
         ("synonyms", "TEXT"),

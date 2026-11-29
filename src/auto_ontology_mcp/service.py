@@ -619,7 +619,9 @@ class OntologyService:
         if c.get("description"):
             out["description"] = c["description"]
         if c.get("pii"):
-            out["pii"] = "Tagged PII: the server withholds its values."
+            # A view column says which tagged columns its values come from.
+            origin = f", inherited from {', '.join(c['pii_from'])}" if c.get("pii_from") else ""
+            out["pii"] = f"Tagged PII{origin}: the server withholds its values."
             return out
         samples = c.get("sample_values")
         if samples:

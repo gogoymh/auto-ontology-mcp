@@ -24,6 +24,7 @@ from .config import split_patterns
 from .datasources import (
     WITHHELD_ERROR,
     Connections,
+    builtin_columns,
     builtin_tables,
     error_kind,
     native_name,
@@ -40,7 +41,7 @@ from .profiling import (
     pii_name_rule,
     profile_rows,
 )
-from .sqlcheck import pii_tables, transpile, view_sources
+from .sqlcheck import inherited_pii, pii_tables, transpile, view_lineage, view_sources
 from .store import Store, new_id, now
 
 logger = logging.getLogger(__name__)
@@ -316,10 +317,11 @@ class Scanner:
                 }
                 for fk in fks
             ]
-            sources = None
+            sources = definition = None
             if kind == "view":
                 try:
-                    sources = view_sources(found.get_view_definition(name, schema=schema), sqlglot_dialect(backend))
+                    definition = found.get_view_definition(name, schema=schema)
+                    sources = view_sources(definition, sqlglot_dialect(backend))
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Could not read the definition of view %s.%s: %s", schema or "", name, error_kind(exc))
                 if sources is None:
@@ -327,7 +329,7 @@ class Scanner:
             return (
                 {
                     "schema": native(schema) or "", "name": native(name), "kind": kind, "columns": cols,
-                    "view_sources": sources,
+                    "view_sources": sources, "view_definition": definition,
                     "pk": native_cols(pk), "fks": fks, "comment": comment,
                 },
                 None,
@@ -354,8 +356,10 @@ class Scanner:
             ds, extracted, tables, unread=unread, unlisted=unlisted, login_schema=login_schema
         )
         self._sync_declared_fks(ds, extracted, table_ids, warnings)
-        # Tags go on before anything is sampled, so a column named PII is never read.
-        pii_summary = self.tag_pii(ds, pii, auto=auto_pii)
+        self._trace_views(ds, extracted, table_ids, backend)
+        # Tags go on before anything is sampled, so a column named PII is never read, nor a view
+        # column that hands one out.
+        pii_summary = self.tag_pii({**ds, "dialect": backend}, pii, auto=auto_pii)
 
         profiled = 0
         if profile:
@@ -386,7 +390,7 @@ class Scanner:
             "tables": len(extracted),
             "columns": sum(len(t["columns"]) for t in extracted),
             "profiled_tables": profiled,
-            **{k: pii_summary[k] for k in ("pii_columns", "pii_auto_tagged") if pii_summary[k]},
+            **{k: pii_summary[k] for k in ("pii_columns", "pii_auto_tagged", "pii_inherited") if pii_summary[k]},
             **({"table_filter": tables.patterns, "skipped_by_filter": skipped} if tables is not None else {}),
             **inferred_summary,
             "warnings": warnings[:30],
@@ -469,6 +473,34 @@ class Scanner:
                     con.execute("DELETE FROM catalog_table WHERE id = ?", (row["id"],))
         return seen
 
+    def _trace_views(
+        self, ds: dict[str, Any], extracted: list[dict[str, Any]], table_ids: dict[tuple[str, str], str], backend: str
+    ) -> None:
+        """Store which columns feed each column of the views just read (see sqlcheck.view_lineage).
+
+        After the catalog rows are written, since a view is read against the columns of what it
+        names. Only the lineage is kept: a definition can hold values in its literals.
+        """
+        views = [t for t in extracted if t["kind"] == "view"]
+        if not views:
+            return
+        dialect = sqlglot_dialect(backend)
+        of_table: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for c in [*self.store.columns_for_datasource(ds["id"]), *builtin_columns(backend)]:
+            of_table[c["table_name"].casefold()].append(c)
+        traced = 0
+        with self.store.tx() as con:
+            for t in views:
+                lineage = None
+                if t["view_sources"] is not None:
+                    # Only the columns of what the view names: the whole catalog would be mapped once a view.
+                    names = sorted({name.casefold() for _, name in t["view_sources"]})
+                    columns = [c for name in names for c in of_table.get(name, [])]
+                    lineage = view_lineage(t["view_definition"], columns, dialect, [c["name"] for c in t["columns"]])
+                traced += lineage is not None
+                self.store.update("catalog_table", table_ids[t["schema"], t["name"]], {"view_lineage": lineage}, con)
+        logger.info("Traced the column lineage of %d of %d views of %s", traced, len(views), ds["name"])
+
     def _column_index(self, ds: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
         return {
             ((c["schema_name"] or ""), c["table_name"], c["name"]): c
@@ -523,23 +555,52 @@ class Scanner:
         patterns it is the backfill for tags set before this pass existed. With *auto*, a column
         no pattern decides is also tagged when its name matches a rule. ``pii_auto_tagged`` lists
         every column a rule matched; only the ones newly tagged are logged.
+
+        A view column whose values come from a tagged column is tagged with it, and keeps the
+        columns it comes from in ``pii_from`` (see sqlcheck.inherited_pii). Such a tag is not the
+        column's own: it goes when its sources are untagged, and a ``!`` pattern on the view column
+        keeps it off. ``pii_inherited`` lists these columns.
         """
         tagged, untagged, cleared = [], [], 0
         by_name: dict[str, str] = {}
         new_by_name: dict[str, str] = {}
+        inherited: dict[str, list[str]] = {}
+        new_inherited: dict[str, list[str]] = {}
         with self.store.tx() as con:
-            for c in self.store.columns_for_datasource(ds["id"]):
-                label = f"{_qualified_label(c)}.{c['name']}"
+            columns = self.store.columns_for_datasource(ds["id"])
+            labels = {c["id"]: f"{_qualified_label(c)}.{c['name']}" for c in columns}
+            own: set[str] = set()
+            excluded: set[str] = set()
+            for c in columns:
                 decision = patterns.decide(c.get("schema_name"), c["table_name"], c["name"]) if patterns else None
                 rule = pii_name_rule(c["name"]) if auto and decision is None else None
                 if rule:
-                    by_name[label] = rule
-                pii = (bool(c.get("pii")) or rule is not None) if decision is None else decision
+                    by_name[labels[c["id"]]] = rule
+                kept = bool(c.get("pii")) and not c.get("pii_from")
+                if (kept or rule is not None) if decision is None else decision:
+                    own.add(c["id"])
+                elif decision is False:
+                    excluded.add(c["id"])
+            tables = [*self.store.tables(ds["id"]), *builtin_tables(ds.get("dialect"))]
+            origins = inherited_pii(tables, columns, own, excluded)
+            for c in columns:
+                label = labels[c["id"]]
+                origin = origins.get(c["id"])
+                pii = c["id"] in own or origin is not None
+                values: dict[str, Any] = {}
+                if origin:
+                    inherited[label] = origin
+                if origin != (c.get("pii_from") or None):
+                    values["pii_from"] = origin
                 if pii != bool(c.get("pii")):
-                    self.store.update("catalog_column", c["id"], {"pii": pii}, con)
+                    values["pii"] = pii
                     (tagged if pii else untagged).append(label)
-                    if rule:
-                        new_by_name[label] = rule
+                    if label in by_name:
+                        new_by_name[label] = by_name[label]
+                    if origin:
+                        new_inherited[label] = origin
+                if values:
+                    self.store.update("catalog_column", c["id"], values, con)
                 if pii and _holds_values(c):
                     self.store.update("catalog_column", c["id"], _stored_empty_profile(), con)
                     cleared += 1
@@ -556,12 +617,22 @@ class Scanner:
             )
         if new_by_name:
             logger.info("PII tags on %s by column name: %s", ds["name"], new_by_name)
+        if new_inherited:
+            logger.info("PII tags on %s inherited by view columns: %s", ds["name"], new_inherited)
+            # "users.*" and "unknown sources" stand for a view whose columns could not be told apart.
+            untraced = sum(any(o.endswith(".*") or "." not in o for o in origin) for origin in new_inherited.values())
+            if untraced:
+                logger.info(
+                    "%d view columns of %s could not be traced to their sources and are withheld; "
+                    "a scan reads the view definitions again", untraced, ds["name"],
+                )
         pii_columns = sorted(
             f"{_qualified_label(c)}.{c['name']}" for c in self.store.columns_for_datasource(ds["id"]) if c.get("pii")
         )
         return {
             "tagged": tagged, "untagged": untagged, "cleared": cleared, "pii_columns": pii_columns,
             "pii_auto_tagged": dict(sorted(by_name.items())),
+            "pii_inherited": dict(sorted(inherited.items())),
         }
 
     def withhold_errors(self) -> None:
