@@ -234,7 +234,7 @@ class OntologyService:
 
     def _mask_stored_queries(self) -> None:
         """Mask PII literals in the SQL and prose stored before their columns were tagged, and
-        withhold the stored database errors of the queries, value probes and profiles that read those columns.
+        withhold the stored database errors of the queries, value probes and profiles that read their tables.
 
         Runs only while the store's mark says a column was tagged since the last pass.
         """
@@ -246,6 +246,7 @@ class OntologyService:
         for ds in self.store.datasources():
             try:
                 columns, dialect = self._query_columns(ds), self.dialect(ds)
+                tables = self._query_tables(ds)
                 log_rows = self.store.all("SELECT id, sql, question, error FROM query_log WHERE datasource_id = ?", (ds["id"],))
                 example_rows = self.store.examples(ds["id"])
                 with self.store.tx() as con:
@@ -260,7 +261,7 @@ class OntologyService:
                                 values.update({k: mask_text(row[k], masked.values) for k in ("question", extra)})
                             # The message is all that is left of an old error, so its kind is unknown: all of it goes.
                             error = row.get("error")
-                            if error and not WITHHELD_ERROR.fullmatch(error) and pii_reads(row["sql"], columns, dialect):
+                            if error and not WITHHELD_ERROR.fullmatch(error) and pii_reads(row["sql"], tables, columns, dialect):
                                 values["error"] = "[pii]"
                                 errors += 1
                             if not values:
@@ -2258,6 +2259,11 @@ class OntologyService:
             columns = columns + self.knowledge.index.pseudo_columns(columns)
         return columns
 
+    def _query_tables(self, ds: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every table and view a query on *ds* can read."""
+        builtin = [{"id": None, "schema_name": "", "name": name} for _, name in builtin_sources(ds.get("dialect"))]
+        return self.store.tables(ds["id"]) + builtin
+
     def _validator(self, ds: dict[str, Any]) -> Validator:
         return Validator(
             dialect=self.dialect(ds),
@@ -2308,8 +2314,9 @@ class OntologyService:
             result = self.connections.run_readonly(ds, first_statement(sql.strip(), dialect), max_rows=cap)
         except Exception as exc:  # noqa: BLE001
             err = short_error(exc)
-            # A database can quote a column's value in its message (a failed cast, a bad JSON path).
-            read = pii_reads(sql, self._query_columns(ds), dialect)
+            # A database can quote a value in its message (a failed cast, a bad JSON path), of a column
+            # the query does not name too (a generated column, a view's).
+            read = pii_reads(sql, self._query_tables(ds), self._query_columns(ds), dialect)
             if read:
                 logger.info("Withheld the database error of the logged query %s: it reads %s", qid, ", ".join(read))
             logged_error = f"{error_kind(exc)}: [pii]" if read else mask_text(err, masked.values)

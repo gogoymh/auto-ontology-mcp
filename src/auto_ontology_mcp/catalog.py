@@ -39,7 +39,7 @@ from .profiling import (
     pii_name_rule,
     profile_rows,
 )
-from .sqlcheck import transpile
+from .sqlcheck import transpile, view_sources
 from .store import Store, new_id, now
 
 logger = logging.getLogger(__name__)
@@ -321,9 +321,18 @@ class Scanner:
                 }
                 for fk in fks
             ]
+            sources = None
+            if kind == "view":
+                try:
+                    sources = view_sources(found.get_view_definition(name, schema=schema), sqlglot_dialect(backend))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Could not read the definition of view %s.%s: %s", schema or "", name, error_kind(exc))
+                if sources is None:
+                    logger.info("Unknown sources of view %s.%s: errors of its queries are withheld", schema or "", name)
             return (
                 {
                     "schema": native(schema) or "", "name": native(name), "kind": kind, "columns": cols,
+                    "view_sources": sources,
                     "pk": native_cols(pk), "fks": fks, "comment": comment,
                 },
                 None,
@@ -413,12 +422,13 @@ class Scanner:
                         {
                             "id": tid, "datasource_id": ds["id"], "schema_name": t["schema"], "name": t["name"],
                             "table_type": t["kind"], "description": t["comment"], "pk": pk, "pk_inferred": 0,
+                            "view_sources": t["view_sources"],
                         },
                         con,
                     )
                 else:
                     tid = row["id"]
-                    values: dict[str, Any] = {"table_type": t["kind"]}
+                    values: dict[str, Any] = {"table_type": t["kind"], "view_sources": t["view_sources"]}
                     if t["comment"]:
                         values["description"] = t["comment"]
                     if pk or not row.get("pk_inferred"):

@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import sqlalchemy as sa
 
 from auto_ontology_mcp import catalog, inference
 from auto_ontology_mcp import service as service_module
@@ -713,46 +714,130 @@ def test_error_message_of_pii_query_is_withheld(settings, people_db, sql):
 
 @pytest.mark.parametrize("dialect", ["sqlite", "postgres", "duckdb", "mysql", "tsql", "oracle", "snowflake", "bigquery"])
 def test_error_message_of_pii_query_is_withheld_in_dialects(dialect):
-    columns = [
-        {"table_name": "users", "name": n, "schema_name": None, "data_type": "TEXT", "pii": n == "email"}
-        for n in ("email", "status")
-    ]
+    tables = [{"id": n, "schema_name": "", "name": n, "table_type": "table"} for n in ("users", "states")]
+    columns = [{"table_id": "users", "pii": True}, {"table_id": "states", "pii": False}]
     for sql in (
         "SELECT CAST(email AS INT) FROM users",
-        "SELECT * FROM users",
-        "SELECT * , stauts FROM users",
-        "SELECT CAST(u.email AS INT) FROM users AS u WHERE stauts = 1",
+        "SELECT CAST(status AS INT) FROM Users AS u",
+        "SELECT 1 FROM states WHERE name IN (SELECT status FROM users)",
+        "WITH users AS (SELECT * FROM users) SELECT * FROM users",
+        "SELECT * FROM (WITH gone AS (SELECT 1 AS a) SELECT a FROM gone) AS x, gone",
+        "SELECT * FROM dropped_since",
         "SELECT ((( email FROM users",
     ):
-        assert pii_reads(sql, columns, dialect) == ["users.email"], sql
-    for sql in ("SELECT CAST(status AS INT) FROM users", "SELECT COUNT(*), stauts FROM users"):
-        assert pii_reads(sql, columns, dialect) == [], sql
-    if dialect == "postgres":
-        assert pii_reads("SELECT CAST(users AS INT) FROM users", columns, dialect) == ["users.email"]
-        assert pii_reads("SELECT CAST(u AS TEXT) FROM users AS u", columns, dialect) == ["users.email"]
+        assert pii_reads(sql, tables, columns, dialect), sql
+    for sql in ("SELECT CAST(name AS INT) FROM states", "WITH t AS (SELECT name FROM states) SELECT * FROM t", "SELECT 1"):
+        assert pii_reads(sql, tables, columns, dialect) == [], sql
+    assert pii_reads("SELECT * FROM users", tables, [{"table_id": "users", "pii": False}], dialect) == []
+
+
+@pytest.fixture()
+def view_db(probe_db: Path) -> Path:
+    """probe_db with views over orders (raw is PII there, user_id is computed from it) and over a PII-free table."""
+    con = sqlite3.connect(probe_db)
+    con.execute("CREATE TABLE states (id INTEGER PRIMARY KEY, name TEXT)")
+    con.execute("INSERT INTO states VALUES (1, 'open')")
+    con.execute("CREATE VIEW order_users AS SELECT id, user_id AS buyer FROM orders")
+    con.execute("CREATE VIEW buyers AS WITH b AS (SELECT buyer FROM order_users) SELECT buyer FROM b")
+    con.execute("CREATE VIEW state_names AS SELECT name FROM states")
+    con.commit()
+    con.close()
+    return probe_db
+
+
+def failed_log(svc: OntologyService, sql: str) -> str:
+    """The error the query log keeps for *sql*, which the database refuses with a message quoting a value."""
+    with pytest.raises(OntologyError) as raised:
+        svc.run_sql(sql)
+    assert CANARY in str(raised.value) or "open" in str(raised.value)
+    return logged(svc)[-1]["error"]
 
 
 @pytest.mark.parametrize(
     "sql",
     [
-        "SELECT json_extract('{}', status) FROM users",
-        "SELECT json_extract('{}', status), COUNT(*) FROM users",
-        "SELECT stauts FROM users",
+        "SELECT user_id FROM orders",
+        "SELECT SUM(user_id) FROM orders WHERE id > 0",
+        "SELECT name FROM states WHERE id IN (SELECT user_id FROM orders)",
     ],
 )
-def test_error_message_without_pii_is_kept(settings, people_db, sql):
-    svc = people(settings, people_db)
+def test_error_message_of_pii_table_query_is_withheld(settings, view_db, sql):
+    svc = probing(settings, view_db, pii_columns=("orders.raw",))
+    assert failed_log(svc, sql) == "OperationalError: [pii]"
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+@pytest.mark.parametrize("sql", ["SELECT buyer FROM order_users", "SELECT buyer FROM buyers"])
+def test_error_message_of_view_over_pii_table_is_withheld(settings, view_db, sql):
+    svc = probing(settings, view_db, pii_columns=("orders.raw",))
+    assert failed_log(svc, sql) == "OperationalError: [pii]"
+    assert CANARY.encode() not in all_bytes(settings)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT json_extract('{}', name) FROM states",
+        "SELECT json_extract('{}', name) FROM state_names",
+        "SELECT json_extract('{}', 'open')",
+    ],
+)
+def test_error_message_without_pii_is_kept(settings, view_db, sql):
+    svc = probing(settings, view_db, pii_columns=("orders.raw",))
     with pytest.raises(OntologyError) as raised:
         svc.run_sql(sql)
     [row] = logged(svc)
-    assert row["error"] and row["error"] != "OperationalError: [pii]"
+    assert "open" in row["error"]
     assert row["error"] in str(raised.value)
+
+
+@pytest.mark.parametrize("definition", [None, "CREATE VIEW broken AS ((("])
+def test_error_message_of_unknown_view_is_withheld(settings, view_db, monkeypatch, definition):
+    monkeypatch.setattr(sa.engine.reflection.Inspector, "get_view_definition", lambda *a, **k: definition)
+    svc = probing(settings, view_db, pii_columns=("orders.raw",))
+    assert failed_log(svc, "SELECT json_extract('{}', name) FROM state_names") == "OperationalError: [pii]"
+
+
+def fail_on_tables(svc: OntologyService) -> None:
+    for sql in (
+        "SELECT user_id FROM orders",
+        "SELECT buyer FROM buyers",
+        "SELECT json_extract('{}', name) FROM state_names",
+    ):
+        with pytest.raises(OntologyError):
+            svc.run_sql(sql)
+
+
+def test_startup_withholds_legacy_table_error_messages(settings, view_db, monkeypatch, hold_wal, caplog):
+    # A store as the previous version left it: the messages as written, views without their sources, no mark of this pass.
+    with monkeypatch.context() as m:
+        m.setattr(service_module, "pii_reads", lambda *args: [])
+        svc = probing(settings, view_db, pii_columns=("orders.raw",))
+        fail_on_tables(svc)
+    con = sqlite3.connect(settings.store_path)
+    con.execute("ALTER TABLE catalog_table DROP COLUMN view_sources")
+    con.execute("DELETE FROM meta WHERE key = 'mask_table_error'")
+    con.commit()
+    con.close()
+    hold_wal()
+    assert CANARY.encode() in store_bytes(settings)
+
+    caplog.set_level(logging.INFO, logger=service_module.logger.name)
+    svc = new_service(settings)
+    # The sources of the old views are unknown until the next scan, so the PII-free view's message goes too.
+    assert [row["error"] for row in logged(svc)] == ["[pii]"] * 3
+    assert CANARY.encode() not in all_bytes(settings)
+    message = "Withheld the stored database errors of 3 queries"
+    assert caplog.messages.count(message) == 1
+    caplog.clear()
+    new_service(settings)
+    assert message not in caplog.messages
 
 
 def fail_on_login(svc: OntologyService) -> None:
     for sql in (
         "SELECT json_extract('{}', login) FROM users",
-        "SELECT json_extract('{}', status) FROM users",
+        "SELECT json_extract('{}', 'open')",
     ):
         with pytest.raises(OntologyError):
             svc.run_sql(sql)
