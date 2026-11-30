@@ -25,6 +25,7 @@ from __future__ import annotations
 import datetime as _dt
 import decimal
 import re
+import sqlite3
 import threading
 import uuid
 from dataclasses import dataclass
@@ -164,12 +165,28 @@ def _readonly_engine(url: str, timeout_s: int, oracle_client_lib: str | None = N
 
     if backend == "sqlite":
         db = parsed.database
-        if db and db != ":memory:" and not db.startswith("file:"):
-            path = Path(db).expanduser().resolve()
-            if not path.exists():
-                raise FileNotFoundError(f"SQLite file not found: {path}")
-            # URI mode lets the driver itself refuse writes.
-            parsed = parsed.set(database=f"file:{path}?mode=ro", query={"uri": "true"})
+        if db and db != ":memory:":
+            if db.startswith("file:"):
+                # make_url decodes %xx, so a '#' in the database part or in a query key or value
+                # would swallow the appended mode=ro into a fragment; refuse those ('?' in the
+                # query is harmless, only the first '?' starts it).
+                query_text = [str(part) for item in parsed.query.items() for part in item]
+                if "#" in db or any("#" in part for part in query_text):
+                    raise ValueError(f"SQLite file: URI must not contain a '#': {db}")
+                if "?" in db:
+                    raise ValueError(f"SQLite file: URI path must not contain a '?': {db}")
+                # Keep the user's URI options (immutable, nolock, vfs), overriding only mode;
+                # with uri=true SQLAlchemy appends the query to url.database, so mode must sit
+                # in the query dict or pysqlite sees 'file:...?mode=ro?immutable=1'.
+                opts = {k: v for k, v in parsed.query.items() if k != "mode"}
+                opts["mode"] = "ro"
+                parsed = parsed.set(database=db, query=opts)
+            else:
+                path = Path(db).expanduser().resolve()
+                if not path.exists():
+                    raise FileNotFoundError(f"SQLite file not found: {path}")
+                # URI mode lets the driver itself refuse writes.
+                parsed = parsed.set(database=f"file:{path}?mode=ro", query={"uri": "true"})
         connect_args["check_same_thread"] = False
     elif backend == "postgresql":
         driver = parsed.get_driver_name()
@@ -200,6 +217,13 @@ def _readonly_engine(url: str, timeout_s: int, oracle_client_lib: str | None = N
         def _oracle_readonly(conn):  # pragma: no cover - needs Oracle
             # Must be the first statement of each transaction; every use ends in a rollback.
             conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+
+    if backend == "sqlite":
+
+        @sa.event.listens_for(engine, "connect")
+        def _sqlite_value_limit(dbapi_con, _record):
+            # Refuse an oversized value before it is built; _cap only trims it afterwards.
+            dbapi_con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _SQLITE_MAX_LENGTH)
 
     if backend in ("mysql", "mariadb"):
 
@@ -250,6 +274,19 @@ def json_value(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(k): json_value(v) for k, v in value.items()}
     return str(value)
+
+
+# printf('%.*c', N, 'x') returns N chars near-instantly, so the statement timeout never fires.
+_MAX_VALUE_CHARS = 100_000
+# Largest string, blob or row SQLite may build or read: above what a real table holds,
+# far below what printf/replace/hex can ask for.
+_SQLITE_MAX_LENGTH = 50_000_000
+
+
+def _cap(value: Any) -> Any:
+    if isinstance(value, str) and len(value) > _MAX_VALUE_CHARS:
+        return value[:_MAX_VALUE_CHARS] + f"... [truncated, {len(value):,} chars in total]"
+    return value
 
 
 class Connections:
@@ -317,7 +354,7 @@ class Connections:
                     fetched = result.fetchmany(max_rows + 1)
                     truncated = len(fetched) > max_rows
                     fetched = fetched[:max_rows]
-                rows = [[json_value(v) for v in row] for row in fetched]
+                rows = [[_cap(json_value(v)) for v in row] for row in fetched]
                 return QueryResult(columns=columns, rows=rows, truncated=truncated)
             finally:
                 if timer is not None:
