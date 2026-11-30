@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from auto_ontology_mcp.datasources import _MAX_VALUE_CHARS
 from auto_ontology_mcp.service import OntologyError
 from auto_ontology_mcp.sqlcheck import SqlGuardError, extract_expressions, guard_readonly, guard_sources
 
@@ -54,11 +55,38 @@ def test_guard_accepts_reads(sql):
         ("duckdb", "SELECT * FROM query('select 1')"),
         ("postgres", "COPY (SELECT 1) TO PROGRAM 'id'"),
         ("postgres", "EXPLAIN ANALYZE DELETE FROM orders"),
+        ("sqlite", "SELECT zeroblob(5000000000) FROM orders"),
+        ("sqlite", "SELECT randomblob(2000000000) FROM orders"),
     ],
 )
 def test_guard_rejects_dangerous_functions(dialect, sql):
     with pytest.raises(SqlGuardError):
         guard_readonly(sql, dialect)
+
+
+def test_run_sql_truncates_oversized_values(svc):
+    marker = f"... [truncated, {200000:,} chars in total]"
+    cell = svc.run_sql("SELECT printf('%.*c', 200000, 'x') AS v FROM orders LIMIT 1")["rows"][0][0]
+    assert cell[:_MAX_VALUE_CHARS] == "x" * _MAX_VALUE_CHARS
+    assert cell.endswith(marker)
+    assert len(cell) == _MAX_VALUE_CHARS + len(marker)
+    status = svc.run_sql("SELECT status FROM orders LIMIT 1")["rows"][0][0]
+    assert status in {"Delivered", "Shipped", "Placed", "Cancelled", "Returned"}
+
+
+def test_sqlite_never_builds_an_oversized_value(svc):
+    # Past SQLITE_LIMIT_LENGTH a query raises "string or blob too big"; for printf some
+    # SQLite builds return NULL instead.
+    try:
+        rows = svc.run_sql("SELECT printf('%.*c', 300000000, 'x') AS v FROM orders LIMIT 1")["rows"]
+    except OntologyError as exc:
+        assert "too big" in str(exc)
+    else:
+        assert rows == [[None]]
+    with pytest.raises(OntologyError, match="too big"):
+        svc.run_sql(
+            "SELECT replace(printf('%.*c', 1000000, 'x'), 'x', printf('%.*c', 100, 'y')) AS v FROM orders LIMIT 1"
+        )
 
 
 @pytest.mark.parametrize(
@@ -126,6 +154,42 @@ def test_run_sql_handles_percent_signs(svc):
 
 def test_connection_itself_is_read_only(svc):
     ds = svc.ds()
+    with pytest.raises(Exception) as exc:
+        svc.connections.run_readonly(ds, "DELETE FROM orders")
+    assert "readonly" in str(exc.value).lower() or "read-only" in str(exc.value).lower()
+
+
+def test_file_uri_datasource_is_read_only(svc, demo_path):
+    svc.add_datasource("uri", f"sqlite:///file:{demo_path}?uri=true&mode=rwc", scan=False)
+    ds = svc.ds("uri")
+    assert svc.connections.run_readonly(ds, "SELECT COUNT(*) AS n FROM orders").rows == [[3200]]
+    with pytest.raises(Exception) as exc:
+        svc.connections.run_readonly(ds, "DELETE FROM orders")
+    assert "readonly" in str(exc.value).lower() or "read-only" in str(exc.value).lower()
+
+
+@pytest.mark.parametrize("url", [
+    "sqlite:///file:{demo_path}%23?uri=true",
+    "sqlite:///file:{demo_path}%3F?uri=true",
+    # the decoded '#' lands in a query value, which pysqlite appends after the '?'
+    "sqlite:///file:{demo_path}?uri=true&foo=1%23x&mode=rwc",
+    # ... and so does one in a query key
+    "sqlite:///file:{demo_path}?uri=true&foo%23=1&mode=rwc",
+    "sqlite:///file:{demo_path}?uri=true&%23=1",
+])
+def test_file_uri_fragment_or_query_in_path_is_refused(svc, demo_path, url):
+    # A decoded '#' anywhere would turn the appended mode=ro into a URI fragment
+    # SQLite ignores, i.e. a writable datasource, so add_datasource must refuse it.
+    full = url.format(demo_path=demo_path)
+    found = "?" if "%3F" in full else "#"
+    with pytest.raises(OntologyError, match=f"must not contain a '\\{found}'"):
+        svc.add_datasource("bad", full, scan=False)
+
+
+def test_file_uri_preserves_other_query_options(svc, demo_path):
+    svc.add_datasource("opts", f"sqlite:///file:{demo_path}?uri=true&immutable=1&mode=rwc", scan=False)
+    ds = svc.ds("opts")
+    assert svc.connections.run_readonly(ds, "SELECT COUNT(*) AS n FROM orders").rows == [[3200]]
     with pytest.raises(Exception) as exc:
         svc.connections.run_readonly(ds, "DELETE FROM orders")
     assert "readonly" in str(exc.value).lower() or "read-only" in str(exc.value).lower()
