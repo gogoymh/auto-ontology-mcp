@@ -159,6 +159,13 @@ def exact_cache_hit(log_text: str, key: str) -> bool:
     return any("Cache hit for:" in line and key in line for line in log_text.splitlines())
 
 
+def step_kept_vectors(log_text: str, name: str = SEMANTIC_STEP) -> list[dict[str, Any]]:
+    """The "semantic-timing kept" lines printed by step ``name``: the main pytest step's unit tests
+    print such lines too, from a hash embedder, and must not count."""
+    lines = [line for line in log_text.splitlines() if (m := LOG_LINE.match(line)) and m.group(2) == name]
+    return [t for t in model_timing("\n".join(lines)) if t["kind"] == "kept"]
+
+
 def hit_embedded_errors(rows: list[dict[str, Any]], max_embedded: int) -> list[str]:
     """Why the successful exact-hit runs fail the --max-hit-embedded gate (empty when they pass)."""
     hits = [r for r in rows if r.get("vector_cache_exact")]
@@ -166,7 +173,7 @@ def hit_embedded_errors(rows: list[dict[str, Any]], max_embedded: int) -> list[s
         return ["no successful run restored the exact vector cache key"]
     errors = []
     for r in hits:
-        kept = [t for t in r.get("model_timing") or () if t["kind"] == "kept"]
+        kept = r.get("kept_vectors") or []
         if not kept:
             errors.append(f"run {r['run']} attempt {r['attempt']}: no kept vectors line in the log")
         for t in kept:
@@ -219,6 +226,7 @@ def attempts(sha: str, event: str | None, durations: bool = False) -> list[dict[
             if has_vectors:
                 row["vector_cache"] = cache_status(text, VECTOR_CACHE_KEY)
                 row["vector_cache_exact"] = exact_cache_hit(text, VECTOR_CACHE_KEY)
+                row["kept_vectors"] = step_kept_vectors(text)
                 for field, name in (("restore", VECTOR_CACHE_STEP), ("save", POST_VECTOR_CACHE_STEP)):
                     sec = log_step_seconds(text, name)
                     row[f"vector_cache_{field}_seconds"] = step_seconds(steps, name) if sec is None else sec
@@ -318,7 +326,7 @@ def format_report(rows: list[dict[str, Any]]) -> list[str]:
                     f"teardown {d['teardown_seconds']}s"
                 )
         for t in r.get("model_timing") or ():
-            values = " ".join(f"{k}={v:g}s" if k not in ("calls", "texts", "threads") else f"{k}={v:g}"
+            values = " ".join(f"{k}={v:g}s" if k not in ("calls", "texts", "threads", "reused", "embedded") else f"{k}={v:g}"
                               for k, v in t["values"].items())
             lines.append(f"run {r['run']} attempt {r['attempt']} model timing: {t['kind']} in {t['phase']} {t['test']} {values}")
     summary = summarize(rows)

@@ -444,8 +444,12 @@ def test_max_hit_embedded_gates_the_kept_lines_of_exact_vector_cache_hits(monkey
     key = f"{timing.VECTOR_CACHE_KEY}Linux-abc-def"
     test = "tests/test_benchmark_semantic_model.py::test_default_model"
 
-    def kept(embedded: int) -> str:
-        return f"semantic-timing kept call {test} reused={105 - embedded} embedded={embedded}\n"
+    def kept(embedded: int, step: str = timing.SEMANTIC_STEP) -> str:
+        line = f"semantic-timing kept teardown {test} reused={105 - embedded} embedded={embedded}"
+        return f"test\t{step}\t2026-12-01T07:03:40.1Z {line}\n"
+
+    # The main pytest step's unit test prints a kept line from a hash embedder: it is not gated.
+    unit = kept(95, "Run uv run pytest -q")
 
     job = {"jobs": [{"conclusion": "success", "steps": [_step(timing.VECTOR_CACHE_STEP, 0, 1), _step("Run semantic tests", 5, 20)]}]}
     partial = _durations_log(12.0) + f"Cache hit for restore-key: {timing.VECTOR_CACHE_KEY}Linux-abc-old\n"
@@ -459,11 +463,12 @@ def test_max_hit_embedded_gates_the_kept_lines_of_exact_vector_cache_hits(monkey
     assert timing.exact_cache_hit(exact, timing.VECTOR_CACHE_KEY) and not timing.exact_cache_hit(partial, timing.VECTOR_CACHE_KEY)
     with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
         # The first run restored only a restore key and embedded: only exact hits are gated.
-        assert check({(990, 1): partial + kept(105), (990, 2): exact + kept(0)}) == 0
+        assert check({(990, 1): unit + partial + kept(105), (990, 2): unit + exact + kept(0)}) == 0
         assert "run 990 attempt 2 vector cache hit: restore 1.0s, save 0.0s (exact key)" in caplog.messages
+        assert "run 990 attempt 2 model timing: kept in teardown test_default_model reused=105 embedded=0" in caplog.messages
         assert check({(990, 1): partial + kept(105)}) == 1
         assert "no successful run restored the exact vector cache key" in caplog.messages
         assert check({(990, 1): exact + kept(3)}) == 1
         assert "run 990 attempt 1: test_default_model embedded 3 documents (> 0)" in caplog.messages
-        assert check({(990, 1): exact}) == 1
+        assert check({(990, 1): unit + exact}) == 1
         assert "run 990 attempt 1: no kept vectors line in the log" in caplog.messages

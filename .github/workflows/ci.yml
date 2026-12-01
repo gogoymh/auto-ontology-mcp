@@ -63,7 +63,8 @@ jobs:
       # A new uv.lock (another fastembed or onnxruntime) starts over.
       # The second model test keeps its search index's 105 document vectors in another file of the
       # same folder (AOM-130); the test files that define those documents are part of the key, so an
-      # edit restores the last files and saves anew.
+      # edit restores the last files and saves anew. Setup, call and cache steps: median 6.5s instead
+      # of 7.7s, and an exact hit embeds none of those documents (AOM-130, 6 runs each).
       # The model itself is downloaded every run: caching its files cost more than it saved (AOM-65).
       - name: Cache semantic benchmark vectors
         uses: actions/cache@v6
