@@ -254,3 +254,38 @@ def test_max_call_and_baseline_sha_compare_medians(monkeypatch, caplog):
         assert timing.main(["--sha", "new", "--baseline-sha", "old"]) == 0
     assert "median test call 16.0s vs baseline 24.4s (-8.40s)" in caplog.messages
     assert timing.main(["--sha", "old", "--baseline-sha", "new"]) == 1
+
+
+def test_phase_setup_gates_the_model_setup_median_against_the_baseline(monkeypatch, caplog):
+    job = {"jobs": [{"conclusion": "success", "steps": [_step("Run semantic tests", 0, 29)]}]}
+
+    def setup_log(slow_setup: float) -> str:  # summed setup = slow_setup + 0.41s
+        return DURATIONS_LOG.replace("4.21s setup", f"{slow_setup:.2f}s setup")
+
+    by_sha = {
+        "new": ([{"id": 700, "event": "pull_request", "run_attempt": 3}],
+                {(700, 1): setup_log(1.2), (700, 2): setup_log(0.9), (700, 3): setup_log(4.0)}),
+        "old": ([{"id": 800, "event": "pull_request", "run_attempt": 1}], {(800, 1): setup_log(4.0)}),
+    }
+
+    def fake_gh(*args: str) -> str:
+        if args[:2] == ("repo", "view"):
+            return "owner/repo\n"
+        if args[0] == "api" and "head_sha=" in args[1]:
+            sha = args[1].split("head_sha=")[1].split("&")[0]
+            return json.dumps({"workflow_runs": by_sha[sha][0]})
+        if args[0] == "api":
+            return json.dumps(job)
+        run, attempt = int(args[2]), int(args[4])
+        return next(logs[(run, attempt)] for _, logs in by_sha.values() if (run, attempt) in logs)
+
+    monkeypatch.setattr(timing, "gh", fake_gh)
+    with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
+        assert timing.main(["--sha", "new", "--phase", "setup", "--baseline-sha", "old"]) == 0
+    assert "median model setup 1.61s vs baseline 4.41s (-2.80s)" in caplog.messages
+    assert timing.main(["--sha", "old", "--phase", "setup", "--baseline-sha", "new"]) == 1
+    assert "median model setup is not below the baseline" in caplog.messages
+    assert timing.main(["--sha", "new", "--phase", "setup", "--max-call-seconds", "1.5"]) == 1
+    assert "median model setup over budget: 1.61s > 1.50s" in caplog.messages
+    # The default phase still gates the call median (19.52s - 0.4s + 0.40s in every log).
+    assert timing.main(["--sha", "new", "--baseline-sha", "old"]) == 1

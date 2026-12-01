@@ -112,6 +112,8 @@ def answerable_margin(model_name: str) -> float:
 
 _MODEL_LOCK = threading.Lock()
 _MODEL_CACHE: dict[tuple[str, str | None], Any] = {}
+# Background loads started by FastEmbedder.preload: key -> (thread, the cache dict it fills).
+_PRELOADS: dict[tuple[str, str | None], tuple[threading.Thread, dict]] = {}
 
 
 def _sqlite_extension_supported() -> bool:
@@ -276,20 +278,61 @@ class FastEmbedder:
     def model_name(self) -> str:
         return self._model_name
 
+    def _load_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"model_name": self._model_name}
+        if self._cache_dir:
+            kwargs["cache_dir"] = self._cache_dir
+        return kwargs
+
+    def preload(self) -> threading.Thread | None:
+        """Download and load the model in a daemon thread so the network fetch and ONNX setup
+        overlap other work; the first ``_model()`` call then waits for it instead of starting over.
+
+        fastembed is imported and the cache dict captured here, before the thread starts, so later
+        monkeypatches of ``importlib`` or ``_MODEL_CACHE`` (tests) neither redirect nor block it.
+        """
+        key = (self._model_name, self._cache_dir)
+        if key in _MODEL_CACHE:
+            return None
+        pending = _PRELOADS.get(key)
+        if pending is not None:
+            return pending[0]
+        fastembed = importlib.import_module("fastembed")
+        cache, kwargs = _MODEL_CACHE, self._load_kwargs()
+
+        def run() -> None:
+            started = time.perf_counter()
+            try:
+                model = fastembed.TextEmbedding(**kwargs)
+            except Exception as exc:  # the first _model() call loads it again and raises
+                logger.warning("semantic preload of %s failed: %s", key[0], exc)
+                return
+            cache.setdefault(key, model)
+            logger.info("semantic preload of %s done in %.2fs", key[0], time.perf_counter() - started)
+
+        thread = threading.Thread(target=run, name="fastembed-preload", daemon=True)
+        _PRELOADS[key] = (thread, cache)
+        logger.info("semantic preload of %s started", key[0])
+        thread.start()
+        return thread
+
     def _model(self) -> Any:
         key = (self._model_name, self._cache_dir)
         cached = _MODEL_CACHE.get(key)
         if cached is not None:
             return cached
+        pending = _PRELOADS.get(key)
+        if pending is not None and pending[1] is _MODEL_CACHE:
+            pending[0].join()
+            cached = _MODEL_CACHE.get(key)
+            if cached is not None:
+                return cached
         with _MODEL_LOCK:
             cached = _MODEL_CACHE.get(key)
             if cached is not None:
                 return cached
             fastembed = importlib.import_module("fastembed")
-            kwargs: dict[str, Any] = {"model_name": self._model_name}
-            if self._cache_dir:
-                kwargs["cache_dir"] = self._cache_dir
-            model = fastembed.TextEmbedding(**kwargs)
+            model = fastembed.TextEmbedding(**self._load_kwargs())
             _MODEL_CACHE[key] = model
             return model
 
