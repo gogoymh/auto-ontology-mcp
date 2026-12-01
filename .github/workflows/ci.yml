@@ -9,6 +9,15 @@ on:
     - cron: "17 18 * * *"
 
 jobs:
+  # Required status check on main (ruleset "Protect main"): a lint error blocks the merge.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync
+      - run: uv run ruff check --output-format=github
+
   test:
     runs-on: ubuntu-latest
     services:
