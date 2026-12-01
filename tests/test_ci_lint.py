@@ -172,3 +172,34 @@ def test_node24_action_pins():
         assert "astral-sh/setup-uv@v10.4.0" in uses, name
         old = {u for u in uses if re.fullmatch(r"actions/checkout@v[1-6]|astral-sh/setup-uv@v[1-6](\..*)?", u)}
         assert not old, (name, old)
+
+
+def test_benchmark_baseline_node24_action_pins():
+    """benchmark-baseline.yml uses the Node 24 majors of every action it runs, nothing older."""
+    text = (REPO / ".github" / "workflows" / "benchmark-baseline.yml").read_text(encoding="utf-8")
+    uses = set(re.findall(r"uses:\s*(\S+)", text))
+    assert uses == {
+        "actions/checkout@v7",
+        "astral-sh/setup-uv@v10.4.0",
+        "actions/cache@v6",
+        "actions/upload-artifact@v7",
+        "actions/download-artifact@v8",
+    }, uses
+
+
+RUN_EVIDENCE = REPO / "scripts" / "workflow_run_evidence.sh"
+
+
+def _run_evidence(tmp_path, notes: str, conclusion: str) -> int:
+    path = tmp_path / "annotations.txt"
+    path.write_text(notes, encoding="utf-8")
+    cmd = ["bash", str(RUN_EVIDENCE), "--annotations", str(path), "--conclusion", conclusion]
+    return subprocess.run(cmd, capture_output=True, check=False).returncode
+
+
+def test_workflow_run_evidence_rejects_node20_and_failure(tmp_path):
+    """workflow_run_evidence.sh passes a clean successful run, fails a Node.js 20 warning or a failed run."""
+    node20 = "Node.js 20 actions are deprecated: actions/cache@v4, actions/upload-artifact@v4.\n"
+    assert _run_evidence(tmp_path, "", "success") == 0
+    assert _run_evidence(tmp_path, node20, "success") != 0
+    assert _run_evidence(tmp_path, "", "failure") != 0

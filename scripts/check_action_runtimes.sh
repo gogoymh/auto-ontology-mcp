@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Every `uses: owner/repo@ref` in ci.yml and release.yml must run on node24 (or be a
+# Every `uses: owner/repo@ref` in .github/workflows/*.yml must run on node24 (or be a
 # composite/docker action): GitHub warns "Node.js 20 is deprecated" for node20 actions.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 refs="$(grep -hoE 'uses: *[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+' \
-  "$root/.github/workflows/ci.yml" "$root/.github/workflows/release.yml" | sed 's/uses: *//' | sort -u)"
+  "$root"/.github/workflows/*.yml | sed 's/uses: *//' | sort -u)"
 [ -n "$refs" ] || { echo "check_action_runtimes: no actions found" >&2; exit 1; }
 bad=0
 for ref in $refs; do
