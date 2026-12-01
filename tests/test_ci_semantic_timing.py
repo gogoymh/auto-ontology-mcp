@@ -352,3 +352,61 @@ def test_model_timing_lines_are_parsed_and_reported_per_run(monkeypatch, caplog)
             "download_wait=0.4s files=0.01s tokenizer=0.12s onnx_session=0.45s total=0.98s") in text
     assert "run 500 attempt 1 model timing: embed in call test_cli calls=36 texts=338 seconds=3.2s first=0.02s" in text
     assert "run 500 attempt 1 model timing: call in call test_cli wall=6.99s cpu=9.8s threads=1" in text
+
+
+def test_vector_cache_step_is_reported_and_added_to_the_gated_seconds(monkeypatch, caplog):
+    def job(restore: int, save: int) -> dict:
+        steps = [
+            _step(timing.VECTOR_CACHE_STEP, 0, restore),
+            _step("Run semantic tests", 5, 20),
+            _step(timing.POST_VECTOR_CACHE_STEP, 30, 30 + save),
+        ]
+        return {"jobs": [{"conclusion": "success", "steps": steps}]}
+
+    key = f"{timing.VECTOR_CACHE_KEY}Linux-abc-def"
+    by_sha = {
+        "new": (
+            [{"id": 900, "event": "pull_request", "run_attempt": 3}],
+            {(900, 1): job(0, 2), (900, 2): job(1, 0), (900, 3): job(1, 0)},
+            {
+                (900, 1): _durations_log(15.0) + f"Cache not found for input keys: {key}, {timing.VECTOR_CACHE_KEY}Linux-abc-\n",
+                (900, 2): _durations_log(12.0) + f"Cache hit for: {key}\nCache restored from key: {key}\n",
+                (900, 3): _durations_log(11.0) + f"Cache hit for restore-key: {timing.VECTOR_CACHE_KEY}Linux-abc-old\n",
+            },
+        ),
+        "old": (
+            [{"id": 901, "event": "pull_request", "run_attempt": 1}],
+            {(901, 1): {"jobs": [{"conclusion": "success", "steps": [_step("Run semantic tests", 5, 20)]}]}},
+            {(901, 1): _durations_log(12.5)},
+        ),
+    }
+
+    def fake_gh(*args: str) -> str:
+        if args[:2] == ("repo", "view"):
+            return "owner/repo\n"
+        if args[0] == "api" and "head_sha=" in args[1]:
+            return json.dumps({"workflow_runs": by_sha[args[1].split("head_sha=")[1].split("&")[0]][0]})
+        if args[0] == "api":
+            parts = args[1].split("/")
+            where = (int(parts[parts.index("runs") + 1]), int(parts[parts.index("attempts") + 1]))
+            return json.dumps(next(jobs[where] for _, jobs, _ in by_sha.values() if where in jobs))
+        where = (int(args[2]), int(args[4]))
+        return next(logs[where] for _, _, logs in by_sha.values() if where in logs)
+
+    monkeypatch.setattr(timing, "gh", fake_gh)
+    rows = timing.attempts("new", "pull_request", durations=True)
+    assert [(r["vector_cache"], r["vector_cache_restore_seconds"], r["vector_cache_save_seconds"]) for r in rows] == [
+        ("miss", 0.0, 2.0), ("hit", 1.0, 0.0), ("hit", 1.0, 0.0),
+    ]
+    assert [timing.cache_step_seconds(r) for r in rows] == [2.0, 1.0, 1.0]
+    assert "vector_cache" not in timing.attempts("old", "pull_request", durations=True)[0]
+
+    # Tests alone: median 12.0s beats the baseline 12.5s. With the cache steps on top it is 13.0s and loses.
+    with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
+        assert timing.main(["--sha", "new", "--baseline-sha", "old", "--min-runs", "3"]) == 0
+        assert timing.main(["--sha", "new", "--baseline-sha", "old", "--min-runs", "3", "--add-cache-steps"]) == 1
+    assert "run 900 attempt 1 vector cache miss: restore 0.0s, save 2.0s" in caplog.messages
+    assert "run 900 attempt 3 vector cache hit: restore 1.0s, save 0.0s" in caplog.messages
+    assert "median test call 12.0s vs baseline 12.5s (-0.50s)" in caplog.messages
+    assert "median test call plus cache steps 13.0s vs baseline 12.5s (+0.50s)" in caplog.messages
+    assert "median test call plus cache steps is not below the baseline" in caplog.messages

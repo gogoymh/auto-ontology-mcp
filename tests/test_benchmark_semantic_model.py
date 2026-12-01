@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -16,6 +17,20 @@ from strict_skip import REQUIRE_SEMANTIC_ENV, skip_unless_required
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "benchmarks" / "run_benchmark.py"
+
+
+# CI restores this file from a cache step before the semantic tests (AOM-129).
+VECTORS_ENV = "AO_SEMANTIC_VECTORS"
+
+
+def kept_vector_args() -> list[str]:
+    """The CLI option that keeps the benchmark's document vectors in the file VECTORS_ENV names.
+
+    A test session embeds those 300 texts once, in this test, right after the model download: no
+    other work can overlap it. Kept between runs, only texts whose content changed are embedded.
+    """
+    path = os.environ.get(VECTORS_ENV)
+    return ["--semantic-vectors", path] if path else []
 
 
 def require_semantic_extra() -> None:
@@ -83,7 +98,7 @@ def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, caps
     session_embedder.preload()
     rc = runner.main(
         ["--semantic", "--tasks", str(tasks), "--iterations", "1", "--warmup", "0", "--repeats", "1",
-         "--output", str(out_file), "--format", "json"]
+         "--output", str(out_file), "--format", "json", *kept_vector_args()]
     )
     captured = capsys.readouterr()
     assert rc == 0, captured.err
@@ -100,6 +115,8 @@ def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, caps
     assert hyb["recall_by_group"]["cross_lingual"] >= 0.5 > lex["recall_by_group"]["cross_lingual"]
     assert hyb["negative_precision"] == 1.0 and not sem["delta"]["lost"]
     assert hyb["latency_ms"]["p50"] > 0 and lex["latency_ms"]["p50"] > 0 and sem["delta"]["p50_ratio"] > 0
+    if kept_vector_args():
+        assert Path(os.environ[VECTORS_ENV]).is_file() and sum(hyb["kept_vectors"].values()) > 100
 
 
 def test_default_model_saves_missed_korean_compound_from_the_translated_search(modeled, _share_session_model):

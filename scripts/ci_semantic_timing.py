@@ -3,7 +3,7 @@
 Usage:
   uv run python scripts/ci_semantic_timing.py --sha <commit> [--event push|pull_request]
       [--require-miss-and-hit] [--require-success] [--require-durations] [--max-call-seconds N]
-      [--baseline-sha <commit>] [--phase call|setup] [--min-runs N]
+      [--baseline-sha <commit>] [--phase call|setup|total] [--min-runs N] [--add-cache-steps]
 
 Every attempt of every ci run for the commit is listed with the "Run semantic tests" step
 duration and the "Cache fastembed model" / "Post Cache fastembed model" step durations, plus
@@ -23,6 +23,10 @@ download wait, model files, tokenizer and ONNX session of the load, and the embe
 with the test phase it ran in (AOM-127).
 --min-runs N fails unless at least N successful runs (with a durations table when durations are
 required) back the medians, so a probe PR cannot pass on a single lucky run.
+The "Cache semantic benchmark vectors" step (AOM-129: the benchmark's document vectors are kept
+between runs, so the CLI test embeds only changed texts) is reported per run with its hit or miss
+and its restore and save time. --add-cache-steps adds each run's cache step time to the gated phase
+seconds, so a cache passes only when the tests got faster by more than its own steps cost.
 Exit 1 when a --require-* or --max-call-seconds condition does not hold.
 """
 
@@ -44,6 +48,9 @@ SEMANTIC_STEP = "Run semantic tests"
 CACHE_STEP = "Cache fastembed model"
 POST_CACHE_STEP = f"Post {CACHE_STEP}"
 CACHE_KEY = "fastembed-paraphrase-multilingual-MiniLM-L12-v2"
+VECTOR_CACHE_STEP = "Cache semantic benchmark vectors"
+POST_VECTOR_CACHE_STEP = f"Post {VECTOR_CACHE_STEP}"
+VECTOR_CACHE_KEY = "semantic-vectors-"
 
 
 DURATION_LINE = re.compile(r"(\d+(?:\.\d+)?)s (setup|call|teardown)\s+(\S+)")
@@ -119,9 +126,10 @@ def step_seconds(steps: list[dict[str, Any]], *names: str) -> float | None:
     return sum(vals) if vals else None
 
 
-def cache_status(log_text: str) -> str:
+def cache_status(log_text: str, key: str = CACHE_KEY) -> str:
+    """hit when the log restored a cache whose key holds ``key`` (also through a restore key), else miss."""
     for line in log_text.splitlines():
-        if CACHE_KEY not in line:
+        if key not in line:
             continue
         if "Cache hit for" in line or "Cache restored from key" in line:
             return "hit"
@@ -143,7 +151,8 @@ def attempts(sha: str, event: str | None, durations: bool = False) -> list[dict[
             steps = [s for j in jobs["jobs"] for s in j["steps"]]
             step = next((s for s in steps if s["name"] == SEMANTIC_STEP), None)
             has_cache = any(s.get("name") in (CACHE_STEP, POST_CACHE_STEP) for s in steps)
-            need_log = has_cache or durations
+            has_vectors = any(s.get("name") == VECTOR_CACHE_STEP for s in steps)
+            need_log = has_cache or has_vectors or durations
             text = gh("run", "view", str(run["id"]), "--attempt", str(n), "--log") if need_log else ""
             row = {
                 "run": run["id"],
@@ -157,6 +166,10 @@ def attempts(sha: str, event: str | None, durations: bool = False) -> list[dict[
                 "cache_restore_seconds": step_seconds(steps, CACHE_STEP),
                 "cache_save_seconds": step_seconds(steps, POST_CACHE_STEP),
             }
+            if has_vectors:
+                row["vector_cache"] = cache_status(text, VECTOR_CACHE_KEY)
+                row["vector_cache_restore_seconds"] = step_seconds(steps, VECTOR_CACHE_STEP)
+                row["vector_cache_save_seconds"] = step_seconds(steps, POST_VECTOR_CACHE_STEP)
             if durations:
                 row["durations"] = pytest_durations(text)
                 row["model_timing"] = model_timing(text)
@@ -165,9 +178,20 @@ def attempts(sha: str, event: str | None, durations: bool = False) -> list[dict[
     return rows
 
 
-def median_phase_seconds(rows: list[dict[str, Any]], phase: str = "call") -> float | None:
-    """Median summed pytest phase (call, setup or total) of the rows that have a durations table."""
-    vals = [r["durations"][f"{phase}_seconds"] for r in rows if r.get("durations")]
+def cache_step_seconds(row: dict[str, Any]) -> float:
+    """Restore plus save time of every cache step of a run (the model's and the benchmark vectors')."""
+    keys = ("cache_seconds", "vector_cache_restore_seconds", "vector_cache_save_seconds")
+    return sum(float(row.get(k) or 0.0) for k in keys)
+
+
+def median_phase_seconds(rows: list[dict[str, Any]], phase: str = "call", add_cache: bool = False) -> float | None:
+    """Median summed pytest phase (call, setup or total) of the rows that have a durations table,
+    with each run's cache step time on top when ``add_cache``."""
+    vals = [
+        r["durations"][f"{phase}_seconds"] + (cache_step_seconds(r) if add_cache else 0.0)
+        for r in rows
+        if r.get("durations")
+    ]
     return round(statistics.median(vals), 2) if vals else None
 
 
@@ -224,6 +248,11 @@ def format_report(rows: list[dict[str, Any]]) -> list[str]:
             f"semantic step {r['semantic_step']} in {r['semantic_seconds']}s, "
             f"fastembed cache {r['cache']}, {cache_part}"
         )
+        if "vector_cache" in r:
+            lines.append(
+                f"run {r['run']} attempt {r['attempt']} vector cache {r['vector_cache']}: "
+                f"restore {r.get('vector_cache_restore_seconds') or 0.0}s, save {r.get('vector_cache_save_seconds') or 0.0}s"
+            )
         if "durations" in r:
             d = r["durations"]
             if d is None:
@@ -268,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--phase", choices=("call", "setup", "total"), default="call")
     ap.add_argument("--baseline-sha")
     ap.add_argument("--min-runs", type=int, default=0)
+    ap.add_argument("--add-cache-steps", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(message)s")
@@ -292,7 +322,9 @@ def main(argv: list[str] | None = None) -> int:
         log.error("only %d successful runs, need at least %d", len(sampled), a.min_runs)
         return 1
     what = {"call": "test call", "setup": "model setup", "total": "setup and call"}[a.phase]
-    median = median_phase_seconds(ok, a.phase)
+    if a.add_cache_steps:
+        what += " plus cache steps"
+    median = median_phase_seconds(ok, a.phase, a.add_cache_steps)
     if a.max_call_seconds is not None or a.baseline_sha:
         log.info("median %s %ss over %d successful runs", what, median, len(ok))
     if a.max_call_seconds is not None and (median is None or median > a.max_call_seconds):
@@ -303,7 +335,8 @@ def main(argv: list[str] | None = None) -> int:
         for line in format_report(base_rows):
             log.info("baseline %s", line)
         base = median_phase_seconds(
-            [r for r in base_rows if r["conclusion"] == "success" and r["semantic_step"] == "success"], a.phase
+            [r for r in base_rows if r["conclusion"] == "success" and r["semantic_step"] == "success"],
+            a.phase, a.add_cache_steps,
         )
         if base is None:
             log.error("no successful baseline ci run with a pytest slowest durations table")

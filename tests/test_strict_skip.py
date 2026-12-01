@@ -67,6 +67,7 @@ def test_ci_semantic_step_requires_semantic():
 
 def test_ci_semantic_step_skips_model_cache_and_prints_durations():
     steps = _ci_steps()
-    assert not any("actions/cache" in s.get("uses", "") for s in steps)
+    # Only the benchmark's document vectors are cached (tests/test_ci_vector_cache.py), never the model.
+    assert [s.get("name") for s in steps if "actions/cache" in s.get("uses", "")] == ["Cache semantic benchmark vectors"]
     step = next(s for s in steps if "test_semantic_search.py" in s.get("run", ""))
     assert "--durations=0" in step["run"] and "--durations-min=0" in step["run"]
