@@ -82,10 +82,21 @@ def modeled(svc: OntologyService) -> OntologyService:
     return svc
 
 
+def _session_embedder() -> FastEmbedder:
+    cfg = Settings.from_env()
+    return FastEmbedder(resolve_model_name(cfg.embedding_model), cache_dir=cfg.embedding_cache_dir)
+
+
+def pytest_collection_finish(session) -> None:
+    # CI downloads the model on every run (a cache step cost more than it saved, AOM-65); start the
+    # download now so it overlaps the tests that run before the first semantic_model user.
+    if any("semantic_model" in getattr(item, "fixturenames", ()) for item in session.items) and semantic_dependencies_available():
+        _session_embedder().prefetch()
+
+
 @pytest.fixture(scope="session")
 def semantic_model():
     """Load the configured fastembed model once per session and share it via _MODEL_CACHE."""
     if not semantic_dependencies_available():
         skip_unless_required("semantic extra not installed", REQUIRE_SEMANTIC_ENV)
-    cfg = Settings.from_env()
-    return FastEmbedder(resolve_model_name(cfg.embedding_model), cache_dir=cfg.embedding_cache_dir)._model()
+    return _session_embedder()._model()
