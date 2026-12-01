@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Block commits that ruff would fail in CI. Enable once per clone:
+#   git config core.hooksPath .githooks
+exec bash "$(git rev-parse --show-toplevel)/scripts/check.sh"
