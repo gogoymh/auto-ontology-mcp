@@ -20,6 +20,7 @@ import sqlite3
 import struct
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -348,6 +349,9 @@ class VectorIndex:
         self._lock = threading.RLock()
         self._sqlite_vec_loaded: bool | None = None
         self._last_error: str | None = None
+        # One request embeds the same query for ontology and knowledge search (and agents repeat
+        # searches): the last few query vectors are kept so only the first embedding runs the model.
+        self._query_vectors: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
 
     @property
     def model_name(self) -> str:
@@ -431,6 +435,8 @@ class VectorIndex:
         con = sqlite3.connect(self.path, timeout=30)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA journal_mode = WAL")
+        # WAL + NORMAL stays corruption-safe and skips an fsync per commit (vectors are rebuildable).
+        con.execute("PRAGMA synchronous = NORMAL")
         use_vec0 = self._should_use_sqlite_vec() and self._can_load_sqlite_vec()
         if use_vec0:
             sqlite_vec = importlib.import_module("sqlite_vec")
@@ -659,13 +665,29 @@ class VectorIndex:
         )
         return levels
 
+    QUERY_MEMO_SIZE = 32
+
+    def _embed_query(self, query: str) -> list[float]:
+        """Embed ``query`` once per model; repeated queries reuse the kept vector (caller holds the lock)."""
+        key = (self._model_name, query)
+        vec = self._query_vectors.get(key)
+        if vec is not None:
+            self._query_vectors.move_to_end(key)
+            return vec
+        vec = self._get_embedder().embed_query(query)
+        if vec:
+            self._query_vectors[key] = vec
+            if len(self._query_vectors) > self.QUERY_MEMO_SIZE:
+                self._query_vectors.popitem(last=False)
+        return vec
+
     def similarities(self, query: str, texts: Sequence[str]) -> list[float] | None:
         """Cosine similarity of ``query`` to each of ``texts``; None when embeddings are off or fail."""
         if not self.is_available() or not (query or "").strip() or not texts:
             return None
         with self._lock:
             try:
-                qvec = self._get_embedder().embed_query(query.strip())
+                qvec = self._embed_query(query.strip())
                 vecs = self._get_embedder().embed_documents(list(texts))
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
@@ -696,7 +718,7 @@ class VectorIndex:
 
         with self._lock:
             try:
-                qvec = self._get_embedder().embed_query(query.strip())
+                qvec = self._embed_query(query.strip())
                 if not qvec:
                     return []
                 qblob = serialize_float32(qvec)
