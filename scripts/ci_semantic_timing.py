@@ -2,17 +2,21 @@
 
 Usage:
   uv run python scripts/ci_semantic_timing.py --sha <commit> [--event push|pull_request]
-      [--require-miss-and-hit] [--require-success]
+      [--require-miss-and-hit] [--require-success] [--require-durations]
 
 Every attempt of every ci run for the commit is listed with the "Run semantic tests" step
 duration and the "Cache fastembed model" / "Post Cache fastembed model" step durations, plus
 separate averages for successful cache misses and hits. Needs an authenticated gh.
-Exit 1 when a --require-* condition does not hold.
+With --require-durations the run log's pytest "slowest durations" table (ci runs the semantic
+step with --durations=0) is split into model preparation (setup phases, where the session model
+fixture loads fastembed) and test execution (call phases). Exit 1 when a --require-* condition
+does not hold.
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import json
 import logging
 import statistics
@@ -27,6 +31,41 @@ SEMANTIC_STEP = "Run semantic tests"
 CACHE_STEP = "Cache fastembed model"
 POST_CACHE_STEP = f"Post {CACHE_STEP}"
 CACHE_KEY = "fastembed-paraphrase-multilingual-MiniLM-L12-v2"
+
+
+DURATION_LINE = re.compile(r"(\d+(?:\.\d+)?)s (setup|call|teardown)\s+(\S+)")
+
+
+def pytest_durations(log_text: str) -> dict[str, Any] | None:
+    """Sum the last pytest "slowest durations" table of a log by phase (setup/call/teardown)."""
+    lines = log_text.splitlines()
+    start = max((i for i, line in enumerate(lines) if "slowest durations" in line), default=None)
+    if start is None:
+        return None
+    sums = {"setup": 0.0, "call": 0.0, "teardown": 0.0}
+    slowest_setup: tuple[float, str] = (0.0, "")
+    tests: set[str] = set()
+    for line in lines[start + 1 :]:
+        m = DURATION_LINE.search(line)
+        if not m:
+            if "=====" in line or " passed" in line or " failed" in line:
+                break
+            continue
+        sec, phase, test = float(m.group(1)), m.group(2), m.group(3)
+        sums[phase] += sec
+        tests.add(test)
+        if phase == "setup" and sec > slowest_setup[0]:
+            slowest_setup = (sec, test)
+    if not tests:
+        return None
+    return {
+        "tests": len(tests),
+        "setup_seconds": round(sums["setup"], 2),
+        "call_seconds": round(sums["call"], 2),
+        "teardown_seconds": round(sums["teardown"], 2),
+        "slowest_setup_seconds": slowest_setup[0],
+        "slowest_setup_test": slowest_setup[1],
+    }
 
 
 def gh(*args: str) -> str:
@@ -60,7 +99,7 @@ def cache_status(log_text: str) -> str:
     return "unknown"
 
 
-def attempts(sha: str, event: str | None) -> list[dict[str, Any]]:
+def attempts(sha: str, event: str | None, durations: bool = False) -> list[dict[str, Any]]:
     repo = gh("repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner").strip()
     query = f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&per_page=50"
     runs = json.loads(gh("api", query))["workflow_runs"]
@@ -73,21 +112,23 @@ def attempts(sha: str, event: str | None) -> list[dict[str, Any]]:
             steps = [s for j in jobs["jobs"] for s in j["steps"]]
             step = next((s for s in steps if s["name"] == SEMANTIC_STEP), None)
             has_cache = any(s.get("name") in (CACHE_STEP, POST_CACHE_STEP) for s in steps)
-            text = gh("run", "view", str(run["id"]), "--attempt", str(n), "--log") if has_cache else ""
-            rows.append(
-                {
-                    "run": run["id"],
-                    "attempt": n,
-                    "event": run["event"],
-                    "conclusion": jobs["jobs"][0]["conclusion"] if jobs["jobs"] else None,
-                    "semantic_step": step and step["conclusion"],
-                    "semantic_seconds": step and seconds(step),
-                    "cache": cache_status(text) if has_cache else "none",
-                    "cache_seconds": step_seconds(steps, CACHE_STEP, POST_CACHE_STEP),
-                    "cache_restore_seconds": step_seconds(steps, CACHE_STEP),
-                    "cache_save_seconds": step_seconds(steps, POST_CACHE_STEP),
-                }
-            )
+            need_log = has_cache or durations
+            text = gh("run", "view", str(run["id"]), "--attempt", str(n), "--log") if need_log else ""
+            row = {
+                "run": run["id"],
+                "attempt": n,
+                "event": run["event"],
+                "conclusion": jobs["jobs"][0]["conclusion"] if jobs["jobs"] else None,
+                "semantic_step": step and step["conclusion"],
+                "semantic_seconds": step and seconds(step),
+                "cache": cache_status(text) if has_cache else "none",
+                "cache_seconds": step_seconds(steps, CACHE_STEP, POST_CACHE_STEP),
+                "cache_restore_seconds": step_seconds(steps, CACHE_STEP),
+                "cache_save_seconds": step_seconds(steps, POST_CACHE_STEP),
+            }
+            if durations:
+                row["durations"] = pytest_durations(text)
+            rows.append(row)
     rows.sort(key=lambda r: (r["run"], r["attempt"]))
     return rows
 
@@ -145,6 +186,17 @@ def format_report(rows: list[dict[str, Any]]) -> list[str]:
             f"semantic step {r['semantic_step']} in {r['semantic_seconds']}s, "
             f"fastembed cache {r['cache']}, {cache_part}"
         )
+        if "durations" in r:
+            d = r["durations"]
+            if d is None:
+                lines.append(f"run {r['run']} attempt {r['attempt']}: no pytest slowest durations table in the log")
+            else:
+                lines.append(
+                    f"run {r['run']} attempt {r['attempt']} durations ({d['tests']} tests): "
+                    f"model setup {d['setup_seconds']}s (slowest {d['slowest_setup_seconds']}s "
+                    f"{d['slowest_setup_test']}), test call {d['call_seconds']}s, "
+                    f"teardown {d['teardown_seconds']}s"
+                )
     summary = summarize(rows)
     for kind in ("miss", "hit"):
         if kind in summary:
@@ -169,11 +221,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--event")
     ap.add_argument("--require-miss-and-hit", action="store_true")
     ap.add_argument("--require-success", action="store_true")
+    ap.add_argument("--require-durations", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(message)s")
 
-    rows = attempts(a.sha, a.event)
+    rows = attempts(a.sha, a.event, durations=a.require_durations)
     for line in format_report(rows):
         log.info("%s", line)
     ok = [r for r in rows if r["conclusion"] == "success" and r["semantic_step"] == "success"]
@@ -182,6 +235,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if a.require_success and not ok:
         log.error("no successful ci run with a passing semantic step")
+        return 1
+    if a.require_durations and not any(r.get("durations") for r in ok):
+        log.error("no successful ci run with a pytest slowest durations table")
         return 1
     if a.require_miss_and_hit:
         miss = [r for r in ok if r["cache"] == "miss"]

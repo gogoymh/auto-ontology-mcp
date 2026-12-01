@@ -162,3 +162,50 @@ def test_runs_without_cache_step_report_none_and_require_flags_enforce_order(mon
     ]
     assert timing.main(["--sha", "def456", "--require-success"]) == 0
     assert timing.main(["--sha", "def456", "--require-miss-and-hit"]) == 1
+
+
+DURATIONS_LOG = """\
+test\tUNKNOWN STEP\t2026-11-30T00:17:16.0Z ============================== slowest durations ===============================
+test\tUNKNOWN STEP\t2026-11-30T00:17:16.1Z 0.50s call     tests/test_other.py::test_main_suite_is_ignored
+test\tUNKNOWN STEP\t2026-11-30T00:17:16.2Z 745 passed, 5 skipped in 114.57s (0:01:54)
+test\tUNKNOWN STEP\t2026-11-30T00:18:12.4Z ============================== slowest durations ===============================
+test\tUNKNOWN STEP\t2026-11-30T00:18:12.4Z 19.52s call     tests/test_benchmark_semantic_model.py::test_cli
+test\tUNKNOWN STEP\t2026-11-30T00:18:12.4Z 4.21s setup    tests/test_benchmark_semantic_model.py::test_cli
+test\tUNKNOWN STEP\t2026-11-30T00:18:12.4Z 0.41s setup    tests/test_semantic_search.py::test_hybrid
+test\tUNKNOWN STEP\t2026-11-30T00:18:12.4Z 0.40s call     tests/test_semantic_search.py::test_hybrid
+test\tUNKNOWN STEP\t2026-11-30T00:18:12.4Z 0.10s teardown tests/test_semantic_search.py::test_hybrid
+test\tUNKNOWN STEP\t2026-11-30T00:18:12.4Z ============================== 2 passed in 28.86s ==============================
+test\tUNKNOWN STEP\t2026-11-30T00:18:12.5Z 9.99s call     tests/test_after.py::test_not_in_table
+"""
+
+
+def test_durations_split_last_table_into_model_setup_and_test_call():
+    d = timing.pytest_durations(DURATIONS_LOG)
+    assert d == {
+        "tests": 2,
+        "setup_seconds": 4.62,
+        "call_seconds": 19.92,
+        "teardown_seconds": 0.1,
+        "slowest_setup_seconds": 4.21,
+        "slowest_setup_test": "tests/test_benchmark_semantic_model.py::test_cli",
+    }
+    assert timing.pytest_durations("no table here\n") is None
+
+
+def test_durations_flag_reports_and_requires_the_table(monkeypatch, caplog):
+    runs = [{"id": 300, "event": "push", "run_attempt": 1}, {"id": 301, "event": "schedule", "run_attempt": 1}]
+    job = {"jobs": [{"conclusion": "success", "steps": [_step("Run semantic tests", 0, 29)]}]}
+    jobs = {(300, 1): job, (301, 1): job}
+    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt=jobs, logs_by_attempt={(300, 1): DURATIONS_LOG, (301, 1): ""})
+
+    with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
+        assert timing.main(["--sha", "abc", "--require-success", "--require-durations"]) == 0
+    text = "\n".join(caplog.messages)
+    assert (
+        "run 300 attempt 1 durations (2 tests): model setup 4.62s (slowest 4.21s "
+        "tests/test_benchmark_semantic_model.py::test_cli), test call 19.92s, teardown 0.1s"
+    ) in text
+    assert "run 301 attempt 1: no pytest slowest durations table in the log" in text
+
+    _mock_gh(monkeypatch, runs=runs[1:], jobs_by_attempt=jobs, logs_by_attempt={(301, 1): ""})
+    assert timing.main(["--sha", "abc", "--require-durations"]) == 1

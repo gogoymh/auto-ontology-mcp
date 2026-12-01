@@ -29,11 +29,7 @@ jobs:
           uv run python benchmarks/run_benchmark.py
           --repeats 5
           --output out/default-${{ matrix.runner }}.json
-      - name: Cache fastembed model
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/fastembed-cache
-          key: ${{ runner.os }}-fastembed-paraphrase-multilingual-MiniLM-L12-v2
+      # No embedding model cache step: ci measured restore+save costing more than the download it saves (AOM-65).
       - name: Install semantic extra
         run: uv sync --extra semantic
       - name: Measure semantic mode
@@ -42,9 +38,6 @@ jobs:
           --semantic --iterations 10
           --repeats 1
           --output out/semantic-${{ matrix.runner }}.json
-        env:
-          AUTO_ONTOLOGY_EMBEDDING_CACHE: ${{ runner.temp }}/fastembed-cache
-          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed-cache
       - uses: actions/upload-artifact@v7
         with:
           name: run-${{ matrix.runner }}
