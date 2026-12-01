@@ -56,9 +56,10 @@ def session_embedder() -> FastEmbedder:
 
 
 def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, capsys, monkeypatch, session_embedder):
-    # The CLI scores the model-free lexical mode first, so the model is not loaded in setup: the
-    # download started at session start finishes while the lexical mode runs, and the hybrid mode
-    # loads the model on first use into the session cache that semantic_model then returns (AOM-127).
+    # The CLI scores the model-free lexical mode first, so the model is not loaded in setup: it loads
+    # in a background thread (after the download started at session start) while the single-threaded
+    # lexical mode runs, and the hybrid mode takes it from the session cache that semantic_model then
+    # returns (AOM-127).
     # Only the semantic_search block is asserted here, so the CLI skips the lexical core suite
     # (tests/test_benchmark.py runs it) and the Korean check_answerable phrases
     # (tests/test_benchmark_answerable.py scores them): both cost model time without checking anything.
@@ -79,6 +80,7 @@ def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, caps
     spec.pop("answerable_semantic", None)
     tasks = tmp_path / "tasks.json"
     tasks.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    session_embedder.preload()
     rc = runner.main(
         ["--semantic", "--tasks", str(tasks), "--iterations", "1", "--warmup", "0", "--repeats", "1",
          "--output", str(out_file), "--format", "json"]
@@ -86,8 +88,8 @@ def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, caps
     captured = capsys.readouterr()
     assert rc == 0, captured.err
 
-    # The CLI loaded the model at most once (none when an earlier test did), into the session cache.
-    assert len(loads) <= 1, loads
+    # The model loaded off the main thread into the session cache: the CLI did not load it again.
+    assert loads == [], loads
     _forbid_reload(monkeypatch)
     assert session_embedder._model() is not None
 

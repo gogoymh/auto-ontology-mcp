@@ -330,6 +330,49 @@ class FastEmbedder:
         thread.start()
         return thread
 
+    def preload(self) -> threading.Thread | None:
+        """Load the whole model (tokenizer and ONNX session) in a daemon thread, after the running
+        download if ``prefetch`` started one; the first ``_model()`` call waits for it.
+
+        Call it right before model-free work that leaves CPU to spare (a single-threaded Python
+        pass): the load overlaps that work. Beside multi-threaded work it slows both (AOM-124).
+        """
+        key = (self._model_name, self._cache_dir)
+        if key in _MODEL_CACHE:
+            return None
+        pending = _PRELOADS.get(key)
+        if pending is not None and pending[0].name == "fastembed-preload" and pending[1] is _MODEL_CACHE:
+            return pending[0]
+        download = pending[0] if pending is not None and pending[1] is _MODEL_CACHE else None
+        fastembed = importlib.import_module("fastembed")
+        cache = _MODEL_CACHE
+
+        def run() -> None:
+            started = time.perf_counter()
+            if download is not None:
+                download.join()
+            waited = time.perf_counter() - started
+            try:
+                with _MODEL_LOCK:
+                    if key in cache:
+                        return
+                    model, stages = self._load_staged(fastembed.TextEmbedding)
+                    cache[key] = model
+            except Exception as exc:  # the first _model() call loads it again and raises
+                logger.warning("semantic preload of %s failed: %s", key[0], exc)
+                return
+            stages = {"download_wait": waited, **stages, "total": time.perf_counter() - started}
+            logger.info(
+                "semantic model %s preloaded: %s", key[0], " ".join(f"{k}={v:.2f}s" for k, v in stages.items()),
+                extra={"semantic_timing": ("model_preload", stages)},
+            )
+
+        thread = threading.Thread(target=run, name="fastembed-preload", daemon=True)
+        _PRELOADS[key] = (thread, cache)
+        logger.info("semantic preload of %s started", key[0])
+        thread.start()
+        return thread
+
     def _model(self) -> Any:
         key = (self._model_name, self._cache_dir)
         cached = _MODEL_CACHE.get(key)
@@ -343,6 +386,10 @@ class FastEmbedder:
         with _MODEL_LOCK:
             cached = _MODEL_CACHE.get(key)
             if cached is not None:
+                logger.info(
+                    "semantic model %s ready after waiting %.2fs for its preload", key[0], waited,
+                    extra={"semantic_timing": ("model_wait", {"preload_wait": waited})},
+                )
                 return cached
             fastembed = importlib.import_module("fastembed")
             model, stages = self._load_staged(fastembed.TextEmbedding)

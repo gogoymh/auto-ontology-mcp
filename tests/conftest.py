@@ -248,7 +248,8 @@ def pytest_runtest_call(item):
         return (yield)
     finally:
         mine = SEMANTIC_TIMING.events[first_event:]
-        loaded = any(kind == "model_load" and "onnx_session" in data for kind, _, _, data in mine)
+        loaded = any(kind == "model_wait" or (kind.startswith("model_") and "onnx_session" in data)
+                     for kind, _, _, data in mine)
         if loaded or sum(data["seconds"] for kind, _, _, data in mine if kind == "embed") >= 0.5:
             log.info("call of %s: wall %.2fs cpu %.2fs threads %s", item.nodeid, time.perf_counter() - wall,
                      time.process_time() - cpu, threads)
