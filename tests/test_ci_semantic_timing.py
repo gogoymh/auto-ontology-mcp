@@ -186,6 +186,7 @@ def test_durations_split_last_table_into_model_setup_and_test_call():
         "setup_seconds": 4.62,
         "call_seconds": 19.92,
         "teardown_seconds": 0.1,
+        "total_seconds": 24.54,
         "slowest_setup_seconds": 4.21,
         "slowest_setup_test": "tests/test_benchmark_semantic_model.py::test_cli",
     }
@@ -308,3 +309,15 @@ def test_min_runs_fails_until_enough_successful_runs_back_the_median(monkeypatch
     assert timing.main(["--sha", "abc", "--phase", "setup", "--max-call-seconds", "60", "--min-runs", "3"]) == 0
     logs[(900, 3)] = ""  # a run without a durations table does not count toward the median
     assert timing.main(["--sha", "abc", "--phase", "setup", "--max-call-seconds", "60", "--min-runs", "3"]) == 1
+
+
+def test_phase_total_gates_setup_plus_call(monkeypatch, caplog):
+    job = {"jobs": [{"conclusion": "success", "steps": [_step("Run semantic tests", 0, 29)]}]}
+    runs = [{"id": 950, "event": "pull_request", "run_attempt": 1}]
+    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt={(950, 1): job}, logs_by_attempt={(950, 1): _durations_log(15.0)})
+    d = timing.pytest_durations(_durations_log(15.0))
+    assert d["total_seconds"] == round(d["setup_seconds"] + d["call_seconds"], 2)
+    with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
+        assert timing.main(["--sha", "abc", "--phase", "total", "--max-seconds", str(d["total_seconds"] - 0.1)]) == 1
+    assert f"median setup and call over budget: {d['total_seconds']}s > {d['total_seconds'] - 0.1:.2f}s" in caplog.messages
+    assert timing.main(["--sha", "abc", "--phase", "total", "--max-seconds", str(d["total_seconds"])]) == 0
