@@ -1,4 +1,9 @@
-"""Summarize the latest completed ci.yml runs (pull_request, schedule, main push) using an authenticated gh."""
+"""Summarize the latest completed ci.yml runs (pull_request, schedule, main push and manual run) using an authenticated gh.
+
+--check-daily lists the daily runs (schedule, manual runs on main) and fails when any of them failed or
+when more than MAX_GAP_HOURS passed between two of them or since the last; --fill then starts ci.yml on
+main once to cover that gap.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +13,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -20,7 +25,12 @@ EVENTS = {
     "pull_request": (),
     "schedule": (),
     "push": ("--branch", "main"),
+    "workflow_dispatch": ("--branch", "main"),
 }
+# Runs that keep the daily sample going without a PR or a merge.
+DAILY = ("schedule", "workflow_dispatch")
+# Two cron slots 12h apart: one may be dropped, two in a row (24h) plus GitHub's usual delay may not.
+MAX_GAP_HOURS = 30
 LATENCY_ROW = re.compile(
     r"^- (\w+)\s+[\d.]+ -> [\d.]+ \([+-][\d.]+ms, ([\d.]+|inf)x\)( \[SLOWDOWN\])?$"
 )
@@ -144,10 +154,10 @@ def aggregate(runs: list[dict]) -> dict:
     }
 
 
-def collect(limit: int) -> dict:
+def list_runs(events, limit: int) -> list[dict]:
     runs = []
     # gh takes one --event at a time: ask per event, then keep the newest across all.
-    for event, filters in EVENTS.items():
+    for event in events:
         runs += json.loads(
             gh(
                 "run",
@@ -156,7 +166,7 @@ def collect(limit: int) -> dict:
                 "ci.yml",
                 "--event",
                 event,
-                *filters,
+                *EVENTS[event],
                 "--status",
                 "completed",
                 "--limit",
@@ -165,7 +175,42 @@ def collect(limit: int) -> dict:
                 "databaseId,url,conclusion,attempt,createdAt,event",
             )
         )
-    runs = sorted(runs, key=lambda r: r["createdAt"], reverse=True)[:limit]
+    return sorted(runs, key=lambda r: r["createdAt"], reverse=True)[:limit]
+
+
+def parse_time(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def check_daily(limit: int, now: datetime | None = None, fill: bool = False) -> bool:
+    now = now or datetime.now(timezone.utc)
+    runs = list_runs(DAILY, limit)
+    problems = [
+        f"{r['event']} run {r['databaseId']} at {r['createdAt']}: {r['conclusion']} ({r['url']})"
+        for r in runs
+        if r["conclusion"] != "success"
+    ]
+    times = [parse_time(r["createdAt"]) for r in runs]
+    for newer, older in zip([now, *times], times):
+        hours = (newer - older).total_seconds() / 3600
+        if hours > MAX_GAP_HOURS:
+            end = "now" if newer is now else newer.isoformat()
+            problems.append(f"no daily run for {hours:.1f}h: {older.isoformat()} -> {end}")
+    stale = not times or (now - times[0]).total_seconds() / 3600 > MAX_GAP_HOURS
+    if not times:
+        problems.append("no daily run yet")
+    for run in runs:
+        print(f"{run['createdAt']} {run['event']} {run['conclusion']} {run['url']}")
+    for problem in problems:
+        print(f"PROBLEM {problem}", file=sys.stderr)
+    if fill and stale:
+        gh("workflow", "run", "ci.yml", "--ref", "main")
+        print("Started ci.yml on main to fill the gap", file=sys.stderr)
+    return not problems
+
+
+def collect(limit: int) -> dict:
+    runs = list_runs(EVENTS, limit)
     rows = []
     for run in runs:
         view = ("run", "view", str(run["databaseId"]), "--attempt", str(run["attempt"]))
@@ -215,12 +260,26 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--format", choices=["json"], default="json")
     parser.add_argument("--check-schedule", action="store_true")
+    parser.add_argument(
+        "--check-daily",
+        action="store_true",
+        help=f"fail on a failed daily run or a gap over {MAX_GAP_HOURS}h",
+    )
+    parser.add_argument(
+        "--fill",
+        action="store_true",
+        help="with --check-daily: start ci.yml on main when the last daily run is too old",
+    )
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("--limit must be positive")
+    if args.fill and not args.check_daily:
+        parser.error("--fill needs --check-daily")
     try:
         if args.check_schedule:
             return 0 if check_schedule() else 1
+        if args.check_daily:
+            return 0 if check_daily(args.limit, fill=args.fill) else 1
         print(json.dumps(collect(args.limit), indent=2, allow_nan=False))
     except subprocess.CalledProcessError as exc:
         print(f"{exc}: {exc.stderr or ''}", file=sys.stderr)

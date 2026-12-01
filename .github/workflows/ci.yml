@@ -5,8 +5,12 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    # Once a day (18:17 UTC) so latency samples pile up without PRs; off the hour to avoid queue delays.
-    - cron: "17 18 * * *"
+    # Twice a day (06:17 and 18:17 UTC) so latency samples pile up without PRs; off the hour to avoid
+    # queue delays. GitHub drops scheduled runs under load: the 2026-11-29 run started 5h58m late and
+    # the 2026-11-30 one never ran (AOM-78), so a second slot keeps at least one sample a day.
+    - cron: "17 6,18 * * *"
+  # Manual runs on main fill a day both slots missed: scripts/ci_latency_watch.py --check-daily --fill.
+  workflow_dispatch:
 
 jobs:
   # Required status check on main (ruleset "Protect main"): a lint error blocks the merge.

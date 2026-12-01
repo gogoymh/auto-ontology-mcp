@@ -2,6 +2,7 @@
 
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -37,15 +38,17 @@ DOUBLE = line(watch.STEP, "  - validate_sql      3.000 -> 6.000 (+3.000ms, 2.00x
 BELOW = line(watch.STEP, "  - vector_sync      5.000 -> 4.000 (-1.000ms, 0.80x)")
 
 
-def test_daily_schedule_is_declared_next_to_pr_and_main_push():
+def test_ci_runs_twice_a_day_and_takes_manual_runs():
     ci = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
     # YAML 1.1 reads the bare key "on" as True.
     triggers = yaml.safe_load(ci.read_text(encoding="utf-8"))[True]
     assert "pull_request" in triggers
     assert triggers["push"] == {"branches": ["main"]}
+    assert "workflow_dispatch" in triggers
     [entry] = triggers["schedule"]
-    minute, hour, *days = entry["cron"].split()
-    assert 0 <= int(minute) < 60 and 0 <= int(hour) < 24
+    minute, hours, *days = entry["cron"].split()
+    # Off the hour, 12h apart: 06:17 and 18:17 UTC.
+    assert (minute, hours) == ("17", "6,18")
     assert days == ["*", "*", "*"]
 
 
@@ -54,6 +57,7 @@ def test_collect_latest_runs_across_events(monkeypatch):
         "pull_request": [metadata(3, "failure"), metadata(0, "success")],
         "schedule": [metadata(2, "success", "schedule")],
         "push": [metadata(1, "failure", "push")],
+        "workflow_dispatch": [metadata(0, "success", "workflow_dispatch")],
     }
     pytest_step = "Run uv run pytest -q"
     logs = {
@@ -77,7 +81,9 @@ def test_collect_latest_runs_across_events(monkeypatch):
     def fake_gh(*args):
         if args[:2] == ("run", "list"):
             event = args[5]
-            branch = ("--branch", "main") if event == "push" else ()
+            branch = (
+                ("--branch", "main") if event in {"push", "workflow_dispatch"} else ()
+            )
             assert args[2:-2] == (
                 "--workflow",
                 "ci.yml",
@@ -105,6 +111,7 @@ def test_collect_latest_runs_across_events(monkeypatch):
     monkeypatch.setattr(watch, "gh", fake_gh)
     report = watch.collect(3)
     # Newest first across events; run 0 falls past the limit.
+    assert watch.EVENTS["workflow_dispatch"] == ("--branch", "main")
     assert [(r["id"], r["event"]) for r in report["runs"]] == [
         (3, "pull_request"),
         (2, "schedule"),
@@ -113,7 +120,12 @@ def test_collect_latest_runs_across_events(monkeypatch):
     assert report["summary"] == {
         "gated_count": 1,
         "runs_with_benchmark": 2,
-        "gated_by_event": {"pull_request": 1, "schedule": 0, "push": 0},
+        "gated_by_event": {
+            "pull_request": 1,
+            "schedule": 0,
+            "push": 0,
+            "workflow_dispatch": 0,
+        },
     }
     assert report["over_2x"] == ["vector_sync"]
     assert report["categories"]["vector_sync"] == {
@@ -199,3 +211,93 @@ def test_schedule_checks_local_day_and_state(tmp_path, monkeypatch, at, state, v
     monkeypatch.setenv("PQ_PROJECT", "project")
     monkeypatch.setenv("PQ_SCHEDULED", str(path))
     assert watch.check_schedule() is valid
+
+
+NOW = datetime(2026, 12, 1, 7, 55, tzinfo=timezone.utc)
+
+
+def daily_gh(listed, started):
+    def fake_gh(*args):
+        if args[:2] == ("workflow", "run"):
+            assert args == ("workflow", "run", "ci.yml", "--ref", "main")
+            started.append(args)
+            return ""
+        assert args[:2] == ("run", "list")
+        event = args[5]
+        assert event in watch.DAILY
+        return json.dumps(
+            [
+                {
+                    "createdAt": at,
+                    "event": event,
+                    "databaseId": i,
+                    "url": f"https://example.test/{i}",
+                    "conclusion": conclusion,
+                    "attempt": 1,
+                }
+                for i, (kind, at, conclusion) in enumerate(listed)
+                if kind == event
+            ]
+        )
+
+    return fake_gh
+
+
+@pytest.mark.parametrize(
+    ("listed", "ok", "problem"),
+    [
+        # What AOM-78 saw: one run on 11-30 00:15 UTC, the 11-30 18:17 slot never came.
+        ([("schedule", "2026-11-30T00:15:02Z", "success")], False, "31.7h"),
+        (
+            [
+                ("schedule", "2026-11-30T18:40:00Z", "success"),
+                ("schedule", "2026-11-30T06:30:00Z", "success"),
+                ("workflow_dispatch", "2026-11-29T20:00:00Z", "success"),
+            ],
+            True,
+            None,
+        ),
+        (
+            [
+                ("schedule", "2026-12-01T06:20:00Z", "success"),
+                ("schedule", "2026-11-29T18:20:00Z", "success"),
+            ],
+            False,
+            "36.0h",
+        ),
+        ([("schedule", "2026-12-01T06:20:00Z", "failure")], False, "failure"),
+        ([], False, "no daily run yet"),
+    ],
+)
+def test_check_daily_reports_gaps_and_failures(monkeypatch, capsys, listed, ok, problem):
+    started = []
+    monkeypatch.setattr(watch, "gh", daily_gh(listed, started))
+    assert watch.check_daily(10, now=NOW) is ok
+    err = capsys.readouterr().err
+    assert (problem in err) if problem else err == ""
+    assert started == []
+
+
+@pytest.mark.parametrize(
+    ("listed", "fills"),
+    [
+        ([("schedule", "2026-11-30T00:15:02Z", "success")], True),
+        ([], True),
+        # An old gap is reported but the last run is recent: nothing to start.
+        (
+            [
+                ("schedule", "2026-12-01T06:20:00Z", "success"),
+                ("schedule", "2026-11-29T18:20:00Z", "success"),
+            ],
+            False,
+        ),
+        ([("schedule", "2026-12-01T06:20:00Z", "success")], False),
+    ],
+)
+def test_fill_starts_one_main_run_only_when_the_last_daily_run_is_stale(
+    monkeypatch, listed, fills
+):
+    started = []
+    monkeypatch.setattr(watch, "gh", daily_gh(listed, started))
+    watch.check_daily(10, now=NOW, fill=True)
+    assert len(started) == int(fills)
