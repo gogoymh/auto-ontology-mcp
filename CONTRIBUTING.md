@@ -17,7 +17,7 @@ uv run pytest
 scripts/install-hooks.sh              # lint every commit and merge, like CI
 ```
 
-`scripts/check.sh` runs `ruff check` over the whole repository, the same check the CI `lint` job runs. The hooks in `.githooks` call it before every commit and merge commit, so a lint error stops you locally instead of in CI. Run `scripts/check.sh --fix` to apply ruff's fixes.
+`scripts/check.sh` runs `ruff check` over the whole repository, the same check the CI `lint` job runs. The hooks in `.githooks` call it before every commit and merge commit, so a lint error stops you locally instead of in CI. Tools that give each worktree its own hooks folder (Preconquer does) are covered too: `install-hooks.sh` adds a forwarding `pre-commit` or `pre-merge-commit` wherever one is missing, and every commit puts them back if the tool rebuilds that folder. Run `scripts/check.sh --fix` to apply ruff's fixes.
 
 The PostgreSQL tests are skipped unless `AO_TEST_PG_URL` points at a disposable database. CI runs them against PostgreSQL 17, so run them locally when your change touches SQL generation, validation or the catalog:
 
