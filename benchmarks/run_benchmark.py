@@ -34,6 +34,8 @@ import logging
 import math
 import os
 import platform
+import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -47,6 +49,7 @@ from typing import Any
 from auto_ontology_mcp.config import Settings
 from auto_ontology_mcp.demo import build_demo_database
 from auto_ontology_mcp.demo_knowledge import seed_demo_knowledge
+from auto_ontology_mcp.knowledge import KNOWLEDGE_DS
 from auto_ontology_mcp.semantic import model_disk_bytes, normalize_vector
 from auto_ontology_mcp.service import OntologyService
 
@@ -862,6 +865,48 @@ def run_answerable_benchmark(
     return result
 
 
+def _prepare_semantic_template(root: Path, demo_db: Path, setup: dict[str, Any]) -> Path:
+    """Scan the demo and apply the setup once in a lexical store; fold its WALs so a file copy is complete."""
+    t0 = time.perf_counter()
+    svc, _ = _make_service(root, demo_db)
+    _apply_setup(svc, setup)
+    for path in (svc.settings.store_path, svc.knowledge.path):
+        if path.exists():
+            con = sqlite3.connect(path)
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                con.close()
+    logger.info("semantic benchmark: prepared the demo store template in %.0fms", (time.perf_counter() - t0) * 1000.0)
+    return root
+
+
+def _open_store_copy(
+    template: Path, root: Path, *, semantic: bool, embedder: Any = None, model: str | None = None
+) -> OntologyService:
+    """A service over a private copy of the template store, its knowledge datasource pointed at the copy."""
+    shutil.copytree(template, root)
+    store_path = root / "ontology.db"
+    knowledge = (root / "knowledge.sqlite").resolve()
+    con = sqlite3.connect(store_path)
+    try:
+        with con:
+            con.execute("UPDATE datasource SET url = ? WHERE name = ?", (f"sqlite:///{knowledge}", KNOWLEDGE_DS))
+    finally:
+        con.close()
+    settings = replace(
+        Settings.from_env(), home=root, store_path=store_path, token=None, vault=None,
+        allow_datasource_tools=True, semantic_search=semantic,
+    )
+    if model:
+        settings = replace(settings, embedding_model=model)
+    svc = OntologyService(settings)
+    if semantic and embedder is not None:
+        svc.vectors._embedder = embedder
+        svc.vectors._model_name = embedder.model_name
+    return svc
+
+
 def run_semantic_benchmark(
     tasks_path: Path = DEFAULT_TASKS_PATH,
     *,
@@ -885,8 +930,11 @@ def run_semantic_benchmark(
     with tempfile.TemporaryDirectory(prefix="aom-bench-sem-") as tmp:
         tmp_path = Path(tmp)
         demo_db = build_demo_database(tmp_path / "demo.sqlite", seed=int(spec.get("seed", 7)))
+        # Scan the demo, save the Terms and seed the knowledge store once; each mode opens a copy.
+        # Vectors are synced by each mode's first search, so the template needs no model (AOM-128).
+        template = _prepare_semantic_template(tmp_path / "template", demo_db, spec["setup"])
         for mode in SEMANTIC_MODES:
-            svc, _ = _make_service(tmp_path / mode, demo_db, semantic=mode == "hybrid", embedder=embedder, model=model)
+            svc = _open_store_copy(template, tmp_path / mode, semantic=mode == "hybrid", embedder=embedder, model=model)
             if mode == "hybrid" and not svc.vectors.is_available():
                 raise RuntimeError(
                     "Hybrid search is unavailable: "
@@ -899,9 +947,6 @@ def run_semantic_benchmark(
                 t0 = time.perf_counter()
                 svc.vectors.similarities("warm up", ["model"])
                 load_ms = (time.perf_counter() - t0) * 1000.0
-            # Setup saves concepts one by one; embed them in one call instead of one call each.
-            with svc.vectors.batched():
-                _apply_setup(svc, spec["setup"])
             logger.info("semantic benchmark: running %d tasks in %s mode", len(tasks_spec), mode)
             modes[mode] = _eval_semantic_mode(svc, tasks_spec, warmup=warmup, iterations=iterations)
             if spec.get("answerable_semantic"):
