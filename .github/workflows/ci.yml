@@ -56,10 +56,11 @@ jobs:
           --summary-file "$GITHUB_STEP_SUMMARY"
       - name: Install semantic extra
         run: uv sync --extra semantic
-      # The CLI semantic test embeds the benchmark's 300 documents with the real model: 1.8-3.0s right
-      # after the model download, where nothing else can overlap it. Their vectors (under 1 MB, kept
-      # by content hash) are restored from the last run instead, so only texts that changed are
-      # embedded. A new uv.lock (another fastembed or onnxruntime) starts over (AOM-129).
+      # The CLI semantic test embeds the benchmark's 300 documents with the real model: 1.8-3.5s right
+      # after the model download, where nothing else can overlap it. Their vectors (0.4 MB, kept by
+      # content hash) are restored from the last run instead, so only texts that changed are embedded:
+      # the step's tests take a median 6.8s instead of 8.9s and the restore 0.9s (AOM-129, 6 runs each).
+      # A new uv.lock (another fastembed or onnxruntime) starts over.
       # The model itself is downloaded every run: caching its files cost more than it saved (AOM-65).
       - name: Cache semantic benchmark vectors
         uses: actions/cache@v6

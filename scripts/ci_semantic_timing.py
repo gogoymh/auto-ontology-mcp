@@ -25,8 +25,9 @@ with the test phase it ran in (AOM-127).
 required) back the medians, so a probe PR cannot pass on a single lucky run.
 The "Cache semantic benchmark vectors" step (AOM-129: the benchmark's document vectors are kept
 between runs, so the CLI test embeds only changed texts) is reported per run with its hit or miss
-and its restore and save time. --add-cache-steps adds each run's cache step time to the gated phase
-seconds, so a cache passes only when the tests got faster by more than its own steps cost.
+and its restore and save time, read from the log's timestamps because the jobs API rounds a step to
+whole seconds. --add-cache-steps adds each run's cache step time to the gated phase seconds, so a
+cache passes only when the tests got faster by more than its own steps cost.
 Exit 1 when a --require-* or --max-call-seconds condition does not hold.
 """
 
@@ -126,6 +127,29 @@ def step_seconds(steps: list[dict[str, Any]], *names: str) -> float | None:
     return sum(vals) if vals else None
 
 
+LOG_LINE = re.compile(r"^([^\t]*)\t([^\t]*)\t\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,6})?\d*Z")
+
+
+def log_step_seconds(log_text: str, name: str) -> float | None:
+    """Seconds from a step's first log line to the first line of the job's next step (to its own
+    last line when nothing follows). None when the log has no line of that step."""
+    start = end = job = None
+    for line in log_text.splitlines():
+        m = LOG_LINE.match(line)
+        if not m:
+            continue
+        stamp = datetime.fromisoformat(m.group(3) + (m.group(4) or ""))
+        if start is None:
+            if m.group(2) == name:
+                start = end = stamp
+                job = m.group(1)
+        elif m.group(1) == job:
+            end = stamp
+            if m.group(2) != name:
+                break
+    return None if start is None or end is None else round((end - start).total_seconds(), 2)
+
+
 def cache_status(log_text: str, key: str = CACHE_KEY) -> str:
     """hit when the log restored a cache whose key holds ``key`` (also through a restore key), else miss."""
     for line in log_text.splitlines():
@@ -168,8 +192,9 @@ def attempts(sha: str, event: str | None, durations: bool = False) -> list[dict[
             }
             if has_vectors:
                 row["vector_cache"] = cache_status(text, VECTOR_CACHE_KEY)
-                row["vector_cache_restore_seconds"] = step_seconds(steps, VECTOR_CACHE_STEP)
-                row["vector_cache_save_seconds"] = step_seconds(steps, POST_VECTOR_CACHE_STEP)
+                for field, name in (("restore", VECTOR_CACHE_STEP), ("save", POST_VECTOR_CACHE_STEP)):
+                    sec = log_step_seconds(text, name)
+                    row[f"vector_cache_{field}_seconds"] = step_seconds(steps, name) if sec is None else sec
             if durations:
                 row["durations"] = pytest_durations(text)
                 row["model_timing"] = model_timing(text)

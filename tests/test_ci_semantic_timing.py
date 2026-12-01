@@ -410,3 +410,30 @@ def test_vector_cache_step_is_reported_and_added_to_the_gated_seconds(monkeypatc
     assert "median test call 12.0s vs baseline 12.5s (-0.50s)" in caplog.messages
     assert "median test call plus cache steps 13.0s vs baseline 12.5s (+0.50s)" in caplog.messages
     assert "median test call plus cache steps is not below the baseline" in caplog.messages
+
+
+def test_log_step_seconds_reads_a_step_duration_below_the_api_whole_second(monkeypatch):
+    log = "\n".join([
+        "test\tInstall semantic extra\t2026-12-01T06:47:58.1000000Z done",
+        f"test\t{timing.VECTOR_CACHE_STEP}\t\ufeff2026-12-01T06:47:58.9905325Z ##[group]Run actions/cache@v6",
+        "lint\tCheck action runtimes\t2026-12-01T06:47:59.2000000Z another job's line in between",
+        f"test\t{timing.VECTOR_CACHE_STEP}\t2026-12-01T06:47:59.7877742Z Cache restored from key: {timing.VECTOR_CACHE_KEY}x",
+        "test\tRun semantic tests\t\ufeff2026-12-01T06:47:59.8405325Z ##[group]Run uv run pytest",
+        "test\tRun semantic tests\t2026-12-01T06:48:09.5000000Z 19 passed",
+        f"test\t{timing.POST_VECTOR_CACHE_STEP}\t\ufeff2026-12-01T06:48:09.5749260Z Post job cleanup.",
+        f"test\t{timing.POST_VECTOR_CACHE_STEP}\t2026-12-01T06:48:09.8249260Z Cache hit occurred on the primary key",
+    ])
+    assert timing.log_step_seconds(log, timing.VECTOR_CACHE_STEP) == 0.85
+    assert timing.log_step_seconds(log, timing.POST_VECTOR_CACHE_STEP) == 0.25  # the job's last step
+    assert timing.log_step_seconds(log, "Cache fastembed model") is None
+
+    steps = [_step(timing.VECTOR_CACHE_STEP, 8, 9), _step("Run semantic tests", 9, 19), _step(timing.POST_VECTOR_CACHE_STEP, 19, 19)]
+    _mock_gh(
+        monkeypatch,
+        runs=[{"id": 910, "event": "pull_request", "run_attempt": 1}],
+        jobs_by_attempt={(910, 1): {"jobs": [{"conclusion": "success", "steps": steps}]}},
+        logs_by_attempt={(910, 1): log},
+    )
+    row = timing.attempts("abc", None)[0]
+    assert (row["vector_cache"], row["vector_cache_restore_seconds"], row["vector_cache_save_seconds"]) == ("hit", 0.85, 0.25)
+    assert timing.cache_step_seconds(row) == 1.1
