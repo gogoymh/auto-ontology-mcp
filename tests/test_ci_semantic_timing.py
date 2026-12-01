@@ -209,3 +209,17 @@ def test_durations_flag_reports_and_requires_the_table(monkeypatch, caplog):
 
     _mock_gh(monkeypatch, runs=runs[1:], jobs_by_attempt=jobs, logs_by_attempt={(301, 1): ""})
     assert timing.main(["--sha", "abc", "--require-durations"]) == 1
+
+
+def test_max_call_seconds_fails_when_a_successful_run_is_over_budget(monkeypatch, caplog):
+    runs = [{"id": 400, "event": "pull_request", "run_attempt": 1}]
+    job = {"jobs": [{"conclusion": "success", "steps": [_step("Run semantic tests", 0, 29)]}]}
+    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt={(400, 1): job}, logs_by_attempt={(400, 1): DURATIONS_LOG})
+
+    with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
+        assert timing.main(["--sha", "abc", "--max-call-seconds", "12"]) == 1
+    assert "test call over budget: [19.92] > 12.00s" in caplog.messages
+    assert timing.main(["--sha", "abc", "--max-call-seconds", "20"]) == 0
+
+    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt={(400, 1): job}, logs_by_attempt={(400, 1): ""})
+    assert timing.main(["--sha", "abc", "--max-call-seconds", "20"]) == 1

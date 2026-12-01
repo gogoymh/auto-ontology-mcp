@@ -391,6 +391,9 @@ class Store:
             con = sqlite3.connect(self.path, timeout=self.busy_timeout_s)
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA foreign_keys = ON")
+            # The store runs in WAL mode, where NORMAL cannot corrupt the file and skips an fsync per
+            # commit; only the last commits before a power loss (not a process crash) may roll back.
+            con.execute("PRAGMA synchronous = NORMAL")
             try:
                 yield con
                 if con.total_changes:

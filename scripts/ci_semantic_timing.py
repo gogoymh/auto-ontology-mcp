@@ -2,15 +2,16 @@
 
 Usage:
   uv run python scripts/ci_semantic_timing.py --sha <commit> [--event push|pull_request]
-      [--require-miss-and-hit] [--require-success] [--require-durations]
+      [--require-miss-and-hit] [--require-success] [--require-durations] [--max-call-seconds N]
 
 Every attempt of every ci run for the commit is listed with the "Run semantic tests" step
 duration and the "Cache fastembed model" / "Post Cache fastembed model" step durations, plus
 separate averages for successful cache misses and hits. Needs an authenticated gh.
 With --require-durations the run log's pytest "slowest durations" table (ci runs the semantic
 step with --durations=0) is split into model preparation (setup phases, where the session model
-fixture loads fastembed) and test execution (call phases). Exit 1 when a --require-* condition
-does not hold.
+fixture loads fastembed) and test execution (call phases). --max-call-seconds N (implies
+--require-durations) fails when any successful run's summed call phases exceed N seconds.
+Exit 1 when a --require-* or --max-call-seconds condition does not hold.
 """
 
 from __future__ import annotations
@@ -222,10 +223,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--require-miss-and-hit", action="store_true")
     ap.add_argument("--require-success", action="store_true")
     ap.add_argument("--require-durations", action="store_true")
+    ap.add_argument("--max-call-seconds", type=float)
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(message)s")
 
+    if a.max_call_seconds is not None:
+        a.require_durations = True
     rows = attempts(a.sha, a.event, durations=a.require_durations)
     for line in format_report(rows):
         log.info("%s", line)
@@ -239,6 +243,13 @@ def main(argv: list[str] | None = None) -> int:
     if a.require_durations and not any(r.get("durations") for r in ok):
         log.error("no successful ci run with a pytest slowest durations table")
         return 1
+    if a.max_call_seconds is not None:
+        calls = [r["durations"]["call_seconds"] for r in ok if r.get("durations")]
+        slow = [c for c in calls if c > a.max_call_seconds]
+        log.info("test call seconds %s, budget %.2fs", calls, a.max_call_seconds)
+        if slow:
+            log.error("test call over budget: %s > %.2fs", slow, a.max_call_seconds)
+            return 1
     if a.require_miss_and_hit:
         miss = [r for r in ok if r["cache"] == "miss"]
         hit = [r for r in ok if r["cache"] == "hit"]
