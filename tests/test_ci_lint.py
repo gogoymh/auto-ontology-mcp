@@ -31,7 +31,8 @@ def test_ci_lint_job_runs_check_sh():
     assert "needs" not in ci["jobs"]["lint"], "lint must report on its own, not wait for the test job"
     # check.sh picks the ruff pinned in uv.lock; 'uv sync' would add a .venv whose ruff
     # follows pyproject's 'ruff>=0.14' instead, and 'uv run ruff' bypasses the pin check.
-    assert _lint_runs() == ["scripts/check.sh --output-format=github"]
+    assert _lint_runs()[0] == "scripts/check.sh --output-format=github"
+    assert "uv sync" not in " ".join(_lint_runs())
     assert os.access(REPO / "scripts" / "check.sh", os.X_OK)
     mode = subprocess.run(
         ["git", "ls-files", "-s", "scripts/check.sh"], cwd=REPO, capture_output=True, text=True
@@ -55,7 +56,7 @@ def test_ci_lint_step_runs_locked_ruff_via_uvx(tmp_path):
         fake.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k not in ("RUFF", "VIRTUAL_ENV", "GIT_DIR")}
     env["PATH"] = f"{bindir}:/usr/bin:/bin"
-    (step,) = _lint_runs()
+    step = _lint_runs()[0]
     res = subprocess.run(["bash", "-c", step], cwd=repo, capture_output=True, text=True, env=env)
     assert res.returncode == 0, res.stderr
     assert log.read_text() == f"uvx ruff@{locked.group(1)} check --output-format=github\n"
@@ -203,3 +204,67 @@ def test_workflow_run_evidence_rejects_node20_and_failure(tmp_path):
     assert _run_evidence(tmp_path, "", "success") == 0
     assert _run_evidence(tmp_path, node20, "success") != 0
     assert _run_evidence(tmp_path, "", "failure") != 0
+
+
+RUNTIMES = REPO / "scripts" / "check_action_runtimes.sh"
+
+
+def test_ci_lint_job_checks_action_runtimes():
+    """The required lint job runs check_action_runtimes.sh with the workflow's GITHUB_TOKEN."""
+    steps = [s for s in _ci()["jobs"]["lint"]["steps"] if s.get("run") == "scripts/check_action_runtimes.sh"]
+    assert len(steps) == 1, "lint must run scripts/check_action_runtimes.sh once"
+    assert steps[0].get("env", {}).get("GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}"
+    mode = subprocess.run(
+        ["git", "ls-files", "-s", "scripts/check_action_runtimes.sh"], cwd=REPO, capture_output=True, text=True
+    ).stdout.split()[0]
+    assert mode == "100755", "CI runs check_action_runtimes.sh directly, so git must keep it executable"
+
+
+def _fake_gh(tmp_path: Path) -> dict:
+    """A `gh` on PATH that serves action.yml from $FAKE_ACTIONS/<owner>/<repo>[/<sub>]/<name>@<ref>."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        r"""#!/usr/bin/env bash
+# gh api repos/<owner>/<repo>/contents/<path>?ref=<ref> --jq .content
+url="${2#repos/}"; ref="${url##*\?ref=}"; path="${url%%\?*}"
+file="$FAKE_ACTIONS/$(echo "$path" | sed "s#/contents/#/#")@$ref"
+[ -f "$file" ] || exit 1
+base64 < "$file"
+""",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_ACTIONS": str(tmp_path / "actions")}
+
+
+def _action(tmp_path: Path, ref: str, using: str, name: str = "action.yml") -> None:
+    path, tag = ref.split("@")
+    file = tmp_path / "actions" / f"{path}/{name}@{tag}"
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(f"name: x\nruns:\n  using: '{using}'\n  main: index.js\n", encoding="utf-8")
+
+
+def _check_runtimes(tmp_path: Path, env: dict, uses: list[str]) -> subprocess.CompletedProcess:
+    wf = tmp_path / "workflows"
+    wf.mkdir(exist_ok=True)
+    steps = "".join(f"      - uses: {u}\n" for u in uses)
+    (wf / "pr.yml").write_text(f"jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n{steps}", encoding="utf-8")
+    return subprocess.run(["bash", str(RUNTIMES), str(wf)], env=env, capture_output=True, text=True, check=False)
+
+
+def test_action_runtime_script_rejects_node20(tmp_path):
+    """A workflow that adds a node20 action fails the check; node24, composite and action.yaml pass."""
+    env = _fake_gh(tmp_path)
+    _action(tmp_path, "actions/checkout@v7", "node24")
+    _action(tmp_path, "acme/setup@v2", "composite", name="action.yaml")
+    _action(tmp_path, "acme/mono/sub@v1", "docker")
+    _action(tmp_path, "actions/checkout@v4", "node20")
+    ok = _check_runtimes(tmp_path, env, ["actions/checkout@v7", "acme/setup@v2", "acme/mono/sub@v1"])
+    assert ok.returncode == 0, ok.stderr
+    bad = _check_runtimes(tmp_path, env, ["actions/checkout@v7", "actions/checkout@v4"])
+    assert bad.returncode != 0, bad.stderr
+    assert "actions/checkout@v4 runs on node20" in bad.stderr
+    missing = _check_runtimes(tmp_path, env, ["nobody/gone@v1"])
+    assert missing.returncode != 0 and "gh api failed" in missing.stderr

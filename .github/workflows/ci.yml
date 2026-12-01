@@ -18,6 +18,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.0
       - run: scripts/check.sh --output-format=github
+      # Fails the required check when any workflow uses an action that is not node24/composite/docker,
+      # so a new node20 action is caught in its pull request instead of by a later deprecation warning.
+      - name: Check action runtimes
+        run: scripts/check_action_runtimes.sh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   test:
     runs-on: ubuntu-latest
