@@ -77,9 +77,34 @@ def normalize_url(url: str) -> str:
     return parsed.render_as_string(hide_password=False)
 
 
+# Query keys whose values are credentials: password, pwd, token, secret, private key (passphrase), API key.
+_SECRET_KEY = re.compile(r"pass|pwd|token|secret|private_?key|api_?key|credential|access_?key", re.I)
+# ``PWD=...`` inside a nested ODBC connection string (``odbc_connect``); a value may be ``{braced;}``.
+_NESTED_SECRET = re.compile(r"(?i)\b((?:pwd|password|[a-z_]*token|[a-z_]*secret)\s*=\s*)(\{(?:[^}]|\}\})*\}|[^;]*)")
+_MASK = "***"
+
+
+def _mask_query_value(key: str, value: str) -> str:
+    if _SECRET_KEY.search(key):
+        return _MASK
+    return _NESTED_SECRET.sub(lambda m: m.group(1) + _MASK, value)
+
+
 def mask_url(url: str) -> str:
+    """*url* with its password hidden, in ``user:pass@`` and in the query string.
+
+    Query keys that carry credentials (``password``, ``token``, ``private_key_passphrase`` ...) show
+    ``***``, as does ``PWD=`` inside a nested connection string such as ``odbc_connect``.
+    """
     try:
-        return make_url(url).render_as_string(hide_password=True)
+        parsed = make_url(url)
+        query = {
+            key: tuple(_mask_query_value(key, v) for v in value) if isinstance(value, tuple)
+            else _mask_query_value(key, value)
+            for key, value in parsed.query.items()
+        }
+        rendered = parsed.set(query=query).render_as_string(hide_password=True)
+        return rendered.replace("%2A%2A%2A", _MASK)
     except Exception:
         return "<unparseable url>"
 
