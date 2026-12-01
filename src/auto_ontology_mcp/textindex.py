@@ -501,11 +501,10 @@ class TextIndex:
                 )
                 for r in con.execute("SELECT id, title, summary, content FROM sources")
             }
-        return {
-            "passage": self.vectors.sync_items("knowledge", "passage", passages),
-            "term": self.vectors.sync_items("knowledge", "term", terms),
-            "source": self.vectors.sync_items("knowledge", "source", sources),
-        }
+        stats = self.vectors.sync_many(
+            [("knowledge", "passage", passages), ("knowledge", "term", terms), ("knowledge", "source", sources)]
+        )
+        return {kind: stats[("knowledge", kind)] for kind in ("passage", "term", "source")}
 
     def _sync_mirror(self, con: sqlite3.Connection, ds: dict[str, Any]) -> None:
         from .knowledge import is_builtin  # noqa: PLC0415 (circular import)

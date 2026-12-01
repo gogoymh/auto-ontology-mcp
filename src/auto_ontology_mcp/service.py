@@ -1502,8 +1502,7 @@ class OntologyService:
         if self._synced_ontology_digest.get(ds["id"]) == cache_key and self.vectors.path.exists():
             return
         scope = f"ontology:{ds['id']}"
-        for kind, items in by_kind.items():
-            self.vectors.sync_items(scope, kind, items)
+        self.vectors.sync_many([(scope, kind, items) for kind, items in by_kind.items()])
         self._synced_ontology_digest[ds["id"]] = cache_key
         self._synced_docs[ds["id"]] = (self.vectors, docs)
 
