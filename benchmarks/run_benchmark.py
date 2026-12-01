@@ -899,7 +899,9 @@ def run_semantic_benchmark(
                 t0 = time.perf_counter()
                 svc.vectors.similarities("warm up", ["model"])
                 load_ms = (time.perf_counter() - t0) * 1000.0
-            _apply_setup(svc, spec["setup"])
+            # Setup saves concepts one by one; embed them in one call instead of one call each.
+            with svc.vectors.batched():
+                _apply_setup(svc, spec["setup"])
             logger.info("semantic benchmark: running %d tasks in %s mode", len(tasks_spec), mode)
             modes[mode] = _eval_semantic_mode(svc, tasks_spec, warmup=warmup, iterations=iterations)
             if spec.get("answerable_semantic"):

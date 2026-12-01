@@ -453,11 +453,11 @@ def test_vector_index_fastembed_wrapper_uses_lazy_cache(monkeypatch, tmp_path):
         def __init__(self, model_name: str, cache_dir: str | None = None) -> None:
             created.append({"model_name": model_name, "cache_dir": cache_dir})
 
-        def passage_embed(self, texts):
+        def passage_embed(self, texts, **kwargs):
             for _ in texts:
                 yield [3.0, 4.0]
 
-        def query_embed(self, texts):
+        def query_embed(self, texts, **kwargs):
             for _ in texts:
                 yield [3.0, 4.0]
 
@@ -495,7 +495,7 @@ def test_hybrid_search_reuses_cached_revision_docs(settings, tmp_path, monkeypat
         model_name = "m"
         path = tmp_path / "s.vectors.sqlite"
 
-        def sync_items(self, scope, kind, items):
+        def sync_many(self, batches):
             pass
 
     Vec.path.write_text("")
