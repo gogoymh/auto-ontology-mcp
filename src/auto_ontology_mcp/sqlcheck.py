@@ -573,6 +573,7 @@ def analyze(sql_or_tree: str | exp.Expression, columns: list[dict[str, Any]], di
                     analysis.string_filters.append(entry)
 
         group_tables = _group_tables(scope, select)
+        pinned = _pinned_columns(scope, select)
         for agg in select.find_all(exp.Sum, exp.Avg, exp.Count):
             if agg.find_ancestor(exp.Select) is not select:
                 continue
@@ -599,6 +600,7 @@ def analyze(sql_or_tree: str | exp.Expression, columns: list[dict[str, Any]], di
                         (s.db or "", s.name) for s in scope.sources.values() if isinstance(s, exp.Table)
                     ],
                     "group_tables": group_tables,
+                    "pinned": pinned,
                 }
             )
     return analysis
@@ -623,6 +625,49 @@ def _literal_filter(scope: Scope, node: exp.Expression, dialect: str | None) -> 
     if phys is None:
         return None
     return {"column": phys, "op": op, "values": values, "sql": node.sql(dialect=dialect)}
+
+
+def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
+    """The top-level AND terms of a condition; anything under OR / NOT stays one term."""
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.And):
+        return _conjuncts(node.left) + _conjuncts(node.right)
+    return [node]
+
+
+def _pinned_columns(scope: Scope, select: exp.Select) -> list[PhysicalColumn]:
+    """Columns of a table read directly in this scope that a WHERE or JOIN ON condition fixes to
+    one value: ``col = 1`` or ``col IN (1)``. Ranges, longer IN lists, BETWEEN and conditions under
+    OR or NOT do not fix a column, nor does a function of it (``LOWER(col) = 'x'`` matches
+    several spellings)."""
+    roots = [j.args["on"] for j in select.args.get("joins") or [] if j.args.get("on") is not None]
+    where = select.args.get("where")
+    if where is not None:
+        roots.append(where.this)
+    out: list[PhysicalColumn] = []
+    for root in roots:
+        for term in _conjuncts(root):
+            col: Any = None
+            if isinstance(term, exp.EQ):
+                for side, other in ((term.left, term.right), (term.right, term.left)):
+                    if isinstance(side, exp.Column) and _literal_value(other) is not None:
+                        col = side
+                        break
+            elif (
+                isinstance(term, exp.In)
+                and isinstance(term.this, exp.Column)
+                and not term.args.get("query")
+                and len(term.expressions) == 1
+                and _literal_value(term.expressions[0]) is not None
+            ):
+                col = term.this
+            if col is None or not isinstance(scope.sources.get(col.table), exp.Table):
+                continue
+            phys = _trace(scope, col)
+            if phys and phys not in out:
+                out.append(phys)
+    return out
 
 
 def _group_tables(scope: Scope, select: exp.Select) -> list[tuple[str, str]]:
