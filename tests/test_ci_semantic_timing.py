@@ -289,3 +289,22 @@ def test_phase_setup_gates_the_model_setup_median_against_the_baseline(monkeypat
     assert "median model setup over budget: 1.61s > 1.50s" in caplog.messages
     # The default phase still gates the call median (19.52s - 0.4s + 0.40s in every log).
     assert timing.main(["--sha", "new", "--baseline-sha", "old"]) == 1
+
+
+def test_min_runs_fails_until_enough_successful_runs_back_the_median(monkeypatch, caplog):
+    ok_job = {"jobs": [{"conclusion": "success", "steps": [_step("Run semantic tests", 0, 29)]}]}
+    bad_job = {"jobs": [{"conclusion": "failure", "steps": [_step("Run semantic tests", 0, 29, "failure")]}]}
+    runs = [{"id": 900, "event": "pull_request", "run_attempt": 3}]
+    jobs = {(900, 1): ok_job, (900, 2): bad_job, (900, 3): ok_job}
+    logs = {k: _durations_log(15.0) for k in jobs}
+    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt=jobs, logs_by_attempt=logs)
+
+    with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
+        assert timing.main(["--sha", "abc", "--require-success", "--min-runs", "3"]) == 1
+    assert "only 2 successful runs, need at least 3" in caplog.messages
+    assert timing.main(["--sha", "abc", "--require-success", "--min-runs", "2"]) == 0
+
+    jobs[(900, 2)] = ok_job
+    assert timing.main(["--sha", "abc", "--phase", "setup", "--max-call-seconds", "60", "--min-runs", "3"]) == 0
+    logs[(900, 3)] = ""  # a run without a durations table does not count toward the median
+    assert timing.main(["--sha", "abc", "--phase", "setup", "--max-call-seconds", "60", "--min-runs", "3"]) == 1

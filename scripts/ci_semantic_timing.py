@@ -3,7 +3,7 @@
 Usage:
   uv run python scripts/ci_semantic_timing.py --sha <commit> [--event push|pull_request]
       [--require-miss-and-hit] [--require-success] [--require-durations] [--max-call-seconds N]
-      [--baseline-sha <commit>] [--phase call|setup]
+      [--baseline-sha <commit>] [--phase call|setup] [--min-runs N]
 
 Every attempt of every ci run for the commit is listed with the "Run semantic tests" step
 duration and the "Cache fastembed model" / "Post Cache fastembed model" step durations, plus
@@ -15,7 +15,9 @@ several seconds (9.5s to 17.1s for one commit), so the call gates use the median
 runs (rerun with `gh run rerun` for more samples): --max-seconds (alias --max-call-seconds) N fails when the median summed
 call phases exceed N seconds, and --baseline-sha fails unless the median is below the median of the
 same runs for the baseline commit. Both imply --require-durations. --phase setup applies both gates
-to the summed setup phases (model preparation) instead of the call phases.
+to the summed setup phases (model preparation and the demo fixtures) instead of the call phases.
+--min-runs N fails unless at least N successful runs (with a durations table when durations are
+required) back the medians, so a probe PR cannot pass on a single lucky run.
 Exit 1 when a --require-* or --max-call-seconds condition does not hold.
 """
 
@@ -237,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-seconds", "--max-call-seconds", dest="max_call_seconds", type=float)
     ap.add_argument("--phase", choices=("call", "setup"), default="call")
     ap.add_argument("--baseline-sha")
+    ap.add_argument("--min-runs", type=int, default=0)
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(message)s")
@@ -255,6 +258,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if a.require_durations and not any(r.get("durations") for r in ok):
         log.error("no successful ci run with a pytest slowest durations table")
+        return 1
+    sampled = [r for r in ok if r.get("durations")] if a.require_durations else ok
+    if len(sampled) < a.min_runs:
+        log.error("only %d successful runs, need at least %d", len(sampled), a.min_runs)
         return 1
     what = "test call" if a.phase == "call" else "model setup"
     median = median_phase_seconds(ok, a.phase)
