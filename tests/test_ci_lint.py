@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,14 +19,46 @@ def _ci() -> dict:
     return yaml.safe_load(CI_PATH.read_text(encoding="utf-8"))
 
 
-def test_ci_lint_job_runs_ruff_on_pull_requests():
+def _lint_runs() -> list[str]:
+    job = _ci()["jobs"]["lint"]
+    return [" ".join(str(s["run"]).split()) for s in job["steps"] if "run" in s]
+
+
+def test_ci_lint_job_runs_check_sh():
     ci = _ci()
     triggers = ci.get("on", ci.get(True))  # YAML 1.1 reads the bare key `on` as True
     assert "pull_request" in triggers
-    job = ci["jobs"]["lint"]
-    assert "needs" not in job, "lint must report on its own, not wait for the test job"
-    runs = [" ".join(str(s.get("run", "")).split()) for s in job["steps"]]
-    assert any(r.startswith("uv run ruff check") for r in runs), runs
+    assert "needs" not in ci["jobs"]["lint"], "lint must report on its own, not wait for the test job"
+    # check.sh picks the ruff pinned in uv.lock; 'uv sync' would add a .venv whose ruff
+    # follows pyproject's 'ruff>=0.14' instead, and 'uv run ruff' bypasses the pin check.
+    assert _lint_runs() == ["scripts/check.sh --output-format=github"]
+    assert os.access(REPO / "scripts" / "check.sh", os.X_OK)
+    mode = subprocess.run(
+        ["git", "ls-files", "-s", "scripts/check.sh"], cwd=REPO, capture_output=True, text=True
+    ).stdout.split()[0]
+    assert mode == "100755", "CI runs check.sh directly, so git must keep it executable"
+
+
+def test_ci_lint_step_runs_locked_ruff_via_uvx(tmp_path):
+    """A fresh CI checkout has no .venv: the lint step must run uvx ruff@<uv.lock version>."""
+    locked = re.search(r'^name = "ruff"\nversion = "([^"]+)"', (REPO / "uv.lock").read_text(), re.M)
+    assert locked
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy2(REPO / "scripts" / "check.sh", repo / "scripts" / "check.sh")
+    shutil.copy2(REPO / "uv.lock", repo / "uv.lock")
+    bindir, log = tmp_path / "bin", tmp_path / "calls.log"
+    bindir.mkdir()
+    for name in ("uv", "uvx"):
+        fake = bindir / name
+        fake.write_text(f'#!/bin/sh\necho "{name} $*" >> "{log}"\n', encoding="utf-8")
+        fake.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k not in ("RUFF", "VIRTUAL_ENV", "GIT_DIR")}
+    env["PATH"] = f"{bindir}:/usr/bin:/bin"
+    (step,) = _lint_runs()
+    res = subprocess.run(["bash", "-c", step], cwd=repo, capture_output=True, text=True, env=env)
+    assert res.returncode == 0, res.stderr
+    assert log.read_text() == f"uvx ruff@{locked.group(1)} check --output-format=github\n"
 
 
 def test_repo_ruff_config_flags_f541(tmp_path):
@@ -44,8 +79,8 @@ RELEASE_PATH = REPO / ".github" / "workflows" / "release.yml"
 def test_release_lints_whole_repo_like_ci():
     release = yaml.safe_load(RELEASE_PATH.read_text(encoding="utf-8"))
     runs = [" ".join(str(s.get("run", "")).split()) for job in release["jobs"].values() for s in job["steps"]]
-    ruff = [r for r in runs if r.startswith("uv run ruff check")]
-    assert ruff == ["uv run ruff check"], runs  # no path arguments: same scope as ci.yml
+    lint = [r for r in runs if "ruff" in r or "check.sh" in r]
+    assert lint == ["scripts/check.sh"], runs  # same script and scope as ci.yml, ruff pinned by uv.lock
 
 
 def _git(cwd, *args, **kw):

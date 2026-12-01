@@ -10,13 +10,14 @@ on:
 
 jobs:
   # Required status check on main (ruleset "Protect main"): a lint error blocks the merge.
+  # Same script as the local git hooks: without .venv it runs uvx ruff@<version in uv.lock>,
+  # so CI and local lint cannot pick different ruff versions (and no dependency sync is needed).
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv sync
-      - run: uv run ruff check --output-format=github
+      - run: scripts/check.sh --output-format=github
 
   test:
     runs-on: ubuntu-latest

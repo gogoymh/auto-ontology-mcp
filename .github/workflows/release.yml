@@ -28,7 +28,7 @@ jobs:
           fi
       - run: uv sync
       - run: uv run pytest -q
-      - run: uv run ruff check
+      - run: scripts/check.sh
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
