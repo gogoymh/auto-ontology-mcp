@@ -209,8 +209,17 @@ class SemanticTiming(logging.Handler):
                 continue
             out.append(f"semantic-timing {kind} {phase} {test} " + " ".join(
                 f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}" for k, v in data.items()))
+        # Embedding per test only for the model tests (those with a "call" event); a folder run
+        # embeds in hundreds of tests, so the rest add up to one line.
+        model_tests = {test for kind, _, test, _ in self.events if kind == "call"}
+        rest = [0, 0, 0.0]
         for (phase, test), (calls, texts, sec, first) in embeds.items():
-            out.append(f"semantic-timing embed {phase} {test} calls={calls} texts={texts} seconds={sec:.2f} first={first:.2f}")
+            if test in model_tests:
+                out.append(f"semantic-timing embed {phase} {test} calls={calls} texts={texts} seconds={sec:.2f} first={first:.2f}")
+            else:
+                rest = [rest[0] + calls, rest[1] + texts, rest[2] + sec]
+        if rest[0]:
+            out.append(f"semantic-timing embed other - calls={rest[0]} texts={rest[1]} seconds={rest[2]:.2f}")
         return out
 
 

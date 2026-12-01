@@ -14,7 +14,6 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.util
-import inspect
 import logging
 import math
 import sqlite3
@@ -358,10 +357,10 @@ class FastEmbedder:
 
     def _load_staged(self, text_embedding: Any) -> tuple[Any, dict[str, float]]:
         """Build the model in separately timed stages: model files (the download when the prefetch
-        did not run), tokenizer, ONNX session. A wrapper without fastembed's lazy_load (test fakes)
-        is built in one step, timed as ``load``."""
+        did not run), tokenizer, ONNX session. Any other class (test fakes of fastembed) is built in
+        one step, timed as ``load``."""
         t0 = time.perf_counter()
-        if "lazy_load" not in inspect.signature(text_embedding).parameters:
+        if getattr(text_embedding, "__module__", "").split(".")[0] != "fastembed":
             return text_embedding(**self._load_kwargs()), {"load": time.perf_counter() - t0}
         model = text_embedding(**self._load_kwargs(), lazy_load=True)
         t1 = time.perf_counter()
