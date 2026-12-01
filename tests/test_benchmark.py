@@ -294,6 +294,71 @@ def test_semantic_benchmark_compares_lexical_and_hybrid_modes():
     assert "sem_ko_employee_list" in sem["delta"]["gained"]
 
 
+
+def test_semantic_benchmark_prepares_the_demo_store_once(monkeypatch):
+    # AOM-128: the demo scan, Term saves and knowledge seed ran once per mode; now once in total,
+    # and each mode works on its own copy (its knowledge datasource pointing inside that copy).
+    runner = _load_runner()
+    calls = {"add_datasource": 0, "apply_setup": 0}
+    real_apply, real_add = runner._apply_setup, runner.OntologyService.add_datasource
+    opened = []
+
+    def counting_apply(*a, **k):
+        calls["apply_setup"] += 1
+        return real_apply(*a, **k)
+
+    def counting_add(self, *a, **k):
+        calls["add_datasource"] += 1
+        return real_add(self, *a, **k)
+
+    real_open = runner._open_store_copy
+
+    def recording_open(template, root, **k):
+        svc = real_open(template, root, **k)
+        ds = svc.store.datasource_by_name(runner.KNOWLEDGE_DS)
+        opened.append((root.name, ds["url"], svc.knowledge.path.resolve()))
+        return svc
+
+    monkeypatch.setattr(runner, "_apply_setup", counting_apply)
+    monkeypatch.setattr(runner.OntologyService, "add_datasource", counting_add)
+    monkeypatch.setattr(runner, "_open_store_copy", recording_open)
+    sem = runner.run_semantic_benchmark(TASKS_PATH, warmup=0, iterations=1, embedder=_StubEmbedder())
+    assert calls == {"add_datasource": 1, "apply_setup": 1}
+    assert [name for name, _, _ in opened] == list(runner.SEMANTIC_MODES)
+    for name, url, path in opened:
+        assert url == f"sqlite:///{path}" and path.parent.name == name
+    assert sem["modes"]["hybrid"]["recall_by_group"]["cross_lingual"] > 0.0
+
+
+def test_semantic_benchmark_scores_match_a_fresh_store_per_mode(monkeypatch):
+    # The copied stores score exactly like the old flow, which scanned and set up a store per mode.
+    runner = _load_runner()
+    copied = runner.run_semantic_benchmark(TASKS_PATH, warmup=0, iterations=1, embedder=_StubEmbedder())
+
+    def fresh_store(template, root, *, semantic, embedder=None, model=None):
+        spec = json.loads(TASKS_PATH.read_text(encoding="utf-8"))
+        demo = runner.build_demo_database(root.parent / f"{root.name}-demo.sqlite", seed=int(spec.get("seed", 7)))
+        svc, _ = runner._make_service(root, demo, semantic=semantic, embedder=embedder, model=model)
+        with svc.vectors.batched():
+            runner._apply_setup(svc, spec["setup"])
+        return svc
+
+    monkeypatch.setattr(runner, "_open_store_copy", fresh_store)
+    fresh = runner.run_semantic_benchmark(TASKS_PATH, warmup=0, iterations=1, embedder=_StubEmbedder())
+
+    def scores(result):
+        out = {}
+        for mode, m in result["modes"].items():
+            out[mode] = {
+                "tasks": [(t["id"], t["passed"], t.get("rank"), t["actual_top3"]) for t in m["tasks"]],
+                "answerable": [(t["phrase"], t["state"], t["top"]) for t in m.get("check_answerable", {}).get("tasks", [])],
+                **{k: m[k] for k in ("recall_at_3", "mrr", "recall_by_group", "negative_precision")},
+            }
+        return out
+
+    assert scores(copied) == scores(fresh)
+    assert copied["delta"]["gained"] == fresh["delta"]["gained"]
+
 def test_semantic_flag_reports_and_default_run_stays_lexical(monkeypatch, capsys):
     runner = _load_runner()
     monkeypatch.setattr(runner, "run_semantic_benchmark", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no extra")))

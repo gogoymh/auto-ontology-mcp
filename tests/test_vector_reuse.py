@@ -132,5 +132,7 @@ def test_benchmark_hybrid_embeds_each_synced_text_once(tmp_path):
 
     synced = [t for _, texts in sync_calls for t in texts]
     assert synced and len(synced) == len(set(synced)), "a text was embedded twice by vector sync"
-    assert [phase for phase, _ in sync_calls].count("setup") == 1
+    # The setup runs once in a lexical template store (AOM-128), so the hybrid copy embeds its
+    # concepts on the first search instead of in a deferred setup batch.
+    assert [phase for phase, _ in sync_calls].count("setup") == 0
     assert len(sync_calls) <= 4, [len(t) for _, t in sync_calls]
