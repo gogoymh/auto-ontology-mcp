@@ -268,3 +268,29 @@ def test_action_runtime_script_rejects_node20(tmp_path):
     assert "actions/checkout@v4 runs on node20" in bad.stderr
     missing = _check_runtimes(tmp_path, env, ["nobody/gone@v1"])
     assert missing.returncode != 0 and "gh api failed" in missing.stderr
+
+
+RUNTIME_EVIDENCE = REPO / "scripts" / "ci_runtime_evidence.sh"
+
+
+def _runtime_evidence(tmp_path: Path, lines: list[str], conclusion: str, expect: str) -> int:
+    log = tmp_path / "lint.log"
+    stamp = "lint\tCheck action runtimes\t2026-12-01T00:00:00.0000000Z "
+    log.write_text("".join(f"{stamp}check_action_runtimes: {line}\r\n" for line in lines), encoding="utf-8")
+    args = ["--log", str(log), "--conclusion", conclusion, "--expect", expect]
+    return subprocess.run(["bash", str(RUNTIME_EVIDENCE), *args], capture_output=True, text=True).returncode
+
+
+def test_runtime_evidence_judges_lint_job_logs(tmp_path):
+    """ci_runtime_evidence.sh passes an all-node24 lint job and a node20 failure, rejects anything else."""
+    ok = ["actions/checkout@v7 runs on node24", "astral-sh/setup-uv@v10.4.0 runs on node24"]
+    v4 = [*ok, "actions/checkout@v4 runs on node20", "FAIL - move the actions above to a node24 release"]
+    no_token = ["actions/checkout@v7 has no action.yml (gh api failed; is GH_TOKEN set?)"]
+    assert _runtime_evidence(tmp_path, ok, "success", "pass") == 0
+    assert _runtime_evidence(tmp_path, v4, "failure", "node20") == 0
+    assert _runtime_evidence(tmp_path, ok, "failure", "pass") != 0
+    assert _runtime_evidence(tmp_path, v4, "success", "pass") != 0
+    assert _runtime_evidence(tmp_path, ok, "failure", "node20") != 0
+    assert _runtime_evidence(tmp_path, [*no_token, "FAIL - move"], "failure", "node20") != 0
+    assert _runtime_evidence(tmp_path, [], "success", "pass") != 0
+    assert os.access(RUNTIME_EVIDENCE, os.X_OK), "ci_runtime_evidence.sh must stay executable"
