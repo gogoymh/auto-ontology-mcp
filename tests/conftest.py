@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import sqlite3
 import sys
@@ -9,9 +10,10 @@ from pathlib import Path
 
 import pytest
 
+from auto_ontology_mcp import semantic
 from auto_ontology_mcp.config import Settings
 from auto_ontology_mcp.demo import build_demo_database
-from auto_ontology_mcp.semantic import FastEmbedder, resolve_model_name, semantic_dependencies_available
+from auto_ontology_mcp.semantic import FastEmbedder, resolve_model_name
 from auto_ontology_mcp.service import OntologyService
 
 TESTS_DIR = str(Path(__file__).resolve().parent)
@@ -156,16 +158,45 @@ def _session_embedder() -> FastEmbedder:
     return FastEmbedder(resolve_model_name(cfg.embedding_model), cache_dir=cfg.embedding_cache_dir)
 
 
-def pytest_collection_finish(session) -> None:
-    # CI downloads the model on every run (a cache step cost more than it saved, AOM-65); start the
-    # download now so it overlaps the tests that run before the first semantic_model user.
-    if any("semantic_model" in getattr(item, "fixturenames", ()) for item in session.items) and semantic_dependencies_available():
+MODEL_FIXTURE_USER = re.compile(r"def \w+\([^)]*\bsemantic_model\b")
+
+
+def _model_test_file(config) -> str | None:
+    """The first command-line argument naming a test file that takes the semantic_model fixture."""
+    for arg in config.args:
+        path = config.invocation_params.dir / arg.split("::", 1)[0]
+        if path.suffix == ".py" and path.is_file() and MODEL_FIXTURE_USER.search(path.read_text(encoding="utf-8")):
+            return arg
+    return None
+
+
+def _prefetch_semantic_model(why: str) -> None:
+    # CI downloads the model on every run (a cache step cost more than it saved, AOM-65); the
+    # background download overlaps the tests that run before the first semantic_model user.
+    if semantic.semantic_dependencies_available():
+        log.info("prefetching the semantic model: %s", why)
         _session_embedder().prefetch()
+
+
+def pytest_sessionstart(session) -> None:
+    # Nothing is collected yet, so go by the arguments: a named model test file (the CI semantic
+    # step) starts the download before collection (AOM-126).
+    named = _model_test_file(session.config)
+    if named:
+        _prefetch_semantic_model(f"{named} is on the command line")
+
+
+def pytest_collection_finish(session) -> None:
+    # A folder run only knows it needs the model once the items are collected. CI downloads the
+    # model on every run (a cache step cost more than it saved, AOM-65); prefetch() returns the
+    # running download when session start already began it.
+    if any("semantic_model" in getattr(item, "fixturenames", ()) for item in session.items):
+        _prefetch_semantic_model("a collected test uses semantic_model")
 
 
 @pytest.fixture(scope="session")
 def semantic_model():
     """Load the configured fastembed model once per session and share it via _MODEL_CACHE."""
-    if not semantic_dependencies_available():
+    if not semantic.semantic_dependencies_available():
         skip_unless_required("semantic extra not installed", REQUIRE_SEMANTIC_ENV)
     return _session_embedder()._model()
