@@ -3,14 +3,18 @@
 Usage:
   uv run python scripts/ci_semantic_timing.py --sha <commit> [--event push|pull_request]
       [--require-miss-and-hit] [--require-success] [--require-durations] [--max-call-seconds N]
+      [--baseline-sha <commit>]
 
 Every attempt of every ci run for the commit is listed with the "Run semantic tests" step
 duration and the "Cache fastembed model" / "Post Cache fastembed model" step durations, plus
 separate averages for successful cache misses and hits. Needs an authenticated gh.
 With --require-durations the run log's pytest "slowest durations" table (ci runs the semantic
 step with --durations=0) is split into model preparation (setup phases, where the session model
-fixture loads fastembed) and test execution (call phases). --max-call-seconds N (implies
---require-durations) fails when any successful run's summed call phases exceed N seconds.
+fixture loads fastembed) and test execution (call phases). Runner speed swings a single run by
+several seconds (9.5s to 17.1s for one commit), so the call gates use the median of the successful
+runs (rerun with `gh run rerun` for more samples): --max-call-seconds N fails when the median summed
+call phases exceed N seconds, and --baseline-sha fails unless the median is below the median of the
+same runs for the baseline commit. Both imply --require-durations.
 Exit 1 when a --require-* or --max-call-seconds condition does not hold.
 """
 
@@ -134,6 +138,12 @@ def attempts(sha: str, event: str | None, durations: bool = False) -> list[dict[
     return rows
 
 
+def median_call_seconds(rows: list[dict[str, Any]]) -> float | None:
+    """Median summed pytest call phases of the rows that have a durations table."""
+    calls = [r["durations"]["call_seconds"] for r in rows if r.get("durations")]
+    return round(statistics.median(calls), 2) if calls else None
+
+
 def summarize(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Aggregate semantic and cache step durations separately for successful cache misses and hits."""
     ok = [
@@ -224,11 +234,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--require-success", action="store_true")
     ap.add_argument("--require-durations", action="store_true")
     ap.add_argument("--max-call-seconds", type=float)
+    ap.add_argument("--baseline-sha")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(message)s")
 
-    if a.max_call_seconds is not None:
+    if a.max_call_seconds is not None or a.baseline_sha:
         a.require_durations = True
     rows = attempts(a.sha, a.event, durations=a.require_durations)
     for line in format_report(rows):
@@ -243,12 +254,23 @@ def main(argv: list[str] | None = None) -> int:
     if a.require_durations and not any(r.get("durations") for r in ok):
         log.error("no successful ci run with a pytest slowest durations table")
         return 1
-    if a.max_call_seconds is not None:
-        calls = [r["durations"]["call_seconds"] for r in ok if r.get("durations")]
-        slow = [c for c in calls if c > a.max_call_seconds]
-        log.info("test call seconds %s, budget %.2fs", calls, a.max_call_seconds)
-        if slow:
-            log.error("test call over budget: %s > %.2fs", slow, a.max_call_seconds)
+    median = median_call_seconds(ok)
+    if a.max_call_seconds is not None or a.baseline_sha:
+        log.info("median test call %ss over %d successful runs", median, len(ok))
+    if a.max_call_seconds is not None and (median is None or median > a.max_call_seconds):
+        log.error("median test call over budget: %ss > %.2fs", median, a.max_call_seconds)
+        return 1
+    if a.baseline_sha:
+        base_rows = attempts(a.baseline_sha, a.event, durations=True)
+        for line in format_report(base_rows):
+            log.info("baseline %s", line)
+        base = median_call_seconds([r for r in base_rows if r["conclusion"] == "success" and r["semantic_step"] == "success"])
+        if base is None:
+            log.error("no successful baseline ci run with a pytest slowest durations table")
+            return 1
+        log.info("median test call %ss vs baseline %ss (%+.2fs)", median, base, median - base)
+        if median is None or median >= base:
+            log.error("median test call is not below the baseline")
             return 1
     if a.require_miss_and_hit:
         miss = [r for r in ok if r["cache"] == "miss"]

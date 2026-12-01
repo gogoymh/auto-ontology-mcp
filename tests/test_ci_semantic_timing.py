@@ -211,15 +211,46 @@ def test_durations_flag_reports_and_requires_the_table(monkeypatch, caplog):
     assert timing.main(["--sha", "abc", "--require-durations"]) == 1
 
 
-def test_max_call_seconds_fails_when_a_successful_run_is_over_budget(monkeypatch, caplog):
-    runs = [{"id": 400, "event": "pull_request", "run_attempt": 1}]
+def _durations_log(call: float) -> str:
+    return DURATIONS_LOG.replace("19.52s call", f"{call - 0.4:.2f}s call")
+
+
+def test_max_call_seconds_gates_the_median_of_successful_runs(monkeypatch, caplog):
+    runs = [{"id": 400, "event": "pull_request", "run_attempt": 3}]
     job = {"jobs": [{"conclusion": "success", "steps": [_step("Run semantic tests", 0, 29)]}]}
-    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt={(400, 1): job}, logs_by_attempt={(400, 1): DURATIONS_LOG})
+    jobs = {(400, n): job for n in (1, 2, 3)}
+    logs = {(400, 1): _durations_log(9.5), (400, 2): _durations_log(17.1), (400, 3): _durations_log(16.0)}
+    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt=jobs, logs_by_attempt=logs)
 
     with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
         assert timing.main(["--sha", "abc", "--max-call-seconds", "12"]) == 1
-    assert "test call over budget: [19.92] > 12.00s" in caplog.messages
-    assert timing.main(["--sha", "abc", "--max-call-seconds", "20"]) == 0
+    assert "median test call over budget: 16.0s > 12.00s" in caplog.messages
+    assert timing.main(["--sha", "abc", "--max-call-seconds", "16"]) == 0
 
-    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt={(400, 1): job}, logs_by_attempt={(400, 1): ""})
+    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt=jobs, logs_by_attempt={k: "" for k in logs})
     assert timing.main(["--sha", "abc", "--max-call-seconds", "20"]) == 1
+
+
+def test_max_call_and_baseline_sha_compare_medians(monkeypatch, caplog):
+    job = {"jobs": [{"conclusion": "success", "steps": [_step("Run semantic tests", 0, 29)]}]}
+    by_sha = {
+        "new": ([{"id": 500, "event": "pull_request", "run_attempt": 2}], {(500, 1): _durations_log(15.0), (500, 2): _durations_log(17.0)}),
+        "old": ([{"id": 600, "event": "pull_request", "run_attempt": 1}], {(600, 1): _durations_log(24.4)}),
+    }
+
+    def fake_gh(*args: str) -> str:
+        if args[:2] == ("repo", "view"):
+            return "owner/repo\n"
+        if args[0] == "api" and "head_sha=" in args[1]:
+            sha = args[1].split("head_sha=")[1].split("&")[0]
+            return json.dumps({"workflow_runs": by_sha[sha][0]})
+        if args[0] == "api":
+            return json.dumps(job)
+        run, attempt = int(args[2]), int(args[4])
+        return next(logs[(run, attempt)] for _, logs in by_sha.values() if (run, attempt) in logs)
+
+    monkeypatch.setattr(timing, "gh", fake_gh)
+    with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
+        assert timing.main(["--sha", "new", "--baseline-sha", "old"]) == 0
+    assert "median test call 16.0s vs baseline 24.4s (-8.40s)" in caplog.messages
+    assert timing.main(["--sha", "old", "--baseline-sha", "new"]) == 1
