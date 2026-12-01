@@ -28,6 +28,10 @@ between runs, so the CLI test embeds only changed texts) is reported per run wit
 and its restore and save time, read from the log's timestamps because the jobs API rounds a step to
 whole seconds. --add-cache-steps adds each run's cache step time to the gated phase seconds, so a
 cache passes only when the tests got faster by more than its own steps cost.
+--max-hit-embedded N (AOM-130) checks the "semantic-timing kept" lines a test prints when its search
+index keeps document vectors in a file of the cache folder: every successful run whose vector cache
+restored its exact key must have such lines, none embedding more than N documents. Implies
+--require-durations.
 Exit 1 when a --require-* or --max-call-seconds condition does not hold.
 """
 
@@ -150,6 +154,35 @@ def log_step_seconds(log_text: str, name: str) -> float | None:
     return None if start is None or end is None else round((end - start).total_seconds(), 2)
 
 
+def exact_cache_hit(log_text: str, key: str) -> bool:
+    """True when actions/cache restored the primary key itself (not a restore key) for ``key``."""
+    return any("Cache hit for:" in line and key in line for line in log_text.splitlines())
+
+
+def step_kept_vectors(log_text: str, name: str = SEMANTIC_STEP) -> list[dict[str, Any]]:
+    """The "semantic-timing kept" lines printed by step ``name``: the main pytest step's unit tests
+    print such lines too, from a hash embedder, and must not count."""
+    lines = [line for line in log_text.splitlines() if (m := LOG_LINE.match(line)) and m.group(2) == name]
+    return [t for t in model_timing("\n".join(lines)) if t["kind"] == "kept"]
+
+
+def hit_embedded_errors(rows: list[dict[str, Any]], max_embedded: int) -> list[str]:
+    """Why the successful exact-hit runs fail the --max-hit-embedded gate (empty when they pass)."""
+    hits = [r for r in rows if r.get("vector_cache_exact")]
+    if not hits:
+        return ["no successful run restored the exact vector cache key"]
+    errors = []
+    for r in hits:
+        kept = r.get("kept_vectors") or []
+        if not kept:
+            errors.append(f"run {r['run']} attempt {r['attempt']}: no kept vectors line in the log")
+        for t in kept:
+            n = int(t["values"].get("embedded", 0))
+            if n > max_embedded:
+                errors.append(f"run {r['run']} attempt {r['attempt']}: {t['test']} embedded {n} documents (> {max_embedded})")
+    return errors
+
+
 def cache_status(log_text: str, key: str = CACHE_KEY) -> str:
     """hit when the log restored a cache whose key holds ``key`` (also through a restore key), else miss."""
     for line in log_text.splitlines():
@@ -192,6 +225,8 @@ def attempts(sha: str, event: str | None, durations: bool = False) -> list[dict[
             }
             if has_vectors:
                 row["vector_cache"] = cache_status(text, VECTOR_CACHE_KEY)
+                row["vector_cache_exact"] = exact_cache_hit(text, VECTOR_CACHE_KEY)
+                row["kept_vectors"] = step_kept_vectors(text)
                 for field, name in (("restore", VECTOR_CACHE_STEP), ("save", POST_VECTOR_CACHE_STEP)):
                     sec = log_step_seconds(text, name)
                     row[f"vector_cache_{field}_seconds"] = step_seconds(steps, name) if sec is None else sec
@@ -277,6 +312,7 @@ def format_report(rows: list[dict[str, Any]]) -> list[str]:
             lines.append(
                 f"run {r['run']} attempt {r['attempt']} vector cache {r['vector_cache']}: "
                 f"restore {r.get('vector_cache_restore_seconds') or 0.0}s, save {r.get('vector_cache_save_seconds') or 0.0}s"
+                + (" (exact key)" if r.get("vector_cache_exact") else "")
             )
         if "durations" in r:
             d = r["durations"]
@@ -290,7 +326,7 @@ def format_report(rows: list[dict[str, Any]]) -> list[str]:
                     f"teardown {d['teardown_seconds']}s"
                 )
         for t in r.get("model_timing") or ():
-            values = " ".join(f"{k}={v:g}s" if k not in ("calls", "texts", "threads") else f"{k}={v:g}"
+            values = " ".join(f"{k}={v:g}s" if k not in ("calls", "texts", "threads", "reused", "embedded") else f"{k}={v:g}"
                               for k, v in t["values"].items())
             lines.append(f"run {r['run']} attempt {r['attempt']} model timing: {t['kind']} in {t['phase']} {t['test']} {values}")
     summary = summarize(rows)
@@ -323,11 +359,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baseline-sha")
     ap.add_argument("--min-runs", type=int, default=0)
     ap.add_argument("--add-cache-steps", action="store_true")
+    ap.add_argument("--max-hit-embedded", type=int)
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(message)s")
 
-    if a.max_call_seconds is not None or a.baseline_sha:
+    if a.max_call_seconds is not None or a.baseline_sha or a.max_hit_embedded is not None:
         a.require_durations = True
     rows = attempts(a.sha, a.event, durations=a.require_durations)
     for line in format_report(rows):
@@ -370,6 +407,13 @@ def main(argv: list[str] | None = None) -> int:
         if median is None or median >= base:
             log.error("median %s is not below the baseline", what)
             return 1
+    if a.max_hit_embedded is not None:
+        errors = hit_embedded_errors(ok, a.max_hit_embedded)
+        for e in errors:
+            log.error("%s", e)
+        if errors:
+            return 1
+        log.info("kept vectors: every exact vector cache hit embedded at most %d documents", a.max_hit_embedded)
     if a.require_miss_and_hit:
         miss = [r for r in ok if r["cache"] == "miss"]
         hit = [r for r in ok if r["cache"] == "hit"]

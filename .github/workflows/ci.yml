@@ -61,12 +61,16 @@ jobs:
       # content hash) are restored from the last run instead, so only texts that changed are embedded:
       # the step's tests take a median 6.8s instead of 8.9s and the restore 0.9s (AOM-129, 6 runs each).
       # A new uv.lock (another fastembed or onnxruntime) starts over.
+      # The second model test keeps its search index's 105 document vectors in another file of the
+      # same folder (AOM-130); the test files that define those documents are part of the key, so an
+      # edit restores the last files and saves anew. Setup, call and cache steps: median 6.5s instead
+      # of 7.7s, and an exact hit embeds none of those documents (AOM-130, 6 runs each).
       # The model itself is downloaded every run: caching its files cost more than it saved (AOM-65).
       - name: Cache semantic benchmark vectors
         uses: actions/cache@v6
         with:
           path: .cache/semantic-vectors
-          key: semantic-vectors-${{ runner.os }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('benchmarks/tasks.json', 'src/auto_ontology_mcp/demo*.py') }}
+          key: semantic-vectors-${{ runner.os }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('benchmarks/tasks.json', 'src/auto_ontology_mcp/demo*.py', 'tests/conftest.py', 'tests/test_benchmark_semantic_model.py') }}
           restore-keys: semantic-vectors-${{ runner.os }}-${{ hashFiles('uv.lock') }}-
       - name: Run semantic tests
         run: uv run pytest -q --durations=0 --durations-min=0 tests/test_semantic_search.py tests/test_benchmark_semantic_model.py

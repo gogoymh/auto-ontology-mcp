@@ -236,6 +236,16 @@ def pytest_runtest_setup(item):
 
 
 @pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    # A fixture that saves kept vectors on teardown reports them under its test (AOM-130).
+    SEMANTIC_TIMING.where = ("teardown", item.nodeid)
+    try:
+        return (yield)
+    finally:
+        SEMANTIC_TIMING.where = ("session", "-")
+
+
+@pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item):
     SEMANTIC_TIMING.where = ("call", item.nodeid)
     # For a call that loads the model or embeds for half a second or more, process CPU time (every
