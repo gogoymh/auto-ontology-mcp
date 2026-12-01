@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -30,8 +31,7 @@ def _load_runner():
     return module
 
 
-@pytest.fixture(autouse=True)
-def _share_session_model(semantic_model, monkeypatch):
+def _forbid_reload(monkeypatch) -> None:
     import fastembed
 
     monkeypatch.setattr(
@@ -39,13 +39,39 @@ def _share_session_model(semantic_model, monkeypatch):
         "__init__",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("TextEmbedding reloaded instead of reusing session model")),
     )
+
+
+@pytest.fixture()
+def _share_session_model(semantic_model, monkeypatch):
+    _forbid_reload(monkeypatch)
     return semantic_model
 
 
-def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, capsys, monkeypatch, semantic_model):
+@pytest.fixture()
+def session_embedder() -> FastEmbedder:
+    """The session's model wrapper, not loaded yet: the first embed loads it (or reuses the cache)."""
+    require_semantic_extra()
+    cfg = Settings.from_env()
+    return FastEmbedder(resolve_model_name(cfg.embedding_model), cache_dir=cfg.embedding_cache_dir)
+
+
+def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, capsys, monkeypatch, session_embedder):
+    # The CLI scores the model-free lexical mode first, so the model is not loaded in setup: the
+    # download started at session start finishes while the lexical mode runs, and the hybrid mode
+    # loads the model on first use into the session cache that semantic_model then returns (AOM-127).
     # Only the semantic_search block is asserted here, so the CLI skips the lexical core suite
     # (tests/test_benchmark.py runs it) and the Korean check_answerable phrases
     # (tests/test_benchmark_answerable.py scores them): both cost model time without checking anything.
+    import fastembed
+
+    real_init, loads = fastembed.TextEmbedding.__init__, []
+
+    def counting_init(self, *args, **kwargs):
+        if threading.current_thread() is threading.main_thread():  # not the background download
+            loads.append(kwargs.get("model_name"))
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(fastembed.TextEmbedding, "__init__", counting_init)
     out_file = tmp_path / "semantic.json"
     runner = _load_runner()
     monkeypatch.setattr(runner, "run_benchmark", lambda *a, **k: {"skipped": "lexical suite"})
@@ -60,8 +86,10 @@ def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, caps
     captured = capsys.readouterr()
     assert rc == 0, captured.err
 
-    cfg = Settings.from_env()
-    assert FastEmbedder(resolve_model_name(cfg.embedding_model), cache_dir=cfg.embedding_cache_dir)._model() is semantic_model
+    # The CLI loaded the model at most once (none when an earlier test did), into the session cache.
+    assert len(loads) <= 1, loads
+    _forbid_reload(monkeypatch)
+    assert session_embedder._model() is not None
 
     sem = json.loads(out_file.read_text(encoding="utf-8"))["semantic_search"]
     lex, hyb = sem["modes"]["lexical"], sem["modes"]["hybrid"]
@@ -72,7 +100,8 @@ def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, caps
     assert hyb["latency_ms"]["p50"] > 0 and lex["latency_ms"]["p50"] > 0 and sem["delta"]["p50_ratio"] > 0
 
 
-def test_default_model_saves_missed_korean_compound_from_the_translated_search(modeled, semantic_model):
+def test_default_model_saves_missed_korean_compound_from_the_translated_search(modeled, _share_session_model):
+    semantic_model = _share_session_model
     # MiniLM puts "주문 상태" at 0.31 from "Order Status": the hybrid search misses it, the
     # translated search offers the update_term call, and after it the phrase finds the column.
     assert modeled.vectors.min_similarity == 0.50

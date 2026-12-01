@@ -1,9 +1,10 @@
-"""Run the real-model semantic CLI benchmark test locally and fail when its call phase is too slow.
+"""Run the real-model semantic CLI benchmark test locally and fail when it is too slow.
 
 Usage:
-  uv run --extra semantic python scripts/semantic_call_budget.py [--max-call-seconds 6]
+  uv run --extra semantic python scripts/semantic_call_budget.py [--max-seconds 7]
 
-The model is loaded by the session fixture (setup phase), so only the call phase is budgeted.
+The test loads the model on first use inside its call (AOM-127; before, the session fixture loaded
+it in setup), so setup plus call is budgeted.
 Durations are parsed with ci_semantic_timing.pytest_durations, the same parser CI timing uses.
 """
 
@@ -26,7 +27,7 @@ log = logging.getLogger("semantic_call_budget")
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--max-call-seconds", type=float, default=6.0)
+    parser.add_argument("--max-seconds", "--max-call-seconds", dest="max_seconds", type=float, default=7.0)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     env = {**os.environ, "AO_REQUIRE_SEMANTIC": "1"}
@@ -42,8 +43,9 @@ def main(argv: list[str] | None = None) -> int:
         print(out[-3000:])
         log.error("no pytest durations table in output")
         return 1
-    log.info("setup=%.2fs call=%.2fs budget=%.2fs", d["setup_seconds"], d["call_seconds"], args.max_call_seconds)
-    return 0 if d["call_seconds"] <= args.max_call_seconds else 1
+    log.info("setup=%.2fs call=%.2fs total=%.2fs budget=%.2fs", d["setup_seconds"], d["call_seconds"],
+             d["total_seconds"], args.max_seconds)
+    return 0 if d["total_seconds"] <= args.max_seconds else 1
 
 
 if __name__ == "__main__":

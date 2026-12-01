@@ -238,15 +238,18 @@ def pytest_runtest_setup(item):
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item):
     SEMANTIC_TIMING.where = ("call", item.nodeid)
-    # For model tests, process CPU time (every thread) against wall time and the threads alive at
-    # the start tell a slow call that computes from one that waits or competes with a thread.
-    model_test = "semantic_model" in getattr(item, "fixturenames", ())
+    # For a call that loads the model or embeds for half a second or more, process CPU time (every
+    # thread) against wall time and the threads alive at the start tell a call that computes from
+    # one that waits or competes with a thread.
     threads = sorted(t.name for t in threading.enumerate() if t is not threading.current_thread())
+    first_event = len(SEMANTIC_TIMING.events)
     wall, cpu = time.perf_counter(), time.process_time()
     try:
         return (yield)
     finally:
-        if model_test:
+        mine = SEMANTIC_TIMING.events[first_event:]
+        loaded = any(kind == "model_load" and "onnx_session" in data for kind, _, _, data in mine)
+        if loaded or sum(data["seconds"] for kind, _, _, data in mine if kind == "embed") >= 0.5:
             log.info("call of %s: wall %.2fs cpu %.2fs threads %s", item.nodeid, time.perf_counter() - wall,
                      time.process_time() - cpu, threads)
             SEMANTIC_TIMING.events.append(("call", "call", item.nodeid, {

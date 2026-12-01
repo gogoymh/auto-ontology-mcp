@@ -29,6 +29,7 @@ class _Inner:
 
     def passage_embed(self, texts, **kwargs):
         for _ in texts:
+            time.sleep(0.26)  # two texts pass the 0.5s that makes the call worth a line
             yield [3.0, 4.0]
 
 
