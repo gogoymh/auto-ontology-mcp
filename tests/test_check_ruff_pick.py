@@ -222,3 +222,60 @@ def test_shared_version_mismatch_without_uvx_keeps_shared(repo):
     assert f"shared ruff 0.0.1 != uv.lock {version} and no uvx" in res.stderr
     assert f"check.sh: {ruff} check" in res.stderr
     assert _calls(repo["log"]) == "shared-ruff check\n"
+
+
+def _own_fake_ruff(merge: Path, version: str, log: Path) -> Path:
+    """The worktree's own .venv ruff that reports `version` and logs lint calls."""
+    venv_bin = merge / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    path = venv_bin / "ruff"
+    path.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = "--version" ]; then echo "ruff {version}"; exit 0; fi\n'
+        f'echo "own-ruff $*" >> "{log}"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def test_own_version_mismatch_uses_uvx(repo):
+    version = _locked_ruff()
+    _own_fake_ruff(repo["merge"], "0.0.1", repo["log"])
+    res = _check(repo["merge"], repo["env"])
+    assert res.returncode == 0, res.stderr
+    assert f"own ruff 0.0.1 != uv.lock {version}, using uvx" in res.stderr
+    assert f"check.sh: uvx ruff@{version} check" in res.stderr
+    assert _calls(repo["log"]) == f"uvx ruff@{version} check\n"
+
+
+def test_own_version_mismatch_falls_to_matching_shared(repo):
+    version = _locked_ruff()
+    _own_fake_ruff(repo["merge"], "0.0.1", repo["log"])
+    shared = _shared_fake_ruff(repo["main"], version, repo["log"])
+    res = _check(repo["merge"], repo["env"])
+    assert res.returncode == 0, res.stderr
+    assert f"own ruff 0.0.1 != uv.lock {version}" in res.stderr
+    assert f"check.sh: {shared} check" in res.stderr
+    assert _calls(repo["log"]) == "shared-ruff check\n"
+
+
+def test_own_version_mismatch_without_uvx_keeps_own(repo):
+    (repo["log"].parent / "bin" / "uvx").unlink()
+    version = _locked_ruff()
+    _own_fake_ruff(repo["merge"], "0.0.1", repo["log"])
+    res = _check(repo["merge"], repo["env"])
+    assert res.returncode == 0, res.stderr
+    assert f"own ruff 0.0.1 != uv.lock {version} and no uvx" in res.stderr
+    assert "check.sh: .venv/bin/ruff check" in res.stderr
+    assert _calls(repo["log"]) == "own-ruff check\n"
+
+
+def test_own_version_match_uses_own(repo):
+    _own_fake_ruff(repo["merge"], _locked_ruff(), repo["log"])
+    _shared_fake_ruff(repo["main"], _locked_ruff(), repo["log"])
+    res = _check(repo["merge"], repo["env"])
+    assert res.returncode == 0, res.stderr
+    assert "check.sh: .venv/bin/ruff check" in res.stderr
+    assert "!=" not in res.stderr
+    assert _calls(repo["log"]) == "own-ruff check\n"
