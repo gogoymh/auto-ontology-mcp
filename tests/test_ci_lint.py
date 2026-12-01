@@ -149,3 +149,26 @@ def test_evidence_script_judges_lint_job_logs(tmp_path):
     assert _evidence(tmp_path, line, "", "failure", "pass") != 0
     assert _evidence(tmp_path, line, f541, "success", "pass") != 0
     assert _evidence(tmp_path, line, "", "failure", "F541") != 0
+
+
+def test_evidence_rejects_node20_warning(tmp_path):
+    """A passing lint job that GitHub annotates with the Node.js 20 deprecation is not clean."""
+    locked = re.search(r'^name = "ruff"\nversion = "([^"]+)"', (REPO / "uv.lock").read_text(), re.M).group(1)
+    line = f"check.sh: uvx ruff@{locked} check --output-format=github"
+    node20 = (
+        "Node.js 20 actions are deprecated: Node.js 20 actions are deprecated. The following actions are "
+        "running on Node.js 20 and may not work as expected: actions/checkout@v4, astral-sh/setup-uv@v6.\n"
+    )
+    assert _evidence(tmp_path, line, "", "success", "pass") == 0
+    assert _evidence(tmp_path, line, node20, "success", "pass") != 0
+
+
+def test_node24_action_pins():
+    """ci.yml and release.yml use the Node 24 majors of checkout and setup-uv, nothing older."""
+    for name in ("ci.yml", "release.yml"):
+        text = (REPO / ".github" / "workflows" / name).read_text(encoding="utf-8")
+        uses = set(re.findall(r"uses:\s*(\S+)", text))
+        assert "actions/checkout@v7" in uses, name
+        assert "astral-sh/setup-uv@v10.4.0" in uses, name
+        old = {u for u in uses if re.fullmatch(r"actions/checkout@v[1-6]|astral-sh/setup-uv@v[1-6](\..*)?", u)}
+        assert not old, (name, old)

@@ -2,7 +2,7 @@
 # Check what the GitHub "lint" job (ci.yml) really did on a pull request:
 #   - its log has 'check.sh: uvx ruff@<uv.lock version> check --output-format=github'
 #     (a fresh runner has no .venv, so check.sh must take the uvx path), and
-#   - it passed (--expect pass), or it failed with a <CODE> annotation (--expect F541).
+#   - it passed (--expect pass) with no ruff or 'Node.js 20' annotation, or it failed with a <CODE> annotation (--expect F541).
 #
 #   scripts/ci_lint_evidence.sh --branch AOM-114 --expect pass
 #   scripts/ci_lint_evidence.sh --run 123456 --expect F541
@@ -59,6 +59,10 @@ if [ "$expect" = pass ]; then
   [ "$conclusion" = success ] || { echo "ci_lint_evidence: lint job $conclusion, expected success" >&2; exit 1; }
   if [ -n "$notes" ] && grep -qi 'ruff (' "$notes"; then
     echo "ci_lint_evidence: passing lint job carries ruff annotations" >&2; cat "$notes" >&2; exit 1
+  fi
+  # An action built for Node 20 makes GitHub annotate the job "Node.js 20 ... deprecated".
+  if [ -n "$notes" ] && grep -qF 'Node.js 20' "$notes"; then
+    echo "ci_lint_evidence: lint job still warns about Node.js 20 actions" >&2; grep -F 'Node.js 20' "$notes" >&2; exit 1
   fi
 else
   [ "$conclusion" = failure ] || { echo "ci_lint_evidence: lint job $conclusion, expected failure" >&2; exit 1; }
