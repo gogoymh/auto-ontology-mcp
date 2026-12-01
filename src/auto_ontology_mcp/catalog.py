@@ -185,6 +185,14 @@ def _profiling_warning(table: str, exc: BaseException, pii: bool) -> str:
     return f"{PROFILING}{table}{PROFILING_FAILED}{f'{error_kind(exc)}: [pii]' if pii else short_error(exc)}"
 
 
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _ascii_fold(name: Any) -> str:
+    """Fold a name as SQLite compares identifiers: ASCII letters only."""
+    return str(name).translate(_ASCII_LOWER)
+
+
 def _qualified_label(c: dict[str, Any]) -> str:
     return f"{c['schema_name']}.{c['table_name']}" if c.get("schema_name") else c["table_name"]
 
@@ -314,6 +322,8 @@ class Scanner:
                 comment = None
             # Store names as the database spells them (Oracle: CUSTOMERS, not customers).
             cols = [{**c, "name": native(c["name"])} for c in cols]
+            if backend == "sqlite":
+                self._sqlite_storage_types(engine, schema, name, cols)
             fks = [
                 {
                     **fk,
@@ -407,7 +417,7 @@ class Scanner:
         table_ids = self._upsert_catalog(
             ds, extracted, tables, unread=unread, unlisted=unlisted, login_schema=login_schema
         )
-        self._sync_declared_fks(ds, extracted, table_ids, warnings)
+        self._sync_declared_fks(ds, extracted, table_ids, warnings, backend=backend)
         self._trace_views(ds, extracted, table_ids, backend, outside)
         # Tags go on before anything is sampled, so a column named PII is never read, nor a view
         # column that hands one out.
@@ -666,23 +676,83 @@ class Scanner:
             for c in self.store.columns_for_datasource(ds["id"])
         }
 
+    def _sqlite_storage_types(self, engine: sa.Engine, schema: Any, table: Any, cols: list[dict[str, Any]]) -> None:
+        """Columns declared without a type reflect as NullType ('NULL'): give them the storage
+        class typeof() reports for the first non-null value among the sampled rows."""
+        untyped = [c for c in cols if isinstance(c.get("type"), sa.types.NullType)]
+        if not untyped:
+            return
+        source = qualified_name(schema, table)
+        picks = ", ".join(
+            f"(SELECT typeof({quote_ident(c['name'])}) FROM (SELECT {quote_ident(c['name'])} FROM {source} "
+            f"LIMIT {int(self.sample_rows)}) WHERE {quote_ident(c['name'])} IS NOT NULL LIMIT 1)"
+            for c in untyped
+        )
+        try:
+            with engine.connect() as conn:
+                row = conn.exec_driver_sql(f"SELECT {picks}").fetchone()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not sample the storage types of untyped columns in %s: %s", table, error_kind(exc))
+            return
+        for col, kind in zip(untyped, row or ()):
+            if kind and kind != "null":
+                col["type"] = kind.upper()
+                logger.info("Untyped column %s.%s stored as %s, from a sampled value", table, col["name"], col["type"])
+
     def _sync_declared_fks(
-        self, ds: dict[str, Any], extracted: list[dict[str, Any]], table_ids: dict[tuple[str, str], str], warnings: list[str]
+        self,
+        ds: dict[str, Any],
+        extracted: list[dict[str, Any]],
+        table_ids: dict[tuple[str, str], str],
+        warnings: list[str],
+        *,
+        backend: str | None = None,
     ) -> None:
         index = self._column_index(ds)
+        sqlite = (backend or ds.get("dialect")) == "sqlite"
+        # SQLite matches table and column names folding ASCII letters only (Ü and ü stay two
+        # names), and REFERENCES parent without a column list means the parent's primary key.
+        folded: dict[tuple[str, str], dict[str, Any]] = {}
+        if sqlite:
+            for (schema, table, col), c in index.items():
+                entry = folded.setdefault((schema, _ascii_fold(table)), {"name": table, "cols": {}, "pk": c.get("table_pk")})
+                entry["cols"].setdefault(_ascii_fold(col), col)
         with self.store.tx() as con:
             for t in extracted:
                 for fk in t["fks"]:
                     target_schema = fk.get("referred_schema") or t["schema"]
-                    if ds.get("dialect") == "sqlite" or not t["schema"]:
+                    if sqlite or not t["schema"]:
                         target_schema = fk.get("referred_schema") or ""
-                    pairs = zip(fk.get("constrained_columns") or [], fk.get("referred_columns") or [])
-                    for src, dst in pairs:
+                    target = fk.get("referred_table")
+                    constrained = list(fk.get("constrained_columns") or [])
+                    referred = list(fk.get("referred_columns") or [])
+                    if sqlite:
+                        own = folded.get((t["schema"], _ascii_fold(t["name"])))
+                        if own:
+                            constrained = [own["cols"].get(_ascii_fold(c), c) for c in constrained]
+                        parent = folded.get((target_schema, _ascii_fold(target or "")))
+                        if parent:
+                            if parent["name"] != target:
+                                logger.info("Declared FK %s → %s matched catalog table %s", t["name"], target, parent["name"])
+                            target = parent["name"]
+                            referred = [parent["cols"].get(_ascii_fold(c), c) for c in referred]
+                            if not referred:
+                                pk = parent["pk"]
+                                referred = list(json.loads(pk) if isinstance(pk, str) else pk or [])
+                                logger.info("Declared FK %s.%s → %s names no columns: using its primary key %s",
+                                            t["name"], constrained, target, referred)
+                    if constrained and not referred:
+                        warnings.append(
+                            f"Declared FK {t['name']}.{', '.join(map(str, constrained))} → {target} names no referred columns "
+                            "and its primary key is unknown"
+                        )
+                        continue
+                    for src, dst in zip(constrained, referred):
                         s = index.get((t["schema"], t["name"], src))
-                        d = index.get((target_schema, fk.get("referred_table"), dst))
+                        d = index.get((target_schema, target, dst))
                         if not s or not d:
                             warnings.append(
-                                f"Declared FK {t['name']}.{src} → {fk.get('referred_table')}.{dst} points outside the scanned tables"
+                                f"Declared FK {t['name']}.{src} → {target}.{dst} points outside the scanned tables"
                             )
                             continue
                         row = con.execute(
