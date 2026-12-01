@@ -123,3 +123,29 @@ def test_pre_commit_hook_blocks_f541(tmp_path):
 def test_pre_merge_commit_hook_runs_the_same_check():
     hook = (REPO / ".githooks" / "pre-merge-commit").read_text(encoding="utf-8")
     assert "pre-commit" in hook
+
+
+EVIDENCE = REPO / "scripts" / "ci_lint_evidence.sh"
+
+
+def _evidence(tmp_path, log_line: str, notes: str, conclusion: str, expect: str) -> int:
+    log, ann = tmp_path / "lint.log", tmp_path / "ann.txt"
+    log.write_text(f"lint\tRun scripts/check.sh\t2026-12-01T00:00:00Z {log_line}\n", encoding="utf-8")
+    ann.write_text(notes, encoding="utf-8")
+    args = ["--log", str(log), "--annotations", str(ann), "--conclusion", conclusion, "--expect", expect]
+    return subprocess.run(["bash", str(EVIDENCE), *args], capture_output=True, text=True).returncode
+
+
+def test_evidence_script_judges_lint_job_logs(tmp_path):
+    """ci_lint_evidence.sh reads a GitHub lint job: uvx ruff@<uv.lock> line, result, annotations."""
+    locked = re.search(r'^name = "ruff"\nversion = "([^"]+)"', (REPO / "uv.lock").read_text(), re.M).group(1)
+    line = f"check.sh: uvx ruff@{locked} check --output-format=github"
+    f541 = "ruff (F541): ci_lint_probe.py:1:7: F541 f-string without any placeholders\n"  # as GitHub shows it
+    assert os.access(EVIDENCE, os.X_OK)
+    assert _evidence(tmp_path, line, "", "success", "pass") == 0
+    assert _evidence(tmp_path, line, f541, "failure", "F541") == 0
+    assert _evidence(tmp_path, "check.sh: uv run ruff check --output-format=github", "", "success", "pass") != 0
+    assert _evidence(tmp_path, line.replace(locked, "0.0.1"), "", "success", "pass") != 0
+    assert _evidence(tmp_path, line, "", "failure", "pass") != 0
+    assert _evidence(tmp_path, line, f541, "success", "pass") != 0
+    assert _evidence(tmp_path, line, "", "failure", "F541") != 0
