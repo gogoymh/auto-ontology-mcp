@@ -18,6 +18,9 @@ same runs for the baseline commit. Both imply --require-durations. --phase setup
 to the summed setup phases (model preparation and the demo fixtures) instead of the call phases, and
 --phase total to setup plus call: once the demo fixtures got cheap (AOM-125) the model download they
 used to hide moved into the first model test's setup, so only the sum tracks the step time.
+With durations the "semantic model timing" lines conftest prints are reported per run too: the model
+download wait, model files, tokenizer and ONNX session of the load, and the embedding time, each
+with the test phase it ran in (AOM-127).
 --min-runs N fails unless at least N successful runs (with a durations table when durations are
 required) back the medians, so a probe PR cannot pass on a single lucky run.
 Exit 1 when a --require-* or --max-call-seconds condition does not hold.
@@ -77,6 +80,23 @@ def pytest_durations(log_text: str) -> dict[str, Any] | None:
         "slowest_setup_seconds": slowest_setup[0],
         "slowest_setup_test": slowest_setup[1],
     }
+
+
+TIMING_LINE = re.compile(r"semantic-timing (\S+) (\S+) (\S+) (.*)$")
+
+
+def model_timing(log_text: str) -> list[dict[str, Any]]:
+    """The "semantic model timing" lines tests/conftest.py prints (AOM-127): which test phase paid
+    for the model download wait, model files, tokenizer, ONNX session and embedding calls."""
+    out: list[dict[str, Any]] = []
+    for line in log_text.splitlines():
+        m = TIMING_LINE.search(line)
+        if not m:
+            continue
+        values = dict(kv.split("=", 1) for kv in m.group(4).split() if "=" in kv)
+        out.append({"kind": m.group(1), "phase": m.group(2), "test": m.group(3).rsplit("::", 1)[-1],
+                    "values": {k: float(v) for k, v in values.items()}})
+    return out
 
 
 def gh(*args: str) -> str:
@@ -139,6 +159,7 @@ def attempts(sha: str, event: str | None, durations: bool = False) -> list[dict[
             }
             if durations:
                 row["durations"] = pytest_durations(text)
+                row["model_timing"] = model_timing(text)
             rows.append(row)
     rows.sort(key=lambda r: (r["run"], r["attempt"]))
     return rows
@@ -214,6 +235,10 @@ def format_report(rows: list[dict[str, Any]]) -> list[str]:
                     f"{d['slowest_setup_test']}), test call {d['call_seconds']}s, "
                     f"teardown {d['teardown_seconds']}s"
                 )
+        for t in r.get("model_timing") or ():
+            values = " ".join(f"{k}={v:g}s" if k not in ("calls", "texts", "threads") else f"{k}={v:g}"
+                              for k, v in t["values"].items())
+            lines.append(f"run {r['run']} attempt {r['attempt']} model timing: {t['kind']} in {t['phase']} {t['test']} {values}")
     summary = summarize(rows)
     for kind in ("miss", "hit"):
         if kind in summary:

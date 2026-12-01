@@ -267,6 +267,14 @@ class Embedder(Protocol):
     def embed_query(self, text: str) -> list[float]: ...
 
 
+def _log_embed(texts: int, seconds: float) -> None:
+    # Debug only: the hybrid search embeds one query per call, an info line each would flood logs.
+    logger.debug(
+        "semantic embed of %d texts in %.3fs", texts, seconds,
+        extra={"semantic_timing": ("embed", {"texts": texts, "seconds": seconds})},
+    )
+
+
 class FastEmbedder:
     """Lazy wrapper around ``fastembed.TextEmbedding`` with process-wide model caching."""
 
@@ -310,11 +318,58 @@ class FastEmbedder:
             except Exception as exc:  # the first _model() call downloads it again and raises
                 logger.warning("semantic prefetch of %s failed: %s", key[0], exc)
                 return
-            logger.info("semantic prefetch of %s done in %.2fs", key[0], time.perf_counter() - started)
+            took = time.perf_counter() - started
+            logger.info(
+                "semantic prefetch of %s done in %.2fs", key[0], took,
+                extra={"semantic_timing": ("prefetch", {"download": took})},
+            )
 
         thread = threading.Thread(target=run, name="fastembed-prefetch", daemon=True)
         _PRELOADS[key] = (thread, _MODEL_CACHE)
         logger.info("semantic prefetch of %s started", key[0])
+        thread.start()
+        return thread
+
+    def preload(self) -> threading.Thread | None:
+        """Load the whole model (tokenizer and ONNX session) in a daemon thread, after the running
+        download if ``prefetch`` started one; the first ``_model()`` call waits for it.
+
+        Call it right before model-free work that leaves CPU to spare (a single-threaded Python
+        pass): the load overlaps that work. Beside multi-threaded work it slows both (AOM-124).
+        """
+        key = (self._model_name, self._cache_dir)
+        if key in _MODEL_CACHE:
+            return None
+        pending = _PRELOADS.get(key)
+        if pending is not None and pending[0].name == "fastembed-preload" and pending[1] is _MODEL_CACHE:
+            return pending[0]
+        download = pending[0] if pending is not None and pending[1] is _MODEL_CACHE else None
+        fastembed = importlib.import_module("fastembed")
+        cache = _MODEL_CACHE
+
+        def run() -> None:
+            started = time.perf_counter()
+            if download is not None:
+                download.join()
+            waited = time.perf_counter() - started
+            try:
+                with _MODEL_LOCK:
+                    if key in cache:
+                        return
+                    model, stages = self._load_staged(fastembed.TextEmbedding)
+                    cache[key] = model
+            except Exception as exc:  # the first _model() call loads it again and raises
+                logger.warning("semantic preload of %s failed: %s", key[0], exc)
+                return
+            stages = {"download_wait": waited, **stages, "total": time.perf_counter() - started}
+            logger.info(
+                "semantic model %s preloaded: %s", key[0], " ".join(f"{k}={v:.2f}s" for k, v in stages.items()),
+                extra={"semantic_timing": ("model_preload", stages)},
+            )
+
+        thread = threading.Thread(target=run, name="fastembed-preload", daemon=True)
+        _PRELOADS[key] = (thread, cache)
+        logger.info("semantic preload of %s started", key[0])
         thread.start()
         return thread
 
@@ -323,17 +378,47 @@ class FastEmbedder:
         cached = _MODEL_CACHE.get(key)
         if cached is not None:
             return cached
+        started = time.perf_counter()
         pending = _PRELOADS.get(key)
         if pending is not None and pending[1] is _MODEL_CACHE:
             pending[0].join()
+        waited = time.perf_counter() - started
         with _MODEL_LOCK:
             cached = _MODEL_CACHE.get(key)
             if cached is not None:
+                logger.info(
+                    "semantic model %s ready after waiting %.2fs for its preload", key[0], waited,
+                    extra={"semantic_timing": ("model_wait", {"preload_wait": waited})},
+                )
                 return cached
             fastembed = importlib.import_module("fastembed")
-            model = fastembed.TextEmbedding(**self._load_kwargs())
+            model, stages = self._load_staged(fastembed.TextEmbedding)
             _MODEL_CACHE[key] = model
-            return model
+        stages = {"download_wait": waited, **stages}
+        stages["total"] = time.perf_counter() - started
+        logger.info(
+            "semantic model %s loaded: %s", key[0], " ".join(f"{k}={v:.2f}s" for k, v in stages.items()),
+            extra={"semantic_timing": ("model_load", stages)},
+        )
+        return model
+
+    def _load_staged(self, text_embedding: Any) -> tuple[Any, dict[str, float]]:
+        """Build the model in separately timed stages: model files (the download when the prefetch
+        did not run), tokenizer, ONNX session. Any other class (test fakes of fastembed) is built in
+        one step, timed as ``load``."""
+        t0 = time.perf_counter()
+        if getattr(text_embedding, "__module__", "").split(".")[0] != "fastembed":
+            return text_embedding(**self._load_kwargs()), {"load": time.perf_counter() - t0}
+        model = text_embedding(**self._load_kwargs(), lazy_load=True)
+        t1 = time.perf_counter()
+        inner = getattr(model, "model", None)
+        stages = {"files": t1 - t0}
+        if inner is not None and hasattr(inner, "_ensure_tokenizer") and hasattr(inner, "load_onnx_model"):
+            inner._ensure_tokenizer()
+            t2 = time.perf_counter()
+            inner.load_onnx_model()  # reuses the tokenizer loaded above
+            stages.update(tokenizer=t2 - t1, onnx_session=time.perf_counter() - t2)
+        return model, stages
 
     # The model pads every text of a batch to its longest one; texts sorted by length in
     # small batches cut the padding (302 benchmark texts: 2.7s in one batch, 0.7s this way).
@@ -342,7 +427,9 @@ class FastEmbedder:
     @classmethod
     def _run_sorted(cls, fn: Any, items: list[str]) -> list[list[float]]:
         order = sorted(range(len(items)), key=lambda i: len(items[i]))
+        started = time.perf_counter()
         vecs = list(fn([items[i] for i in order], batch_size=cls.EMBED_BATCH_SIZE))
+        _log_embed(len(items), time.perf_counter() - started)
         out: list[list[float]] = [[] for _ in items]
         for i, v in zip(order, vecs):
             out[i] = normalize_vector(v)
@@ -367,7 +454,10 @@ class FastEmbedder:
         model = self._model()
         fn = getattr(model, "query_embed", None) or model.embed
         if len(items) == 1:
-            return [normalize_vector(v) for v in fn(items)]
+            started = time.perf_counter()
+            out = [normalize_vector(v) for v in fn(items)]
+            _log_embed(1, time.perf_counter() - started)
+            return out
         return self._run_sorted(fn, items)
 
 

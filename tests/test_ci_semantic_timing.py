@@ -321,3 +321,34 @@ def test_phase_total_gates_setup_plus_call(monkeypatch, caplog):
         assert timing.main(["--sha", "abc", "--phase", "total", "--max-seconds", str(d["total_seconds"] - 0.1)]) == 1
     assert f"median setup and call over budget: {d['total_seconds']}s > {d['total_seconds'] - 0.1:.2f}s" in caplog.messages
     assert timing.main(["--sha", "abc", "--phase", "total", "--max-seconds", str(d["total_seconds"])]) == 0
+
+
+MODEL_TIMING_LOG = """\
+test\tRun semantic tests\t2026-12-01T05:06:27.1Z ============================ semantic model timing =============================
+test\tRun semantic tests\t2026-12-01T05:06:27.2Z semantic-timing prefetch setup tests/test_benchmark_semantic_model.py::test_cli download=5.10
+test\tRun semantic tests\t2026-12-01T05:06:27.3Z semantic-timing model_load setup tests/test_benchmark_semantic_model.py::test_cli download_wait=0.40 files=0.01 tokenizer=0.12 onnx_session=0.45 total=0.98
+test\tRun semantic tests\t2026-12-01T05:06:27.4Z semantic-timing call call tests/test_benchmark_semantic_model.py::test_cli wall=6.99 cpu=9.80 threads=1
+test\tRun semantic tests\t2026-12-01T05:06:27.5Z semantic-timing embed call tests/test_benchmark_semantic_model.py::test_cli calls=36 texts=338 seconds=3.20 first=0.02
+"""
+
+
+def test_model_timing_lines_are_parsed_and_reported_per_run(monkeypatch, caplog):
+    rows = timing.model_timing(MODEL_TIMING_LOG)
+    assert [(r["kind"], r["phase"], r["test"]) for r in rows] == [
+        ("prefetch", "setup", "test_cli"), ("model_load", "setup", "test_cli"),
+        ("call", "call", "test_cli"), ("embed", "call", "test_cli"),
+    ]
+    assert rows[1]["values"] == {"download_wait": 0.4, "files": 0.01, "tokenizer": 0.12, "onnx_session": 0.45, "total": 0.98}
+    assert timing.model_timing("no timing here\n") == []
+
+    runs = [{"id": 500, "event": "pull_request", "run_attempt": 1}]
+    job = {"jobs": [{"conclusion": "success", "steps": [_step("Run semantic tests", 0, 29)]}]}
+    _mock_gh(monkeypatch, runs=runs, jobs_by_attempt={(500, 1): job},
+             logs_by_attempt={(500, 1): DURATIONS_LOG + MODEL_TIMING_LOG})
+    with caplog.at_level(logging.INFO, logger="ci_semantic_timing"):
+        assert timing.main(["--sha", "abc", "--require-durations"]) == 0
+    text = "\n".join(caplog.messages)
+    assert ("run 500 attempt 1 model timing: model_load in setup test_cli "
+            "download_wait=0.4s files=0.01s tokenizer=0.12s onnx_session=0.45s total=0.98s") in text
+    assert "run 500 attempt 1 model timing: embed in call test_cli calls=36 texts=338 seconds=3.2s first=0.02s" in text
+    assert "run 500 attempt 1 model timing: call in call test_cli wall=6.99s cpu=9.8s threads=1" in text

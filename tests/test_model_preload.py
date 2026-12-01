@@ -83,3 +83,33 @@ def test_patched_cache_during_prefetch_neither_waits_nor_redirects_it(fake, monk
     fake.release.set()
     thread.join(5)
     assert fake.created == [("fastembed-prefetch", True)]  # the prefetch kept the real fastembed
+
+
+def test_preload_loads_after_the_download_on_its_thread_and_model_reuses_it(fake):
+    emb = semantic.FastEmbedder("test/preload-full")
+    download = emb.prefetch()
+    loader = emb.preload()
+    assert loader is not None and loader is not download and loader.name == "fastembed-preload"
+    assert emb.preload() is loader  # a second call does not start another load
+    threading.Timer(0.05, fake.release.set).start()
+    model = emb._model()
+    # The download ran first, then the full load on the preload thread; the caller loaded nothing.
+    assert fake.created == [("fastembed-prefetch", True), ("fastembed-preload", False)]
+    assert semantic.FastEmbedder("test/preload-full")._model() is model
+    assert emb.preload() is None and emb.prefetch() is None  # already cached
+
+
+def test_failed_preload_falls_back_to_a_foreground_load(fake, monkeypatch):
+    calls: list[str] = []
+
+    class Boom:
+        class TextEmbedding:
+            def __init__(self, **kw) -> None:
+                calls.append(threading.current_thread().name)
+                if threading.current_thread().name == "fastembed-preload":
+                    raise RuntimeError("out of memory")
+
+    monkeypatch.setattr(semantic.importlib, "import_module", lambda name: Boom)
+    emb = semantic.FastEmbedder("test/boom-preload")
+    emb.preload().join(5)
+    assert emb._model() is not None and calls == ["fastembed-preload", threading.current_thread().name]
