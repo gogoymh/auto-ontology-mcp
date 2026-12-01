@@ -57,13 +57,13 @@ echo "ci_lint_evidence: found '$want'" >&2
 
 if [ "$expect" = pass ]; then
   [ "$conclusion" = success ] || { echo "ci_lint_evidence: lint job $conclusion, expected success" >&2; exit 1; }
-  if [ -n "$notes" ] && grep -q 'Ruff (' "$notes"; then
+  if [ -n "$notes" ] && grep -qi 'ruff (' "$notes"; then
     echo "ci_lint_evidence: passing lint job carries ruff annotations" >&2; cat "$notes" >&2; exit 1
   fi
 else
   [ "$conclusion" = failure ] || { echo "ci_lint_evidence: lint job $conclusion, expected failure" >&2; exit 1; }
-  grep -qF "Ruff ($expect)" "${notes:-/dev/null}" || {
-    echo "ci_lint_evidence: no 'Ruff ($expect)' annotation" >&2; cat "${notes:-/dev/null}" >&2; exit 1; }
-  echo "ci_lint_evidence: annotation $(grep -F "Ruff ($expect)" "$notes" | head -1)" >&2
+  grep -qiF "ruff ($expect)" "${notes:-/dev/null}" || {
+    echo "ci_lint_evidence: no 'ruff ($expect)' annotation" >&2; cat "${notes:-/dev/null}" >&2; exit 1; }
+  echo "ci_lint_evidence: annotation $(grep -iF "ruff ($expect)" "$notes" | head -1)" >&2
 fi
 echo "ci_lint_evidence: ok ($expect)" >&2

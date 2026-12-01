@@ -140,7 +140,7 @@ def test_evidence_script_judges_lint_job_logs(tmp_path):
     """ci_lint_evidence.sh reads a GitHub lint job: uvx ruff@<uv.lock> line, result, annotations."""
     locked = re.search(r'^name = "ruff"\nversion = "([^"]+)"', (REPO / "uv.lock").read_text(), re.M).group(1)
     line = f"check.sh: uvx ruff@{locked} check --output-format=github"
-    f541 = "Ruff (F541): bad.py:1:7: F541 f-string without any placeholders\n"
+    f541 = "ruff (F541): ci_lint_probe.py:1:7: F541 f-string without any placeholders\n"  # as GitHub shows it
     assert os.access(EVIDENCE, os.X_OK)
     assert _evidence(tmp_path, line, "", "success", "pass") == 0
     assert _evidence(tmp_path, line, f541, "failure", "F541") == 0
