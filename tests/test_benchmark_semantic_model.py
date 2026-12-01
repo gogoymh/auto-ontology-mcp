@@ -42,11 +42,20 @@ def _share_session_model(semantic_model, monkeypatch):
     return semantic_model
 
 
-def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, capsys, semantic_model):
+def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, capsys, monkeypatch, semantic_model):
+    # Only the semantic_search block is asserted here, so the CLI skips the lexical core suite
+    # (tests/test_benchmark.py runs it) and the Korean check_answerable phrases
+    # (tests/test_benchmark_answerable.py scores them): both cost model time without checking anything.
     out_file = tmp_path / "semantic.json"
     runner = _load_runner()
+    monkeypatch.setattr(runner, "run_benchmark", lambda *a, **k: {"skipped": "lexical suite"})
+    spec = json.loads(runner.DEFAULT_TASKS_PATH.read_text(encoding="utf-8"))
+    spec.pop("answerable_semantic", None)
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
     rc = runner.main(
-        ["--semantic", "--iterations", "1", "--warmup", "1", "--repeats", "1", "--output", str(out_file), "--format", "json"]
+        ["--semantic", "--tasks", str(tasks), "--iterations", "1", "--warmup", "0", "--repeats", "1",
+         "--output", str(out_file), "--format", "json"]
     )
     captured = capsys.readouterr()
     assert rc == 0, captured.err
@@ -56,6 +65,7 @@ def test_cli_semantic_flag_measures_recall_gain_and_latency(tmp_path: Path, caps
 
     sem = json.loads(out_file.read_text(encoding="utf-8"))["semantic_search"]
     lex, hyb = sem["modes"]["lexical"], sem["modes"]["hybrid"]
+    assert sem["tasks_total"] == len(spec["semantic_search"]) == hyb["total"] == lex["total"]
     assert hyb["recall_at_3"] > lex["recall_at_3"]
     assert hyb["recall_by_group"]["cross_lingual"] >= 0.5 > lex["recall_by_group"]["cross_lingual"]
     assert hyb["negative_precision"] == 1.0 and not sem["delta"]["lost"]
