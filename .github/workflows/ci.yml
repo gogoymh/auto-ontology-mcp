@@ -15,7 +15,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v10.4.0
       - run: scripts/check.sh --output-format=github
       # Fails the required check when any workflow uses an action that is not node24/composite/docker,
