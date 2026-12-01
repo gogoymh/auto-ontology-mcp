@@ -301,3 +301,77 @@ def test_fill_starts_one_main_run_only_when_the_last_daily_run_is_stale(
     monkeypatch.setattr(watch, "gh", daily_gh(listed, started))
     watch.check_daily(10, now=NOW, fill=True)
     assert len(started) == int(fills)
+
+
+SINCE = datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("now", "listed", "ok", "problem"),
+    [
+        # The 31.7h gap before the twice-a-day cron reached main is left out.
+        (
+            datetime(2026, 12, 4, 9, 0, tzinfo=timezone.utc),
+            [
+                ("schedule", "2026-12-04T06:20:00Z", "success"),
+                ("schedule", "2026-12-03T18:20:00Z", "success"),
+                ("schedule", "2026-12-03T06:20:00Z", "success"),
+                ("schedule", "2026-12-02T18:20:00Z", "success"),
+                ("schedule", "2026-12-02T06:20:00Z", "success"),
+                ("workflow_dispatch", "2026-12-01T08:05:00Z", "success"),
+                ("schedule", "2026-11-30T00:15:02Z", "success"),
+            ],
+            True,
+            None,
+        ),
+        # The first run after --since came 34h late.
+        (
+            datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc),
+            [
+                ("schedule", "2026-12-02T18:00:00Z", "success"),
+                ("schedule", "2026-11-30T00:15:02Z", "success"),
+            ],
+            False,
+            "34.0h",
+        ),
+        # Nothing after --since yet, but it is too soon to call it a gap.
+        (
+            datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+            [("schedule", "2026-11-30T00:15:02Z", "success")],
+            True,
+            None,
+        ),
+        (
+            datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc),
+            [("schedule", "2026-11-30T00:15:02Z", "success")],
+            False,
+            "no daily run since",
+        ),
+    ],
+)
+def test_since_skips_older_gaps_but_flags_a_late_first_run(
+    monkeypatch, capsys, now, listed, ok, problem
+):
+    started = []
+    monkeypatch.setattr(watch, "gh", daily_gh(listed, started))
+    assert watch.check_daily(10, now=now, since=SINCE) is ok
+    err = capsys.readouterr().err
+    assert (problem in err) if problem else err == ""
+    assert started == []
+
+
+def test_since_fills_when_no_run_came_after_it(monkeypatch):
+    started = []
+    listed = [("schedule", "2026-11-30T00:15:02Z", "success")]
+    monkeypatch.setattr(watch, "gh", daily_gh(listed, started))
+    now = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+    assert watch.check_daily(10, now=now, fill=True, since=SINCE) is False
+    assert len(started) == 1
+
+
+def test_since_without_zone_is_utc_and_needs_check_daily(monkeypatch):
+    assert watch.parse_since("2026-12-01T08:00:00") == SINCE
+    assert watch.parse_since("2026-12-01T17:00:00+09:00") == SINCE
+    monkeypatch.setattr(sys, "argv", ["ci_latency_watch.py", "--since", "2026-12-01"])
+    with pytest.raises(SystemExit):
+        watch.main()

@@ -2,7 +2,9 @@
 
 --check-daily lists the daily runs (schedule, manual runs on main) and fails when any of them failed or
 when more than MAX_GAP_HOURS passed between two of them or since the last; --fill then starts ci.yml on
-main once to cover that gap.
+main once to cover that gap. --since keeps only daily runs from that time on, so a gap before it (such as
+the days before the twice-a-day cron reached main) no longer fails the check, while a late first run
+after it still does.
 """
 
 from __future__ import annotations
@@ -182,23 +184,40 @@ def parse_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def check_daily(limit: int, now: datetime | None = None, fill: bool = False) -> bool:
+def parse_since(value: str) -> datetime:
+    since = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return since if since.tzinfo else since.replace(tzinfo=timezone.utc)
+
+
+def check_daily(
+    limit: int,
+    now: datetime | None = None,
+    fill: bool = False,
+    since: datetime | None = None,
+) -> bool:
     now = now or datetime.now(timezone.utc)
-    runs = list_runs(DAILY, limit)
+    runs = list_runs(DAILY, limit * len(DAILY) if since else limit)
+    if since:
+        runs = [r for r in runs if parse_time(r["createdAt"]) >= since]
+        # Each event was asked for `limit` runs: fewer than that after --since means none were cut off,
+        # so the time from --since to the first run is a real gap too.
+        complete = len(runs) < limit
+        runs = runs[:limit]
     problems = [
         f"{r['event']} run {r['databaseId']} at {r['createdAt']}: {r['conclusion']} ({r['url']})"
         for r in runs
         if r["conclusion"] != "success"
     ]
     times = [parse_time(r["createdAt"]) for r in runs]
-    for newer, older in zip([now, *times], times):
+    points = [*times, since] if since and complete else times
+    for newer, older in zip([now, *points], points):
         hours = (newer - older).total_seconds() / 3600
         if hours > MAX_GAP_HOURS:
             end = "now" if newer is now else newer.isoformat()
             problems.append(f"no daily run for {hours:.1f}h: {older.isoformat()} -> {end}")
     stale = not times or (now - times[0]).total_seconds() / 3600 > MAX_GAP_HOURS
-    if not times:
-        problems.append("no daily run yet")
+    if not times and not (since and (now - since).total_seconds() / 3600 <= MAX_GAP_HOURS):
+        problems.append(f"no daily run since {since.isoformat()}" if since else "no daily run yet")
     for run in runs:
         print(f"{run['createdAt']} {run['event']} {run['conclusion']} {run['url']}")
     for problem in problems:
@@ -270,16 +289,23 @@ def main() -> int:
         action="store_true",
         help="with --check-daily: start ci.yml on main when the last daily run is too old",
     )
+    parser.add_argument(
+        "--since",
+        type=parse_since,
+        help="with --check-daily: only look at daily runs from this ISO time on (UTC if no zone)",
+    )
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("--limit must be positive")
     if args.fill and not args.check_daily:
         parser.error("--fill needs --check-daily")
+    if args.since and not args.check_daily:
+        parser.error("--since needs --check-daily")
     try:
         if args.check_schedule:
             return 0 if check_schedule() else 1
         if args.check_daily:
-            return 0 if check_daily(args.limit, fill=args.fill) else 1
+            return 0 if check_daily(args.limit, fill=args.fill, since=args.since) else 1
         print(json.dumps(collect(args.limit), indent=2, allow_nan=False))
     except subprocess.CalledProcessError as exc:
         print(f"{exc}: {exc.stderr or ''}", file=sys.stderr)
