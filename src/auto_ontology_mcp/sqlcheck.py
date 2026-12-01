@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from itertools import groupby
+from typing import Any, Callable, Iterable, Iterator
 
 import sqlglot
 from sqlglot import TokenType, exp
@@ -572,6 +573,7 @@ def analyze(sql_or_tree: str | exp.Expression, columns: list[dict[str, Any]], di
                     analysis.string_filters.append(entry)
 
         group_tables = _group_tables(scope, select)
+        pinned = _pinned_columns(scope, select)
         for agg in select.find_all(exp.Sum, exp.Avg, exp.Count):
             if agg.find_ancestor(exp.Select) is not select:
                 continue
@@ -598,6 +600,7 @@ def analyze(sql_or_tree: str | exp.Expression, columns: list[dict[str, Any]], di
                         (s.db or "", s.name) for s in scope.sources.values() if isinstance(s, exp.Table)
                     ],
                     "group_tables": group_tables,
+                    "pinned": pinned,
                 }
             )
     return analysis
@@ -622,6 +625,49 @@ def _literal_filter(scope: Scope, node: exp.Expression, dialect: str | None) -> 
     if phys is None:
         return None
     return {"column": phys, "op": op, "values": values, "sql": node.sql(dialect=dialect)}
+
+
+def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
+    """The top-level AND terms of a condition; anything under OR / NOT stays one term."""
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.And):
+        return _conjuncts(node.left) + _conjuncts(node.right)
+    return [node]
+
+
+def _pinned_columns(scope: Scope, select: exp.Select) -> list[PhysicalColumn]:
+    """Columns of a table read directly in this scope that a WHERE or JOIN ON condition fixes to
+    one value: ``col = 1`` or ``col IN (1)``. Ranges, longer IN lists, BETWEEN and conditions under
+    OR or NOT do not fix a column, nor does a function of it (``LOWER(col) = 'x'`` matches
+    several spellings)."""
+    roots = [j.args["on"] for j in select.args.get("joins") or [] if j.args.get("on") is not None]
+    where = select.args.get("where")
+    if where is not None:
+        roots.append(where.this)
+    out: list[PhysicalColumn] = []
+    for root in roots:
+        for term in _conjuncts(root):
+            col: Any = None
+            if isinstance(term, exp.EQ):
+                for side, other in ((term.left, term.right), (term.right, term.left)):
+                    if isinstance(side, exp.Column) and _literal_value(other) is not None:
+                        col = side
+                        break
+            elif (
+                isinstance(term, exp.In)
+                and isinstance(term.this, exp.Column)
+                and not term.args.get("query")
+                and len(term.expressions) == 1
+                and _literal_value(term.expressions[0]) is not None
+            ):
+                col = term.this
+            if col is None or not isinstance(scope.sources.get(col.table), exp.Table):
+                continue
+            phys = _trace(scope, col)
+            if phys and phys not in out:
+                out.append(phys)
+    return out
 
 
 def _group_tables(scope: Scope, select: exp.Select) -> list[tuple[str, str]]:
@@ -710,3 +756,737 @@ def transpile(sql: str, dialect: str | None) -> str:
 
 def normalize_sql(sql: str) -> str:
     return re.sub(r"\s+", " ", sql or "").strip().rstrip(";").casefold()
+
+
+# ------------------------------------------------------------- PII literals
+# What the query log and the example queries store: the SQL with every literal compared with a
+# PII column replaced by "?".
+
+UNREADABLE_SQL = "[pii] unreadable SQL"
+_LITERALS = (exp.Literal, exp.National, exp.RawString, exp.HexString, exp.BitString, exp.ByteString, exp.UnicodeString)
+# Where the climb from a column to the comparison around it stops.
+_CLAUSES = (exp.Where, exp.Having, exp.Qualify, exp.Join, exp.From, exp.Order, exp.Group, exp.CTE, exp.Connector)
+
+
+@dataclass
+class MaskedSql:
+    sql: str
+    columns: list[str] = field(default_factory=list)  # the PII columns the replaced literals were compared with
+    values: list[str] = field(default_factory=list)  # the replaced literals, to mask in the texts around the SQL
+
+
+def mask_text(text: str | None, values: Iterable[str]) -> str | None:
+    """*text* with each of *values* (a LIKE pattern by its parts) replaced by "[pii]".
+
+    Values under 3 characters are left: they would match all over the text.
+    """
+    parts = {part.strip() for value in values for part in value.split("%")}
+    for part in sorted((p for p in parts if len(p) >= 3), key=len, reverse=True):
+        if text:
+            text = re.sub(re.escape(part), "[pii]", text, flags=re.IGNORECASE)
+    return text
+
+
+def mask_pii_literals(
+    sql: str,
+    columns: list[dict[str, Any]],
+    dialect: str | None,
+    pick: Callable[[exp.Expression], exp.Expression] | None = None,
+    pretty: bool = False,
+) -> MaskedSql:
+    """Replace the literals *sql* compares with a PII column of the catalog by "?".
+
+    SQL that compares none is returned as written; masked SQL is written again without its
+    comments. When the columns cannot be resolved, every literal goes. *pick* chooses the part
+    of the masked tree to write, when *sql* is a wrapper around it.
+    """
+    pii = [c for c in columns if c.get("pii")]
+    if not pii:
+        return MaskedSql(sql)
+    labels = {f"{c['table_name']}.{c['name']}" for c in pii}
+    words = {str(c[key]) for c in pii for key in ("table_name", "name")}
+    mentions = any(re.search(rf"(?<![^\W_]){re.escape(w)}(?![^\W_])", sql, re.IGNORECASE) for w in words)
+    try:
+        tree = parse_one(sql, dialect)
+    except Exception:  # noqa: BLE001
+        if not mentions:
+            return MaskedSql(sql)
+        return MaskedSql(UNREADABLE_SQL, sorted(labels), re.findall(r"'((?:[^']|'')+)'", sql))
+    if dialect == "sqlite":
+        _quoted_strings(tree, columns)
+    literals = [n for n in tree.walk() if isinstance(n, _LITERALS) and not n.find_ancestor(exp.DataType)]
+    for i, node in enumerate(literals):
+        node.meta["pii_n"] = i
+    try:
+        analysis = analyze(tree, columns, dialect)
+        found = _compared_literals(analysis.tree, columns) if analysis.qualified else None
+    except Exception:  # noqa: BLE001
+        found = None
+    if found is None:
+        found = ({i for i in range(len(literals))}, labels) if mentions else (set(), set())
+    masked, used = found
+    if not masked:
+        return MaskedSql(sql)
+    values = []
+    for i in sorted(masked):
+        values.append(str(literals[i].this))
+        literals[i].replace(exp.var("?"))
+    out = pick(tree) if pick else tree
+    return MaskedSql(out.sql(dialect=dialect, comments=False, pretty=pretty), sorted(used), values)
+
+
+def _table_refs(tree: exp.Expression) -> list[tuple[str, str]]:
+    """The (schema, name) of every table or view *tree* reads; references to its own CTEs are left out."""
+    ctes = list(tree.find_all(exp.CTE))
+
+    def is_cte(table: exp.Table) -> bool:
+        if table.db:
+            return False
+        around = [table]
+        while around[-1].parent is not None:
+            around.append(around[-1].parent)
+        inside = {id(node) for node in around}
+        # Visible from where its WITH is; inside its own body the name is the real table, unless recursive.
+        return any(
+            cte.alias.casefold() == table.name.casefold() and id(cte.parent.parent) in inside
+            and (id(cte) not in inside or bool(cte.parent.args.get("recursive")))
+            for cte in ctes
+        )
+
+    return [(t.db, t.name) for t in tree.find_all(exp.Table) if not is_cte(t)]
+
+
+def view_sources(definition: str | None, dialect: str | None) -> list[tuple[str, str]] | None:
+    """The tables and views a view reads, from its definition; None when that cannot be told."""
+    try:
+        tree = parse_one(definition or "", dialect)
+        query = tree.expression if isinstance(tree, exp.Create) else tree
+        return sorted(set(_table_refs(query))) if isinstance(query, exp.Query) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _by_name(tables: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    found: dict[str, list[dict[str, Any]]] = {}
+    for t in tables:
+        found.setdefault(t["name"].casefold(), []).append(t)
+    return found
+
+
+def _pii_refs(refs: Iterable[tuple[str, str]], by_name: dict[str, list[dict[str, Any]]], tainted: set[Any]) -> list[str]:
+    """Those of *refs* that name a *tainted* table, or nothing in the catalog."""
+    found = set()
+    for db, name in refs:
+        hits = [
+            t for t in by_name.get(name.casefold(), [])
+            if not db or not t.get("schema_name") or t["schema_name"].casefold() == db.casefold()
+        ]
+        if not hits or any(t["id"] in tainted for t in hits):
+            found.add(f"{db}.{name}" if db else name)
+    return sorted(found)
+
+
+def pii_tables(tables: list[dict[str, Any]], pii: set[Any]) -> set[Any]:
+    """The ids of the *tables* whose rows can hold PII: those in *pii* (they have a tagged column) and
+    the views over them. A view that cannot be traced counts too: one whose sources are unknown, or
+    name something no longer in the catalog.
+    """
+    by_name = _by_name(tables)
+    tainted = {t["id"] for t in tables if t["id"] in pii}
+    # Views of views: until no more turn out to read PII.
+    views = [t for t in tables if t.get("table_type") == "view"]
+    while True:
+        more = {
+            v["id"] for v in views
+            if v["id"] not in tainted and (v.get("view_sources") is None or _pii_refs(v["view_sources"], by_name, tainted))
+        }
+        if not more:
+            return tainted
+        tainted |= more
+
+
+def inherited_pii(
+    tables: list[dict[str, Any]], columns: list[dict[str, Any]], own: set[Any], excluded: Iterable[Any] = (),
+    outside: Callable[[str, str, str], bool | None] | None = None,
+) -> dict[Any, list[str]]:
+    """The view columns that hand out PII, by column id, each with the tagged columns its values come from.
+
+    *own* holds the ids of the *columns* tagged in their own right, *excluded* those a pattern keeps
+    untagged. A view column inherits from the tagged columns its view's lineage names (see
+    view_lineage), through views of views. One that cannot be traced inherits from every source of
+    its view that can hold PII (see pii_tables), written "users.*".
+
+    *outside* tells whether a (schema, table, column) the catalog lacks holds PII, from its name
+    alone: a column of a table outside the catalog, or one a cataloged table has gained since it was
+    read. Without it such a source is untraced, as is a column of a cataloged table it does not tag.
+    A column a cataloged view has gained is judged by its name too: True is the source, False (a
+    pattern keeps it untagged) hands out nothing, and None follows the view's lineage. So is a column
+    of a view the catalog lacks that the lineage passes through (see traced_lineage).
+    """
+    # A value that is not what the scan wrote reads as unknown.
+    tables = [{**t, "view_sources": t["view_sources"] if isinstance(t.get("view_sources"), list) else None} for t in tables]
+    views = [t for t in tables if t.get("table_type") == "view"]
+    if not views or (not own and outside is None):
+        return {}
+    excluded = set(excluded)
+    of_table: dict[Any, list[dict[str, Any]]] = {}
+    named: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for c in columns:
+        of_table.setdefault(c["table_id"], []).append(c)
+        named.setdefault((c["table_name"].casefold(), c["name"].casefold()), []).append(c)
+    by_name = _by_name(tables)
+    tainted = pii_tables(tables, {c["table_id"] for c in columns if c["id"] in own})
+    origins: dict[Any, set[str]] = {}
+
+    def label(c: dict[str, Any]) -> str:
+        return ".".join(part for part in (c.get("schema_name"), c["table_name"], c["name"]) if part)
+
+    def cataloged(db: str, table: str) -> list[dict[str, Any]]:
+        return [
+            t for t in by_name.get(table.casefold(), [])
+            if not db or not t.get("schema_name") or t["schema_name"].casefold() == db.casefold()
+        ]
+
+    def gained(sources: list[dict[str, Any]], name: str, schema: str, depth: int) -> set[str] | None:
+        """traced for a column *name* that the catalog's *sources* lack: they have changed since."""
+        found: set[str] = set()
+        told = True
+        for t in sources:
+            place = t.get("schema_name") or schema
+            if t.get("table_type") != "view":
+                # A name that tells nothing can be a tagged column renamed: left untraced.
+                if outside is not None and outside(place, t["name"], name):
+                    found.add(".".join(part for part in (place, t["name"], name) if part))
+                else:
+                    told = False
+                continue
+            decision = None if outside is None else outside(place, t["name"], name)
+            if decision is not None:
+                if decision:
+                    found.add(".".join(part for part in (place, t["name"], name) if part))
+                continue
+            lineage = t.get("view_lineage")
+            refs = next(
+                (v for k, v in lineage.items() if k.casefold() == name.casefold()), None
+            ) if isinstance(lineage, dict) else None
+            deeper = None if refs is None or depth >= 8 else traced(refs, t.get("schema_name") or "", depth + 1)
+            if deeper is None:
+                told = False
+            else:
+                found |= deeper
+        return found if found or told else None
+
+    def traced(refs: list[list[Any]], schema: str, depth: int = 0) -> set[str] | None:
+        """The tagged columns that feed *refs* of a view in *schema*; None when one of them cannot be told."""
+        found: set[str] = set()
+        for ref in refs:
+            if not isinstance(ref, list) or len(ref) not in (3, 4):
+                raise ValueError("not a source of a view column")
+            db, table, name, *through = ref
+            # Unqualified, it is read from the schema of the view.
+            place = db or schema
+            # Through a view the catalog lacked. A table of its name in the catalog is what it was before
+            # it became that view; a view of its name was cataloged since, and is read like any other.
+            if through and not any(t.get("table_type") == "view" for t in cataloged(db, table)):
+                decision = None if outside is None else outside(place, table, name)
+                if decision:
+                    found.add(".".join(part for part in (place, table, name) if part))
+                elif decision is None:
+                    more = traced(through[0], place, depth)
+                    if more is None:
+                        return None
+                    found |= more
+                continue
+            hits = [
+                c for c in named.get((table.casefold(), name.casefold()), [])
+                if not db or not c.get("schema_name") or c["schema_name"].casefold() == db.casefold()
+            ]
+            if not hits:
+                sources = cataloged(db, table)
+                if sources:
+                    more = gained(sources, name, schema, depth)
+                    if more is None:
+                        return None
+                    found |= more
+                elif outside is None:
+                    return None
+                elif outside(place, table, name):
+                    found.add(".".join(part for part in (place, table, name) if part))
+            for c in hits:
+                found |= {label(c)} if c["id"] in own else origins.get(c["id"], set())
+        return found
+
+    def untraced(view: dict[str, Any]) -> set[str]:
+        if view["id"] not in tainted:
+            return set()
+        if view.get("view_sources") is None:
+            return {"unknown sources"}
+        return {f"{name}.*" for name in _pii_refs(view["view_sources"], by_name, tainted)}
+
+    # Views of views: until no column inherits anything more.
+    while True:
+        grew = False
+        for view in views:
+            lineage = view.get("view_lineage")
+            for c in of_table.get(view["id"], []):
+                if c["id"] in own or c["id"] in excluded:
+                    continue
+                refs = lineage.get(c["name"]) if isinstance(lineage, dict) else None
+                try:
+                    found = None if refs is None else traced(refs, view.get("schema_name") or "")
+                except (AttributeError, TypeError, ValueError):
+                    found = None
+                if found is None:
+                    found = untraced(view)
+                if not found <= origins.get(c["id"], set()):
+                    origins.setdefault(c["id"], set()).update(found)
+                    grew = True
+        if not grew:
+            return {column: sorted(found) for column, found in origins.items()}
+
+
+def pii_reads(sql: str, tables: list[dict[str, Any]], columns: list[dict[str, Any]], dialect: str | None) -> list[str]:
+    """What *sql* reads that can put PII into its database error.
+
+    A database can quote any value of a row it was reading, a column computed from a tagged one
+    included, so every table with a PII column counts, and so does a view over one. What cannot
+    be traced counts too: SQL that does not parse, a view whose sources are unknown, and a name
+    no longer in the catalog.
+    """
+    pii = {c.get("table_id") for c in columns if c.get("pii")}
+    if not pii:
+        return []
+    try:
+        refs = _table_refs(parse_one(sql, dialect))
+    except Exception:  # noqa: BLE001
+        return ["unreadable SQL"]
+    return _pii_refs(refs, _by_name(tables), pii_tables(tables, pii))
+
+
+def mask_pii_code(
+    code: str, columns: list[dict[str, Any]], dialect: str | None, table: tuple[str | None, str] | None = None
+) -> MaskedSql:
+    """mask_pii_literals for one stored piece of SQL: a statement, or a fragment read over *table*.
+
+    A fragment without a *table* is read over the tables it names and one that has the PII column
+    it names. Code that compares no PII literal, or does not parse, is returned as written.
+    """
+    words = {w.casefold() for w in re.findall(r"\w+", code)}
+    named = [c for c in columns if c.get("pii") and str(c["name"]).casefold() in words]
+    if not named:
+        return MaskedSql(code)
+    lead = re.match(r"\s*(?:(?:where|and|or|having)\b)?\s*", code, re.IGNORECASE).group()
+    body = code[len(lead) :].rstrip()
+    tail = code[len(lead) + len(body) :]
+    try:
+        tree = parse_one(body, dialect)
+    except Exception:  # noqa: BLE001
+        return MaskedSql(code)
+    pretty = "\n" in body
+    if not isinstance(tree, (exp.Condition, exp.Alias)):
+        found = mask_pii_literals(body, columns, dialect, pretty=pretty)
+    else:
+        if table:
+            tables = [table]
+        else:
+            qualifiers = {c.table.casefold() for c in tree.find_all(exp.Column) if c.table}
+            hit = next((c for c in named if c["table_name"].casefold() in qualifiers), named[0])
+            tables = [(hit.get("schema_name"), hit["table_name"])]
+            for c in columns:
+                key = (c.get("schema_name"), c["table_name"])
+                if c["table_name"].casefold() in qualifiers - {t.casefold() for _, t in tables}:
+                    tables.append(key)
+        sources = ", ".join(
+            exp.table_(exp.to_identifier(name, quoted=True), db=exp.to_identifier(schema, quoted=True) if schema else None)
+            .as_(name)
+            .sql(dialect=dialect)
+            for schema, name in tables
+        )
+        wrapped = f"SELECT (\n{body}\n) AS aoq FROM {sources}"
+        found = mask_pii_literals(wrapped, columns, dialect, pick=lambda t: t.selects[0].this.this, pretty=pretty)
+    if not found.values or found.sql == UNREADABLE_SQL:
+        return MaskedSql(code)
+    return MaskedSql(lead + found.sql + tail, found.columns, found.values)
+
+
+def _value_columns(node: exp.Expression) -> Iterator[exp.Column]:
+    """The columns whose values can come out of *node*: not those it only counts, tests or sorts by."""
+    if isinstance(node, exp.Column):
+        yield node
+        return
+    if isinstance(node, (exp.Count, exp.CountIf, exp.ApproxDistinct, exp.Predicate, exp.Where, exp.Ordered)):
+        return
+    if isinstance(node, exp.Select):
+        children = node.expressions
+    elif isinstance(node, exp.Case):
+        children = [*(i.args.get("true") for i in node.args.get("ifs") or []), node.args.get("default")]
+    elif isinstance(node, exp.If):
+        children = [node.args.get("true"), node.args.get("false")]
+    elif isinstance(node, (exp.Nullif, exp.Window)):
+        children = [node.this]
+    else:
+        children = node.iter_expressions()
+    for child in list(children):
+        if child is not None:
+            yield from _value_columns(child)
+
+
+def pii_outputs(
+    expression: str, columns: list[dict[str, Any]], dialect: str | None, table: tuple[str | None, str]
+) -> list[str]:
+    """The PII columns whose values the fragment *expression*, read over *table*, can return.
+
+    When it cannot be resolved, every PII column it names counts.
+    """
+    words = {w.casefold() for w in re.findall(r"\w+", expression)}
+    named = sorted({f"{c['table_name']}.{c['name']}" for c in columns if c.get("pii") and str(c["name"]).casefold() in words})
+    schema, name = table
+
+    def identifier(part: str, quote: bool) -> exp.Identifier:
+        # Oracle and Snowflake fold an unquoted name, so a quoted "users" would match no column there.
+        return exp.to_identifier(part, quoted=quote or not re.fullmatch(r"[a-z_][a-z0-9_]*", part))
+
+    for quote in (False, True):  # the second try is for a name that is a reserved word
+        source = exp.table_(identifier(name, quote), db=identifier(schema, quote) if schema else None)
+        try:
+            tree = parse_one(f"SELECT (\n{expression}\n) AS aoq FROM {source.as_(identifier(name, quote)).sql(dialect=dialect)}", dialect)
+            if dialect == "sqlite":
+                _quoted_strings(tree, columns)
+            analysis = analyze(tree, columns, dialect)
+            if not analysis.qualified:
+                continue
+            sources = _pii_lineage(analysis.tree, columns, _value_columns)
+            projection = analysis.tree.selects[0]
+            # A whole row (users::text, to_json(users)) holds every column of its table.
+            if any(isinstance(n, (exp.Star, exp.TableColumn)) and not n.find_ancestor(exp.Count) for n in projection.walk()):
+                return sorted({f"{c['table_name']}.{c['name']}" for c in columns if c.get("pii")})
+            return sorted(set().union(*(sources(c) for c in _value_columns(projection))))
+        except Exception:  # noqa: BLE001
+            continue
+    return named
+
+
+# Fenced blocks, then inline code spans.
+_MARKDOWN_CODE = re.compile(
+    r"(?ms)(?P<open>^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n)(?P<block>.*?)(?P<close>\n[ \t]*(?P=fence)|\Z)"
+    r"|(?<!`)`(?!`)(?P<span>[^`\n]+)`(?!`)"
+)
+
+
+def mask_pii_markdown(text: str, catalogs: list[tuple[list[dict[str, Any]], str | None]]) -> MaskedSql:
+    """Mask the PII literals compared in the code blocks and spans of markdown *text*.
+
+    Prose names no datasource, so each piece of code is read against every catalog in *catalogs*.
+    """
+    used: set[str] = set()
+    values: list[str] = []
+
+    def statement(code: str) -> str:
+        for columns, dialect in catalogs:
+            found = mask_pii_code(code, columns, dialect)
+            used.update(found.columns)
+            values.extend(found.values)
+            code = found.sql
+        return code
+
+    def code_of(code: str) -> str:
+        try:
+            cuts = [t.start for t in sqlglot.tokenize(code) if t.token_type == TokenType.SEMICOLON]
+        except Exception:  # noqa: BLE001
+            cuts = []
+        pieces = [code[a:b] for a, b in zip([0, *(c + 1 for c in cuts)], [*cuts, len(code)])]
+        return ";".join(statement(p) if p.strip() else p for p in pieces)
+
+    def replace(m: re.Match[str]) -> str:
+        if m.group("span") is not None:
+            return f"`{code_of(m.group('span'))}`"
+        return m.group("open") + code_of(m.group("block")) + m.group("close")
+
+    masked = _MARKDOWN_CODE.sub(replace, text)
+    return MaskedSql(masked, sorted(used), values)
+
+
+def _quoted_strings(tree: exp.Expression, columns: list[dict[str, Any]]) -> None:
+    """SQLite reads "x" as the string 'x' when nothing is named x. Turn those into literals."""
+    names = {c["name"].casefold() for c in columns}
+    names |= {i.name.casefold() for a in tree.find_all(exp.Alias, exp.TableAlias) for i in a.find_all(exp.Identifier)}
+    for col in list(tree.find_all(exp.Column)):
+        if not col.table and isinstance(col.this, exp.Identifier) and col.this.quoted and col.name.casefold() not in names:
+            col.replace(exp.Literal.string(col.name))
+
+
+# A column's source: (schema, table, column), or (None, None, column) where the trace ends in something unknown.
+_Ref = tuple[str | None, str | None, str]
+
+
+def _column_lineage(
+    tree: exp.Expression, reads: Callable[[exp.Expression], Iterable[exp.Column]]
+) -> tuple[Callable[[exp.Column], set[_Ref]], Callable[[int], set[_Ref]]]:
+    """The table columns that feed a column of a qualified *tree*, and those that feed its nth output
+    column; *reads* picks what a projection takes from it."""
+    scopes = {id(scope.expression): scope for scope in traverse_scope(tree)}
+
+    def scope_of(node: exp.Expression) -> Scope | None:
+        while node is not None and id(node) not in scopes:
+            node = node.parent
+        return None if node is None else scopes[id(node)]
+
+    def sources(column: exp.Column, depth: int = 0) -> set[_Ref]:
+        """What feeds *column*, through CTEs, derived tables and unions."""
+        scope = scope_of(column)
+        while scope is not None and column.table not in scope.sources:
+            scope = scope.parent
+        source = None if scope is None else scope.sources[column.table]
+        if isinstance(source, exp.Table):
+            return {(source.db, source.name, column.name)}
+        if isinstance(source, Scope) and depth <= 8:
+            return outputs(source, column.name, None, depth + 1)
+        return {(None, None, column.name)}
+
+    def outputs(scope: Scope, name: str, ordinal: int | None, depth: int) -> set[_Ref]:
+        if isinstance(scope.expression, exp.SetOperation):
+            branches = getattr(scope, "set_operation_scopes", None) or scope.union_scopes
+            if ordinal is None:
+                ordinal = _leaf_ordinal(branches[0], name)
+            return set().union(*(outputs(b, name, ordinal, depth) for b in branches))
+        projections = scope.expression.expressions if isinstance(scope.expression, exp.Select) else []
+        if ordinal is None:
+            picked = [p for p in projections if p.alias_or_name.casefold() == name.casefold()]
+        else:
+            picked = projections[ordinal : ordinal + 1]
+        if not picked:
+            return {(None, None, name)}
+        return set().union(*(sources(c, depth) for p in picked for c in reads(p)))
+
+    def output(ordinal: int) -> set[_Ref]:
+        root = scopes.get(id(tree))
+        return {(None, None, "")} if root is None else outputs(root, "", ordinal, 0)
+
+    return sources, output
+
+
+def _pii_lineage(
+    tree: exp.Expression, columns: list[dict[str, Any]], reads: Callable[[exp.Expression], Iterable[exp.Column]]
+) -> Callable[[exp.Column], set[str]]:
+    """The PII columns that feed a column of a qualified *tree*; *reads* picks what a projection takes from it."""
+    sources, _ = _column_lineage(tree, reads)
+    by_table: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for c in columns:
+        by_table.setdefault((c["table_name"].casefold(), c["name"].casefold()), []).append(c)
+
+    def label(c: dict[str, Any]) -> str:
+        return f"{c['table_name']}.{c['name']}"
+
+    def by_name(name: str) -> set[str]:
+        return {label(c) for c in columns if c.get("pii") and c["name"].casefold() == name.casefold()}
+
+    def tagged(ref: _Ref) -> set[str]:
+        db, table, name = ref
+        hits = [] if table is None else by_table.get((table.casefold(), name.casefold()), [])
+        hits = [c for c in hits if not db or (c.get("schema_name") or "").casefold() == db.casefold()] or hits
+        # What is not a column of the catalog counts as every PII column of its name.
+        return {label(c) for c in hits if c.get("pii")} if hits else by_name(name)
+
+    return lambda column: set().union(*(tagged(ref) for ref in sources(column)))
+
+
+def _assumed_columns(query: exp.Expression, columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Catalog-shaped columns of the tables *query* reads that *columns* lack (a table filter left
+    them out of the catalog and the scan could not read them either), as far as the query itself
+    tells: those written with the table's name or alias, and the bare ones of a SELECT that reads only
+    that table. Raises LookupError where a star or a whole row would need the table's other columns.
+    """
+    known = {((c.get("schema_name") or "").casefold(), c["table_name"].casefold()) for c in columns}
+
+    def missing(db: str, name: str) -> bool:
+        return not any(t == name.casefold() and (not db or not s or s == db.casefold()) for s, t in known)
+
+    if not any(missing(db, name) for db, name in _table_refs(query)):
+        return []
+    if any(not star.find_ancestor(exp.Count) for star in query.find_all(exp.Star)):
+        raise LookupError("a star over a table outside the catalog")
+    # Where an unqualified table goes when the catalog is keyed by schema (see analyze).
+    schemas = {schema for schema, _ in known}
+    default = next((s for s in ("public", "dbo", "main") if s in schemas), "")
+    found: set[tuple[str, str, str]] = set()
+    for scope in traverse_scope(query):
+        for column in scope.columns:
+            source = None
+            if column.table:
+                around: Scope | None = scope
+                while around is not None and column.table not in around.sources:
+                    around = around.parent
+                source = None if around is None else around.sources[column.table]
+            elif column.name.casefold() in {name.casefold() for name in scope.sources}:
+                raise LookupError("a whole row")
+            # A bare name in a subquery may belong to the query around it: left unresolved.
+            elif len(scope.selected_sources) == 1 and not scope.can_be_correlated:
+                source = next(iter(scope.selected_sources.values()))[1]
+            if (
+                isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier)
+                and missing(source.db, source.name)
+            ):
+                found.add((source.db or default, source.name, column.name))
+    return [{"schema_name": s, "table_name": t, "name": n, "data_type": None} for s, t, n in sorted(found)]
+
+
+def view_lineage(
+    definition: str | None, columns: list[dict[str, Any]], dialect: str | None, names: list[str]
+) -> dict[str, list[list[str]] | None] | None:
+    """For each column of a view (*names*, in its order), the [schema, table, column] its values come from.
+
+    Read from the view's definition against the catalog *columns*. A column counts when its value can
+    come out (login AS handle, UPPER(login), MAX(login)), not when it is only counted or tested. A
+    view column that cannot be traced maps to None, and the whole view is None when its definition
+    cannot be read. A table outside the catalog is read as far as the definition names its columns
+    (see _assumed_columns).
+    """
+    try:
+        tree = parse_one(definition or "", dialect)
+        query = tree.expression if isinstance(tree, exp.Create) else tree
+        if not isinstance(query, exp.Query):
+            return None
+        assumed = _assumed_columns(query, columns)
+        columns = [*columns, *assumed]
+        # Not over a table outside the catalog: its "x" may be a column the query is the only one to name.
+        if dialect == "sqlite" and not assumed:
+            _quoted_strings(query, columns)
+        analysis = analyze(query, columns, dialect)
+        if not analysis.qualified or len(analysis.tree.selects) != len(names):
+            return None
+
+        def reads(projection: exp.Expression) -> Iterator[exp.Column]:
+            # A whole row (users::text, to_json(users)) holds every column of its table.
+            if any(isinstance(n, (exp.Star, exp.TableColumn)) and not n.find_ancestor(exp.Count) for n in projection.walk()):
+                raise LookupError("a whole row")
+            return _value_columns(projection)
+
+        _, output = _column_lineage(analysis.tree, reads)
+        found: dict[str, list[list[str]] | None] = {}
+        for ordinal, name in enumerate(names):
+            try:
+                refs = output(ordinal)
+            except LookupError:
+                refs = {(None, None, name)}
+            traced = all(table is not None for _, table, _ in refs)
+            found[name] = sorted([db or "", table, column] for db, table, column in refs) if traced else None
+        return found
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def traced_lineage(
+    view: dict[str, Any],
+    columns_of: Callable[[str], list[dict[str, Any]]],
+    outside: Callable[[str, str, str], dict[str, Any] | None],
+    dialect: str | None,
+    depth: int = 0,
+) -> dict[str, list[list[str]] | None] | None:
+    """view_lineage of *view*, a view as a scan reads it, traced through the views the catalog lacks.
+
+    A column that comes through such a view is [schema, view, column, what feeds that column in turn],
+    so the patterns and name rules can judge the view's column by its name (see inherited_pii).
+
+    *columns_of* gives the catalog's columns of the tables of a name. *outside* reads what a
+    (schema, name) the catalog lacks is, for a view in a schema: a record like *view*, or None where
+    that cannot be told. Its columns let a star over it be traced, and a view among them is followed
+    to what it reads in turn, so the lineage ends at tables and at what the catalog holds: a column
+    of such a view can hand out PII under a name that tells nothing. A column that comes through a
+    source that cannot be read or traced maps to None.
+    """
+    sources = view.get("view_sources")
+    if sources is None:
+        return None
+    names = [name.casefold() for _, name in sources]
+    # Only the columns of what the view names: the whole catalog would be mapped once a view.
+    columns = [c for name in sorted(set(names)) for c in columns_of(name)]
+    beyond: dict[str, dict[str, Any] | None] = {}
+    for db, name in sources:
+        if any(not db or not c.get("schema_name") or c["schema_name"].casefold() == db.casefold() for c in columns_of(name)):
+            continue
+        # The lineage does not tell two sources of one name apart, and a chain of views ends somewhere.
+        source = outside(db, name, view["schema"]) if names.count(name.casefold()) == 1 and depth < 8 else None
+        beyond[name.casefold()] = source
+        if source is not None:
+            columns += [
+                {"schema_name": source["schema"], "table_name": source["name"], "name": c["name"], "data_type": None}
+                for c in source["columns"]
+            ]
+    lineage = view_lineage(view.get("view_definition"), columns, dialect, [c["name"] for c in view["columns"]])
+    if lineage is None or not beyond:
+        return lineage
+    inner: dict[str, dict[str, list[list[str]] | None] | None] = {}
+    for column, refs in lineage.items():
+        found: list[list[Any]] | None = []
+        for db, table, name in refs or []:
+            key = table.casefold()
+            source = beyond.get(key)
+            if key not in beyond:
+                found.append([db, table, name])
+            elif source is None:
+                found = None
+            elif source["kind"] != "view":
+                found.append([source["schema"], source["name"], name])
+            else:
+                if key not in inner:
+                    inner[key] = traced_lineage(source, columns_of, outside, dialect, depth + 1)
+                own, deeper = next(
+                    ((k, v) for k, v in (inner[key] or {}).items() if k.casefold() == name.casefold()), (name, None)
+                )
+                if deeper is None:
+                    found = None
+                else:
+                    found.append([source["schema"], source["name"], own, deeper])
+            if found is None:
+                break
+        if refs is not None:
+            lineage[column] = None if found is None else [ref for ref, _ in groupby(sorted(found))]
+    return lineage
+
+
+def _compared_literals(tree: exp.Expression, columns: list[dict[str, Any]]) -> tuple[set[int], set[str]]:
+    """The numbered literals of a qualified *tree* that are compared with PII, and those columns."""
+    sources = _pii_lineage(tree, columns, lambda p: p.find_all(exp.Column))
+
+    def comparison(node: exp.Expression) -> exp.Expression:
+        """The predicate around *node*, or else the whole expression it is part of."""
+        while not isinstance(node, exp.Predicate):
+            parent = node.parent
+            if parent is None or isinstance(parent, _CLAUSES):
+                break
+            if isinstance(parent, exp.Select) and not isinstance(parent.parent, (exp.Subquery, exp.Predicate)):
+                break
+            node = parent
+        return node
+
+    masked: set[int] = set()
+
+    def collect(node: exp.Expression) -> bool:
+        hit = False
+        if isinstance(node, _LITERALS) and "pii_n" in node.meta:
+            masked.add(node.meta["pii_n"])
+            hit = True
+        # A subquery is compared by what it selects; its own filters are comparisons of their own.
+        children = node.expressions if isinstance(node, exp.Select) else node.iter_expressions()
+        for child in list(children):
+            hit = collect(child) or hit
+        return hit
+
+    def counted(node: exp.Expression) -> bool:
+        """Under a COUNT with no condition between: COUNT(CASE WHEN email = 'x' …) compares it."""
+        while node.parent is not None:
+            node = node.parent
+            if isinstance(node, exp.Count):
+                return True
+            if isinstance(node, (exp.Predicate, exp.Case, exp.If, exp.Nullif)):
+                return False
+        return False
+
+    used: set[str] = set()
+    for column in tree.find_all(exp.Column):
+        if counted(column):
+            continue  # a count of the column is not its value
+        found = sources(column)
+        if found and collect(comparison(column)):
+            used |= found
+    return masked, used

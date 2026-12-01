@@ -169,13 +169,13 @@ def test_file_uri_datasource_is_read_only(svc, demo_path):
 
 
 @pytest.mark.parametrize("url", [
-    f"sqlite:///file:{{demo_path}}%23?uri=true",
-    f"sqlite:///file:{{demo_path}}%3F?uri=true",
+    "sqlite:///file:{demo_path}%23?uri=true",
+    "sqlite:///file:{demo_path}%3F?uri=true",
     # the decoded '#' lands in a query value, which pysqlite appends after the '?'
-    f"sqlite:///file:{{demo_path}}?uri=true&foo=1%23x&mode=rwc",
+    "sqlite:///file:{demo_path}?uri=true&foo=1%23x&mode=rwc",
     # ... and so does one in a query key
-    f"sqlite:///file:{{demo_path}}?uri=true&foo%23=1&mode=rwc",
-    f"sqlite:///file:{{demo_path}}?uri=true&%23=1",
+    "sqlite:///file:{demo_path}?uri=true&foo%23=1&mode=rwc",
+    "sqlite:///file:{demo_path}?uri=true&%23=1",
 ])
 def test_file_uri_fragment_or_query_in_path_is_refused(svc, demo_path, url):
     # A decoded '#' anywhere would turn the appended mode=ro into a URI fragment

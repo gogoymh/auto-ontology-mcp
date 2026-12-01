@@ -22,6 +22,9 @@ from .datasources import (
     Connections,
     builtin_columns,
     builtin_sources,
+    builtin_tables,
+    WITHHELD_ERROR,
+    error_kind,
     mask_url,
     normalize_url,
     short_error,
@@ -35,7 +38,22 @@ from .naming import clean_label, compact, id_base, to_label
 from .profiling import is_numeric_type
 from .search import KINDS as SEARCH_DOC_KINDS, NAME_SUFFIX, Doc, build_docs, doc_text, name_text, search
 from .semantic import LEARN_FLOOR_RATIO, VectorIndex, content_hash
-from .sqlcheck import SqlGuardError, analyze, extract_expressions, first_statement, guard_readonly, guard_sources, normalize_sql
+from .sqlcheck import (
+    MaskedSql,
+    SqlGuardError,
+    analyze,
+    extract_expressions,
+    first_statement,
+    guard_readonly,
+    guard_sources,
+    mask_pii_code,
+    mask_pii_literals,
+    pii_outputs,
+    pii_reads,
+    mask_pii_markdown,
+    mask_text,
+    normalize_sql,
+)
 from .store import Store, new_id, now
 from .validation import Validator, limited, qtable
 
@@ -74,6 +92,12 @@ def _shared_parent_note(shared: dict[str, Any]) -> str:
     )
 
 
+def _tags_by_name(ds: dict[str, Any]) -> bool:
+    """Whether column names alone tag PII. Not in the knowledge store: its values were saved to be
+    found again, and search and fetch return them anyway. Patterns still tag its columns."""
+    return ds["name"] != KNOWLEDGE_DS
+
+
 # The prepared documents cost about 0.9 KB per field (measured at 20,000 documents). A cache entry
 # is kept below this size, so a large catalog is rebuilt per call rather than held in memory.
 DOCS_CACHE_MAX_FIELDS = 20_000
@@ -108,12 +132,184 @@ class OntologyService:
         self._apply_pii_tags()
 
     def _apply_pii_tags(self) -> None:
-        """Tag PII columns already in the catalog, so patterns set since the last scan hold at once."""
+        """Tag PII columns already in the catalog, so patterns and name rules hold without a re-scan."""
         for ds in self.store.datasources():
             try:
-                self.scanner.tag_pii(ds, self._pii_patterns(ds))
+                self.scanner.tag_pii(ds, self._pii_patterns(ds), auto=_tags_by_name(ds))
             except Exception:  # noqa: BLE001
                 logger.warning("Could not apply PII tags to %s", ds["name"], exc_info=True)
+        self._mask_stored_queries()
+        self.store.scrub()
+
+    def _catalogs(self) -> list[tuple[list[dict[str, Any]], str | None]]:
+        """(columns, dialect) of every datasource with a PII column, for text that names none."""
+        catalogs = ((self._query_columns(ds), self.dialect(ds)) for ds in self.store.datasources())
+        return [(columns, dialect) for columns, dialect in catalogs if any(c.get("pii") for c in columns)]
+
+    def mask_prose(self, *texts: str | None) -> tuple[list[str | None], list[str]]:
+        """*texts* without the PII values their code compares, and those columns.
+
+        A value found in the code of one text is masked wherever it repeats in any of them.
+        """
+        catalogs = self._catalogs()
+        found = [mask_pii_markdown(t, catalogs) if t and catalogs else None for t in texts]
+        values = [v for f in found if f for v in f.values]
+        masked = [mask_text(f.sql if f else t, values) for t, f in zip(texts, found)]
+        return masked, sorted({c for f in found if f for c in f.columns})
+
+    def _mask_attribute(
+        self, ds: dict[str, Any], term: dict[str, Any], expression: str, columns: list[dict[str, Any]]
+    ) -> MaskedSql:
+        tbl = self.store.table(term["primary_table_id"]) if term.get("primary_table_id") else None
+        table = (tbl.get("schema_name") or None, tbl["name"]) if tbl else None
+        return mask_pii_code(expression, columns, self.dialect(ds), table)
+
+    def _measure_pii(self, ds: dict[str, Any], term: dict[str, Any], expression: str, columns: list[dict[str, Any]]) -> list[str]:
+        """The PII columns whose values the measure *expression* can return."""
+        if not any(c.get("pii") for c in columns):
+            return []
+        tbl = self.store.table(term["primary_table_id"]) if term.get("primary_table_id") else None
+        if tbl is None:
+            return []
+        return pii_outputs(expression, columns, self.dialect(ds), (tbl.get("schema_name") or None, tbl["name"]))
+
+    def _mask_stored_attributes(self, ds: dict[str, Any]) -> int:
+        """Mask the SQL attributes of *ds* and their changelog entries, and drop the measured values
+        that are PII; how many attributes had a literal masked."""
+        columns, dialect = self._query_columns(ds), self.dialect(ds)
+        terms = {t["name"]: t for t in self.store.terms(ds["id"])}
+        by_id = {t["id"]: t for t in terms.values()}
+        attributes = []
+        masked = dropped = 0
+        for s in self.store.sql_attributes_for_datasource(ds["id"]):
+            term = by_id[s["term_id"]]
+            found = self._mask_attribute(ds, term, s["expression"], columns)
+            validation = dict(s.get("validation") or {})
+            values: dict[str, Any] = {}
+            if found.values:
+                masked += 1
+                if validation.get("probe"):
+                    validation["probe"] = mask_pii_literals(validation["probe"], columns, dialect).sql
+                values = {"expression": found.sql, "description": mask_text(s.get("description"), found.values), "validation": validation}
+            if "value_over_whole_table" in validation:
+                withheld = self._measure_pii(ds, term, s["expression"], columns)
+                if withheld:
+                    dropped += 1
+                    del validation["value_over_whole_table"]
+                    validation["pii_withheld"] = withheld
+                    values["validation"] = validation
+            if values:
+                attributes.append((s["id"], values))
+        entries = []
+        for row in self.store.all("SELECT seq, detail FROM changelog WHERE entity_type = 'sql_attribute' AND action = 'upsert'"):
+            detail = row["detail"] or {}
+            term = terms.get(detail.get("term"))
+            if term is None:
+                continue
+            found = self._mask_attribute(ds, term, detail.get("expression") or "", columns)
+            if found.values:
+                entries.append((found.sql, row["seq"]))
+        if attributes or entries:
+            with self.store.tx() as con:
+                for sid, values in attributes:
+                    self.store.update("sql_attribute", sid, values, con)
+                con.executemany("UPDATE changelog SET detail = json_set(detail, '$.expression', ?) WHERE seq = ?", entries)
+                self.store.mark_scrub(con)
+        if dropped:
+            logger.info("Dropped the stored PII values of %d measures of %s", dropped, ds["name"])
+        return masked
+
+    def _mask_stored_terms(self) -> int:
+        """Mask the definitions and bodies of all Terms; how many Terms changed."""
+        changed = []
+        for t in self.store.all("SELECT id, description, body FROM term"):
+            (description, body), columns = self.mask_prose(t["description"], t["body"])
+            if columns:
+                changed.append((t["id"], {"description": description, "body": body}))
+        if changed:
+            with self.store.tx() as con:
+                for tid, values in changed:
+                    self.store.update("term", tid, values, con)
+                self.store.mark_scrub(con)
+        return len(changed)
+
+    def _mask_stored_queries(self) -> None:
+        """Mask PII literals in the SQL and prose stored before their columns were tagged, and
+        withhold the stored database errors of the queries, value probes and profiles that read their tables.
+
+        Runs only while the store's mark says a column was tagged since the last pass.
+        """
+        mark = self.store.scalar("SELECT value FROM meta WHERE key = 'mask_pending'")
+        if not mark:
+            return
+        logged = examples = attributes = terms = errors = 0
+        failed = False
+        for ds in self.store.datasources():
+            try:
+                columns, dialect = self._query_columns(ds), self.dialect(ds)
+                tables = self._query_tables(ds)
+                log_rows = self.store.all("SELECT id, sql, question, error FROM query_log WHERE datasource_id = ?", (ds["id"],))
+                example_rows = self.store.examples(ds["id"])
+                with self.store.tx() as con:
+                    changed = 0
+                    for table, rows, extra in (("query_log", log_rows, "error"), ("example_query", example_rows, "note")):
+                        for row in rows:
+                            masked = mask_pii_literals(row["sql"], columns, dialect)
+                            rewritten = bool(masked.values) or masked.sql != row["sql"]
+                            values = {}
+                            if rewritten:
+                                values = {"sql": masked.sql}
+                                values.update({k: mask_text(row[k], masked.values) for k in ("question", extra)})
+                            # The message is all that is left of an old error, so its kind is unknown: all of it goes.
+                            error = row.get("error")
+                            if error and not WITHHELD_ERROR.fullmatch(error) and pii_reads(row["sql"], tables, columns, dialect):
+                                values["error"] = "[pii]"
+                                errors += 1
+                            if not values:
+                                continue
+                            self.store.update(table, row["id"], values, con)
+                            changed += 1
+                            if not rewritten:
+                                continue
+                            if table == "query_log":
+                                logged += 1
+                                continue
+                            examples += 1
+                            if values["question"] != row["question"]:
+                                con.execute(
+                                    "UPDATE changelog SET detail = json_set(detail, '$.question', ?) "
+                                    "WHERE entity_type = 'example_query' AND entity_id = ?",
+                                    (values["question"], row["id"]),
+                                )
+                    if changed:
+                        self.store.mark_scrub(con)
+                attributes += self._mask_stored_attributes(ds)
+            except Exception:  # noqa: BLE001
+                failed = True
+                logger.warning("Could not mask PII values in the stored queries of %s, will retry", ds["name"], exc_info=True)
+        try:
+            self.scanner.withhold_errors()
+        except Exception:  # noqa: BLE001
+            failed = True
+            logger.warning("Could not withhold the stored value probe and profiling errors, will retry", exc_info=True)
+        try:
+            terms = self._mask_stored_terms()
+            # The knowledge store mirrors Term bodies into its own file.
+            self.knowledge.index.sync(force=True)
+            self.knowledge.index.scrub()
+        except Exception:  # noqa: BLE001
+            failed = True
+            logger.warning("Could not mask PII values in the stored Term bodies, will retry", exc_info=True)
+        if not failed:
+            with self.store.tx() as con:
+                # Only the mark read above: a column another process tagged meanwhile stays pending.
+                con.execute("UPDATE meta SET value = 0 WHERE key = 'mask_pending' AND value = ?", (mark,))
+        if logged or examples:
+            logger.info("Masked PII values in %d logged and %d example queries", logged, examples)
+        if errors:
+            logger.info("Withheld the stored database errors of %d queries", errors)
+        if attributes or terms:
+            logger.info("Masked PII values in %d SQL attributes and %d Terms", attributes, terms)
 
     def _pii_patterns(self, ds: dict[str, Any], extra: list[str] | None = None) -> PiiPatterns:
         """PII patterns for *ds*: the environment's, the datasource's saved ones, then *extra*."""
@@ -356,8 +552,10 @@ class OntologyService:
             ds = {**ds, "pii_columns": merged}
         table_filter, filter_source = self._table_filter(ds, tables)
         summary = self.scanner.scan(
-            ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds)
+            ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds), auto_pii=_tags_by_name(ds)
         )
+        self._mask_stored_queries()
+        self.store.scrub()
         if table_filter is not None:
             summary["table_filter_source"] = filter_source
         ds = self.ds(ds["name"])
@@ -421,7 +619,9 @@ class OntologyService:
         if c.get("description"):
             out["description"] = c["description"]
         if c.get("pii"):
-            out["pii"] = "Tagged PII: the server withholds its values."
+            # A view column says which tagged columns its values come from.
+            origin = f", inherited from {', '.join(c['pii_from'])}" if c.get("pii_from") else ""
+            out["pii"] = f"Tagged PII{origin}: the server withholds its values."
             return out
         samples = c.get("sample_values")
         if samples:
@@ -1022,13 +1222,14 @@ class OntologyService:
     def _validate_attribute(self, ds: dict[str, Any], term: dict[str, Any], expression: str, kind: str) -> dict[str, Any]:
         dialect = self.dialect(ds)
         tbl = self.store.table(term["primary_table_id"]) if term.get("primary_table_id") else None
+        withheld: list[str] = []
         if kind in ("join", "query"):
             try:
                 tree = guard_readonly(expression, dialect)
                 guard_sources(tree, self._catalog_tables(ds))
             except SqlGuardError as exc:
                 raise OntologyError(f"{kind} attributes must be a full read-only SELECT: {exc}") from exc
-            probe = limited(tree, 1, dialect).sql(dialect=dialect)
+            probe = limited(_nulled(tree), 1, dialect).sql(dialect=dialect)
         else:
             if tbl is None:
                 raise OntologyError("This Term has no table, so a fragment cannot be checked. Use kind='query' with a full SELECT.")
@@ -1037,14 +1238,21 @@ class OntologyService:
                 probe = f"SELECT COUNT(*) FROM {frm} WHERE {expression}"
             else:
                 probe = f"SELECT {expression} AS value FROM {frm}"
+                if kind == "measure":
+                    withheld = self._measure_pii(ds, term, expression, self._query_columns(ds))
+                    if withheld:
+                        # The database still checks the expression, but returns only whether it is NULL.
+                        probe = f"SELECT CASE WHEN (\n{expression}\n) IS NULL THEN 0 ELSE 1 END AS value FROM {frm}"
             try:
                 probe_tree = guard_readonly(probe, dialect)
                 guard_sources(probe_tree, self._catalog_tables(ds))
             except SqlGuardError as exc:
                 raise OntologyError(f"Expression is not a valid read-only fragment: {exc}") from exc
+            if probe_tree.find(exp.Placeholder):
+                probe = _nulled(probe_tree).sql(dialect=dialect)
             if kind == "dimension":
                 # Dialect-correct row limit (LIMIT, TOP or FETCH FIRST).
-                probe = probe_tree.limit(1).sql(dialect=dialect)
+                probe = _nulled(probe_tree).limit(1).sql(dialect=dialect)
         try:
             rows = self._run(ds, probe, max_rows=1)
         except Exception as exc:  # noqa: BLE001
@@ -1055,6 +1263,9 @@ class OntologyService:
         result: dict[str, Any] = {"ok": True, "checked_at": now(), "probe": probe}
         if kind == "filter" and rows:
             result["matching_rows"] = rows[0][0]
+        elif withheld:
+            logger.info("Stored no value of a measure that returns PII: %s", ", ".join(withheld))
+            result["pii_withheld"] = withheld
         elif kind == "measure" and rows:
             result["value_over_whole_table"] = rows[0][0]
         return result
@@ -1089,6 +1300,16 @@ class OntologyService:
         if not expression:
             raise OntologyError("expression is required.")
         validation = self._validate_attribute(ds, t, expression, kind)
+        # The expression is checked as written and stored without the values compared with PII columns.
+        columns = self._query_columns(ds)
+        masked = self._mask_attribute(ds, t, expression, columns)
+        if masked.values:
+            expression = masked.sql
+            validation["probe"] = mask_pii_literals(validation["probe"], columns, self.dialect(ds)).sql
+            description = mask_text(description, masked.values)
+            if description is None and prev:
+                kept = mask_text(prev.get("description"), masked.values)
+                description = kept if kept != prev.get("description") else None
         stamp = now()
         if prev:
             changed = prev["expression"] != expression or (description is not None and description != prev.get("description")) or prev["kind"] != kind
@@ -1112,7 +1333,11 @@ class OntologyService:
             )
         self.store.log("sql_attribute", sid, "upsert", {"term": t["name"], "name": name, "expression": expression})
         saved = self.store.one("SELECT * FROM sql_attribute WHERE id = ?", (sid,))
-        return {"term": t["name"], "sql_attribute": _sql_attr_view(saved)}
+        out = {"term": t["name"], "sql_attribute": _sql_attr_view(saved)}
+        if masked.columns:
+            logger.info("Masked PII values in the SQL attribute %s: %s", sid, ", ".join(masked.columns))
+            out["pii_masked"] = masked.columns
+        return out
 
     # ==================================================================== terms
     def update_term(
@@ -2030,13 +2255,21 @@ class OntologyService:
             "more_values_exist": len(rows) > limit,
         }
 
-    def _validator(self, ds: dict[str, Any]) -> Validator:
+    def _query_columns(self, ds: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every column a query on *ds* can name."""
         columns = self.store.columns_for_datasource(ds["id"]) + builtin_columns(ds.get("dialect"))
         if self.knowledge.is_knowledge(ds):
             columns = columns + self.knowledge.index.pseudo_columns(columns)
+        return columns
+
+    def _query_tables(self, ds: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every table and view a query on *ds* can read."""
+        return self.store.tables(ds["id"]) + builtin_tables(ds.get("dialect"))
+
+    def _validator(self, ds: dict[str, Any]) -> Validator:
         return Validator(
             dialect=self.dialect(ds),
-            catalog_columns=columns,
+            catalog_columns=self._query_columns(ds),
             relationships=self.store.relationships(ds["id"], ("accepted", "proposed", "rejected")),
             attributes=self.store.attributes_for_datasource(ds["id"]),
             sql_attributes=self.store.sql_attributes_for_datasource(ds["id"]),
@@ -2074,17 +2307,28 @@ class OntologyService:
         # that skips validate_sql still hears that 0.18 against a 0-1 rate column is 18%, not 0.18%.
         static = validator.validate(sql, probe=False, scale=True, question=question)
         qid = new_id("q")
+        # The query runs as written; the log keeps it without the values compared with PII columns.
+        masked = mask_pii_literals(sql, self._query_columns(ds), dialect)
+        logged_question = mask_text(question, masked.values)
+        if masked.columns:
+            logger.info("Masked PII values in the logged query %s: %s", qid, ", ".join(masked.columns))
         try:
             result = self.connections.run_readonly(ds, first_statement(sql.strip(), dialect), max_rows=cap)
         except Exception as exc:  # noqa: BLE001
             err = short_error(exc)
-            self.store.insert("query_log", {"id": qid, "datasource_id": ds["id"], "question": question, "sql": sql, "status": "error", "error": err, "executed_at": now()})
+            # A database can quote a value in its message (a failed cast, a bad JSON path), of a column
+            # the query does not name too (a generated column, a view's).
+            read = pii_reads(sql, self._query_tables(ds), self._query_columns(ds), dialect)
+            if read:
+                logger.info("Withheld the database error of the logged query %s: it reads %s", qid, ", ".join(read))
+            logged_error = f"{error_kind(exc)}: [pii]" if read else mask_text(err, masked.values)
+            self.store.insert("query_log", {"id": qid, "datasource_id": ds["id"], "question": logged_question, "sql": masked.sql, "status": "error", "error": logged_error, "executed_at": now()})
             raise OntologyError(f"The database returned an error: {err}. Call validate_sql for details.") from exc
         terms_used = [t["term"] for t in static["grounding"].get("terms", [])]
         self.store.insert(
             "query_log",
             {
-                "id": qid, "datasource_id": ds["id"], "question": question, "sql": sql, "status": "ok",
+                "id": qid, "datasource_id": ds["id"], "question": logged_question, "sql": masked.sql, "status": "ok",
                 "row_count": len(result.rows), "truncated": result.truncated, "terms": terms_used, "executed_at": now(),
             },
         )
@@ -2115,15 +2359,21 @@ class OntologyService:
         q = (question or "").strip()
         if not q:
             raise OntologyError("question is required.")
+        masked = mask_pii_literals(sql.strip(), self._query_columns(ds), self.dialect(ds))
+        q, note = mask_text(q, masked.values), mask_text(note, masked.values)
         prev = self.store.one("SELECT id FROM example_query WHERE datasource_id = ? AND lower(question) = lower(?)", (ds["id"], q))
         if prev:
-            self.store.update("example_query", prev["id"], {"sql": sql.strip(), "note": note})
+            self.store.update("example_query", prev["id"], {"sql": masked.sql, "note": note})
             eid = prev["id"]
         else:
             eid = new_id("ex")
-            self.store.insert("example_query", {"id": eid, "datasource_id": ds["id"], "question": q, "sql": sql.strip(), "note": note, "created_at": now()})
+            self.store.insert("example_query", {"id": eid, "datasource_id": ds["id"], "question": q, "sql": masked.sql, "note": note, "created_at": now()})
         self.store.log("example_query", eid, "upsert", {"question": q})
-        return {"saved": {"id": eid, "question": q}, "examples": len(self.store.examples(ds["id"]))}
+        out = {"saved": {"id": eid, "question": q}, "examples": len(self.store.examples(ds["id"]))}
+        if masked.columns:
+            logger.info("Masked PII values in the example query %s: %s", eid, ", ".join(masked.columns))
+            out["pii_masked"] = masked.columns
+        return out
 
     # ======================================================== export / import
     def export_ontology(self, datasource: str | None = None, fmt: str = "yaml") -> dict[str, Any]:
@@ -2406,6 +2656,11 @@ def _attributes_in_several_tables(term_views: list[dict[str, Any]]) -> list[str]
                     "use the one from the table (or records) the question names."
                 )
     return notes[:8]
+
+
+def _nulled(tree: exp.Expression) -> exp.Expression:
+    """*tree* with the "?" of a masked value as NULL, so a stored expression can be checked again."""
+    return tree.transform(lambda n: exp.Null() if isinstance(n, exp.Placeholder) else n)
 
 
 def _sql_attr_view(s: dict[str, Any]) -> dict[str, Any]:

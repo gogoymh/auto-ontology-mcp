@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Block commits that ruff would fail in CI. Enable once per clone:
+#   scripts/install-hooks.sh
+root="$(git rev-parse --show-toplevel)"
+# Put back lint shims a tool's rebuilt hooks folder lost (e.g. Preconquer's merge
+# folder), so the merge that follows this commit is linted too. Never blocks.
+if [ -f "$root/scripts/install-hooks.sh" ]; then
+  bash "$root/scripts/install-hooks.sh" --repair >/dev/null 2>&1 || true
+fi
+exec bash "$root/scripts/check.sh"

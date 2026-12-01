@@ -37,7 +37,10 @@ PII_ARG = (
     "Columns whose values are personal data, as case-insensitive globs: 'email' (that column in every table), "
     "'users.phone', 'hr.staff.*'; '!users.nickname' removes a tag. Tagged columns are never sampled or stored, and "
     "lookup_values and validate_sql do not return their values. Saved with the datasource and added to "
-    "AUTO_ONTOLOGY_PII_COLUMNS; a tag stays until a '!' pattern removes it."
+    "AUTO_ONTOLOGY_PII_COLUMNS; a tag stays until a '!' pattern removes it. A scan and a server start also tag "
+    "columns whose name states personal data (email, phone, ssn, date_of_birth, card_number, password, ...), except "
+    "in the knowledge store; a scan lists them in pii_auto_tagged. '!' turns that off for a column. A view column whose "
+    "values come from a tagged column (login AS handle, UPPER(login)) is tagged with it and listed in pii_inherited."
 )
 
 DatasourceArg = Annotated[
@@ -308,7 +311,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         delete: Annotated[bool, Field(description="Set true to permanently delete this SQL attribute.")] = False,
         datasource: DatasourceArg = None,
     ) -> dict[str, Any]:
-        """Create, update, certify, or permanently delete a named SQL expression attached to a Term. Use to persist candidates from suggest_sql_attributes or reusable business metrics; use save_example_query for full question-and-SQL pairs and update_term for Term definitions. Probes the expression read-only against the database before saving and rejects broken SQL without saving. Editing a certified attribute's expression resets it to draft; delete=true removes it permanently."""
+        """Create, update, certify, or permanently delete a named SQL expression attached to a Term. Use to persist candidates from suggest_sql_attributes or reusable business metrics; use save_example_query for full question-and-SQL pairs and update_term for Term definitions. Probes the expression read-only against the database before saving and rejects broken SQL without saving. Editing a certified attribute's expression resets it to draft; delete=true removes it permanently. Values compared with PII columns are stored as ? (in the description as [pii]) and the columns are listed in pii_masked."""
         return svc.save_sql_attribute(term, name, expression, description, kind, status, delete, datasource)
 
     @tool(WRITE_DESTRUCTIVE, title="Edit, certify, or delete a Term")
@@ -408,7 +411,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         status: Annotated[Literal["draft", "certified", "deprecated"] | None, Field(description="Set 'certified' only when the user explicitly confirms.")] = None,
         datasource: Annotated[str | None, Field(description="Target datasource; defaults to 'knowledge', or pass a database datasource to document its Terms.")] = None,
     ) -> dict[str, Any]:
-        """Create or update a concept Term with a one-sentence definition, markdown wiki body, typed relations, and source provenance. Use for ideas, frameworks, or documenting existing entity Terms; use define_entity and add_records for countable facts, save_passages for document excerpts, and update_term(delete=true) to delete a Term. body replaces existing prose while append_body adds to it; missing relation targets are created as empty stub concepts. Editing a certified concept resets its status to draft."""
+        """Create or update a concept Term with a one-sentence definition, markdown wiki body, typed relations, and source provenance. Use for ideas, frameworks, or documenting existing entity Terms; use define_entity and add_records for countable facts, save_passages for document excerpts, and update_term(delete=true) to delete a Term. body replaces existing prose while append_body adds to it; missing relation targets are created as empty stub concepts. Editing a certified concept resets its status to draft. Values that code in the text compares with PII columns are stored as ? and listed in pii_masked."""
         src = source.model_dump(exclude_none=True) if isinstance(source, SourceInput) else source
         rels = [r.model_dump() for r in relations] if relations else None
         removes = [r.model_dump() for r in remove_relations] if remove_relations else None
@@ -579,7 +582,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         note: Annotated[str | None, Field(description="Optional rationale explaining business rules, filters, or exclusions in this SQL.")] = None,
         datasource: DatasourceArg = None,
     ) -> dict[str, Any]:
-        """Store a user-confirmed question and SQL pair so get_query_context surfaces it for similar future questions and suggest_sql_attributes can mine reusable logic from it. Call only after the user confirms an answer is correct; use save_sql_attribute for standalone reusable expressions instead. Validates the SQL against the ontology and database first (saving nothing if validation fails); saving the same question again updates its SQL in place."""
+        """Store a user-confirmed question and SQL pair so get_query_context surfaces it for similar future questions and suggest_sql_attributes can mine reusable logic from it. Call only after the user confirms an answer is correct; use save_sql_attribute for standalone reusable expressions instead. Validates the SQL against the ontology and database first (saving nothing if validation fails); saving the same question again updates its SQL in place. Values compared with PII columns are stored as ? (in the question and note as [pii]) and the columns are listed in pii_masked."""
         return svc.save_example_query(question, sql, note, datasource)
 
     # --------------------------------------------------------- import/export

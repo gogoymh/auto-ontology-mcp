@@ -16,6 +16,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .datasources import error_kind
 from .naming import compact, compact_singular, id_base, split_words
 from .profiling import is_numeric_type, is_text_type
 
@@ -327,6 +328,16 @@ def candidate_pairs(
     return candidates, unlinked
 
 
+# Starts the evidence reason of a failed value probe; a database error message can follow it.
+PROBE_FAILED = "value probe failed: "
+
+
+def _holds_pii(candidate: Candidate) -> bool:
+    # A table with a PII column counts, and a view over one: a column computed from it can quote it
+    # without being tagged.
+    return any(side.get("pii") or side["table"].get("pii") for side in (candidate.source, candidate.target))
+
+
 def probe_containment(
     candidate: Candidate,
     run: Callable[[str], list[list[Any]]],
@@ -345,7 +356,9 @@ def probe_containment(
     try:
         rows = run(sql)
     except Exception as exc:  # noqa: BLE001
-        candidate.reasons.append(f"value probe failed: {str(exc).splitlines()[0][:160]}")
+        # The message can quote a key value, so a PII column leaves only the error's kind and code.
+        message = f"{error_kind(exc)}: [pii]" if _holds_pii(candidate) else str(exc).splitlines()[0][:160]
+        candidate.reasons.append(PROBE_FAILED + message)
         return
     if not rows:
         return

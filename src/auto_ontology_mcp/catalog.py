@@ -8,19 +8,25 @@ deterministic half of relationship resolution. Nothing here calls a model.
 from __future__ import annotations
 
 import fnmatch
+import json
 import logging
+import sqlite3
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import sqlalchemy as sa
 
 from . import inference
 from .config import split_patterns
 from .datasources import (
+    WITHHELD_ERROR,
     Connections,
+    builtin_columns,
+    builtin_tables,
+    error_kind,
     native_name,
     qualified_name,
     quote_ident,
@@ -28,8 +34,14 @@ from .datasources import (
     short_error,
     sqlglot_dialect,
 )
-from .profiling import EMPTY_PROFILE, LOW_CARDINALITY_MAX, pii_column_names, profile_rows
-from .sqlcheck import transpile
+from .profiling import (
+    EMPTY_PROFILE,
+    LOW_CARDINALITY_MAX,
+    pii_column_names,
+    pii_name_rule,
+    profile_rows,
+)
+from .sqlcheck import inherited_pii, pii_tables, traced_lineage, transpile, view_sources
 from .store import Store, new_id, now
 
 logger = logging.getLogger(__name__)
@@ -114,7 +126,8 @@ class PiiPatterns:
     Case-insensitive globs like :class:`TableFilter`, matched by how many dots a pattern has:
     ``email`` matches a column name in any table, ``users.*`` a table's columns and
     ``hr.staff.ssn`` a schema-qualified column. ``!pattern`` removes the tag. A column no pattern
-    names keeps the tag it has, so a client without the patterns never lifts one.
+    names keeps the tag it has, so a client without the patterns never lifts one; a scan also
+    tags the columns :func:`~.profiling.pii_name_rule` names.
     """
 
     include: tuple[str, ...] = ()
@@ -157,6 +170,27 @@ class _Probe:
     row_count: Any
     warnings: list[str]
     ok: bool
+    withheld: bool = False  # the PII tags were unreadable, so the stored profiles are to be deleted
+
+
+PROFILING = "Profiling "
+PROFILING_FAILED = " failed: "
+
+
+def _profiling_warning(table: str, exc: BaseException, pii: bool) -> str:
+    """The warning of a failed profile. A database can quote a value in its message, even of a column
+    left out of the SELECT (a generated column computed from it, a view's), so a table with PII and a
+    view over one keep none of it.
+    """
+    return f"{PROFILING}{table}{PROFILING_FAILED}{f'{error_kind(exc)}: [pii]' if pii else short_error(exc)}"
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _ascii_fold(name: Any) -> str:
+    """Fold a name as SQLite compares identifiers: ASCII letters only."""
+    return str(name).translate(_ASCII_LOWER)
 
 
 def _qualified_label(c: dict[str, Any]) -> str:
@@ -198,10 +232,13 @@ class Scanner:
         tables: TableFilter | None = None,
         workers: int | None = None,
         pii: PiiPatterns | None = None,
+        auto_pii: bool = False,
     ) -> dict[str, Any]:
         """Read the schema. With *tables*, only matching tables and views are read; tables
-        scanned earlier that fall outside the filter stay in the catalog untouched. *workers*
-        reads and profiles that many tables at once; the result does not depend on it."""
+        scanned earlier that fall outside the filter stay in the catalog untouched. Of what a
+        scanned view reads that the scan does not, only the column names and a view's definition
+        are read, to trace its columns. *workers* reads and profiles that many tables at once; the
+        result does not depend on it. *auto_pii* tags columns by their names as well as by *pii*."""
         workers = max(1, workers or self.workers)
         engine = self.connections.engine(ds)
         backend = engine.dialect.name
@@ -241,6 +278,10 @@ class Scanner:
             except Exception:  # noqa: BLE001
                 shadow = set()
         tasks: list[tuple[Any, Any, str]] = []
+        # Every table and view listed, by folded schema and name, as the inspector names it: a
+        # scanned view can read one the filter leaves out. Two names that differ only in case
+        # stay two, so neither is taken for the other.
+        listings: dict[str, dict[str, dict[Any, tuple[Any, Any, str]]]] = {}
         for schema in schema_list:
             try:
                 names = [(n, "table") for n in inspector.get_table_names(schema=schema)]
@@ -249,7 +290,9 @@ class Scanner:
                 warnings.append(f"Could not list tables in schema {schema!r}: {short_error(exc)}")
                 unlisted.add(native(schema) or "")
                 continue
+            listing = listings.setdefault((native(schema) or "").casefold(), {})
             for name, kind in names:
+                listing.setdefault(native(name).casefold(), {})[name] = (schema, name, kind)
                 if backend == "sqlite" and (name.startswith("sqlite_") or name in shadow):
                     continue
                 if tables is not None and not tables.matches(native(schema), native(name), login_schema):
@@ -279,6 +322,8 @@ class Scanner:
                 comment = None
             # Store names as the database spells them (Oracle: CUSTOMERS, not customers).
             cols = [{**c, "name": native(c["name"])} for c in cols]
+            if backend == "sqlite":
+                self._sqlite_storage_types(engine, schema, name, cols)
             fks = [
                 {
                     **fk,
@@ -289,14 +334,69 @@ class Scanner:
                 }
                 for fk in fks
             ]
+            sources = definition = None
+            if kind == "view":
+                try:
+                    definition = found.get_view_definition(name, schema=schema)
+                    sources = view_sources(definition, sqlglot_dialect(backend))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Could not read the definition of view %s.%s: %s", schema or "", name, error_kind(exc))
+                if sources is None:
+                    logger.info("Unknown sources of view %s.%s: errors of its queries are withheld", schema or "", name)
             return (
                 {
                     "schema": native(schema) or "", "name": native(name), "kind": kind, "columns": cols,
+                    "view_sources": sources, "view_definition": definition,
                     "pk": native_cols(pk), "fks": fks, "comment": comment,
                 },
                 None,
                 None,
             )
+
+        read_outside: dict[tuple[Any, Any], dict[str, Any] | None] = {}
+
+        def outside(db: str, name: str, view_schema: str) -> dict[str, Any] | None:
+            """The table or view this scan did not read that *db*.*name* is to a view in *view_schema*,
+            read as far as tracing needs: its column names and a view's definition, no row. None
+            when it is not listed, cannot be read, or is one of two the name could mean."""
+            # Unqualified, databases look in the schema of the view or in the login's.
+            places = (db,) if db else (view_schema, login_schema if view_schema else "")
+            hits: list[tuple[Any, Any, str]] = []
+            for key, place in {place.casefold(): place for place in places}.items():
+                if key not in listings:
+                    listing = listings[key] = {}
+                    try:
+                        for kind, names_of in (("table", inspector.get_table_names), ("view", inspector.get_view_names)):
+                            for n in names_of(schema=place or None):
+                                listing.setdefault(native(n).casefold(), {})[n] = (place or None, n, kind)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Could not list schema %r, which a scanned view reads: %s", place, error_kind(exc))
+                hits += listings[key].get(name.casefold(), {}).values()
+            if len(hits) != 1:
+                logger.info(
+                    "A scanned view reads %s, which is %s: its columns over it are withheld",
+                    f"{db}.{name}" if db else name, "ambiguous" if hits else "not listed",
+                )
+                return None
+            schema, raw, kind = hits[0]
+            if (schema, raw) not in read_outside:
+                record = None
+                try:
+                    definition = inspector.get_view_definition(raw, schema=schema) if kind == "view" else None
+                    record = {
+                        "schema": native(schema) or "", "name": native(raw), "kind": kind,
+                        "columns": [{"name": native(c["name"])} for c in inspector.get_columns(raw, schema=schema)],
+                        "view_definition": definition,
+                        "view_sources": view_sources(definition, sqlglot_dialect(backend)) if kind == "view" else None,
+                    }
+                    logger.info("Read the columns of %s %s.%s outside the scan to trace a view over it", kind, schema or "", raw)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not read %s.%s, which a scanned view reads: %s; its columns over it are withheld",
+                        schema or "", raw, error_kind(exc),
+                    )
+                read_outside[schema, raw] = record
+            return read_outside[schema, raw]
 
         if workers > 1 and len(tasks) > 1:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scan") as pool:
@@ -317,9 +417,11 @@ class Scanner:
         table_ids = self._upsert_catalog(
             ds, extracted, tables, unread=unread, unlisted=unlisted, login_schema=login_schema
         )
-        self._sync_declared_fks(ds, extracted, table_ids, warnings)
-        # Tags go on before anything is sampled, so a column named PII is never read.
-        pii_summary = self.tag_pii(ds, pii)
+        self._sync_declared_fks(ds, extracted, table_ids, warnings, backend=backend)
+        self._trace_views(ds, extracted, table_ids, backend, outside)
+        # Tags go on before anything is sampled, so a column named PII is never read, nor a view
+        # column that hands one out.
+        pii_summary = self.tag_pii({**ds, "dialect": backend}, pii, auto=auto_pii)
 
         profiled = 0
         if profile:
@@ -331,6 +433,8 @@ class Scanner:
                 if probe.ok:
                     self._commit_probe(table, probe)
                     profiled += 1
+        # After the profiles, so one rewrite covers both the new tags and unreadable ones.
+        self.store.scrub()
 
         inferred_summary: dict[str, Any] = {}
         if infer:
@@ -348,7 +452,7 @@ class Scanner:
             "tables": len(extracted),
             "columns": sum(len(t["columns"]) for t in extracted),
             "profiled_tables": profiled,
-            **({"pii_columns": pii_summary["pii_columns"]} if pii_summary["pii_columns"] else {}),
+            **{k: pii_summary[k] for k in ("pii_columns", "pii_auto_tagged", "pii_inherited") if pii_summary[k]},
             **({"table_filter": tables.patterns, "skipped_by_filter": skipped} if tables is not None else {}),
             **inferred_summary,
             "warnings": warnings[:30],
@@ -379,12 +483,13 @@ class Scanner:
                         {
                             "id": tid, "datasource_id": ds["id"], "schema_name": t["schema"], "name": t["name"],
                             "table_type": t["kind"], "description": t["comment"], "pk": pk, "pk_inferred": 0,
+                            "view_sources": t["view_sources"],
                         },
                         con,
                     )
                 else:
                     tid = row["id"]
-                    values: dict[str, Any] = {"table_type": t["kind"]}
+                    values: dict[str, Any] = {"table_type": t["kind"], "view_sources": t["view_sources"]}
                     if t["comment"]:
                         values["description"] = t["comment"]
                     if pk or not row.get("pk_inferred"):
@@ -430,29 +535,224 @@ class Scanner:
                     con.execute("DELETE FROM catalog_table WHERE id = ?", (row["id"],))
         return seen
 
+    def _trace_views(
+        self, ds: dict[str, Any], extracted: list[dict[str, Any]], table_ids: dict[tuple[str, str], str], backend: str,
+        outside: Callable[[str, str, str], dict[str, Any] | None],
+    ) -> None:
+        """Store which columns feed each column of the views just read (see sqlcheck.traced_lineage).
+
+        After the catalog rows are written, since a view is read against the columns of what it
+        names; *outside* reads what it names that the catalog lacks. Only the lineage is kept: a
+        definition can hold values in its literals.
+
+        What the catalog holds and the scan did not read is read again where a view just read
+        reads it (see _reread): the catalog has it as an earlier scan left it. A view's definition
+        may hand out other columns by now, so it is traced again, and one that cannot be read is
+        stored as a view of unknown sources: nothing that comes through it is sampled. A table may
+        have other columns, or the same in another order, which is the order a star over it hands
+        them out in: the views are traced by the column names it has now, and the catalog keeps its
+        rows as they are. Where a table cannot be read, what a view reads from it is untraced, and
+        the view is stored as one of unknown sources, so those columns are not sampled either.
+        """
+        views = [t for t in extracted if t["kind"] == "view"]
+        if not views:
+            return
+        dialect = sqlglot_dialect(backend)
+        reread, tables, blind = self._reread(ds, views, table_ids, outside)
+        again = {table_id: view for table_id, view in reread.items() if view is not None}
+        of_table: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for c in [*self.store.columns_for_datasource(ds["id"]), *builtin_columns(backend)]:
+            # What was read again is traced by the columns it has now, as is a star over it. A table
+            # that could not be read has none to go by.
+            if c["table_id"] not in again and c["table_id"] not in tables:
+                of_table[c["table_name"].casefold()].append(c)
+        for source in [*again.values(), *(table for table in tables.values() if table is not None)]:
+            of_table[source["name"].casefold()] += [
+                {"schema_name": source["schema"], "table_name": source["name"], "name": c["name"], "data_type": None}
+                for c in source["columns"]
+            ]
+
+        def lineage_of(view: dict[str, Any]) -> dict[str, list[list[str]] | None] | None:
+            return traced_lineage(view, lambda name: of_table.get(name.casefold(), []), outside, dialect)
+
+        # Traced before the store is written to: reading a source outside the catalog is a round trip.
+        lineages = [lineage_of(t) for t in views]
+        traced_again = {table_id: lineage_of(view) for table_id, view in again.items()}
+        with self.store.tx() as con:
+            for t, lineage in zip(views, lineages):
+                table_id = table_ids[t["schema"], t["name"]]
+                values: dict[str, Any] = {"view_lineage": lineage}
+                if table_id in blind:
+                    values["view_sources"] = None
+                self.store.update("catalog_table", table_id, values, con)
+            for table_id, view in reread.items():
+                sources = None if view is None or table_id in blind else view["view_sources"]
+                values = {"view_sources": sources, "view_lineage": traced_again.get(table_id)}
+                self.store.update("catalog_table", table_id, values, con)
+        traced = sum(lineage is not None for lineage in lineages)
+        logger.info("Traced the column lineage of %d of %d views of %s", traced, len(views), ds["name"])
+        if reread:
+            logger.info(
+                "Traced again %d catalog views of %s that the scan left out and its views read; %d could not be read",
+                len(reread), ds["name"], len(reread) - len(again),
+            )
+        if tables:
+            logger.info(
+                "Read again the columns of %d catalog tables of %s that the scan did not read and its views read; "
+                "%d could not be read",
+                len(tables), ds["name"], sum(table is None for table in tables.values()),
+            )
+        if blind:
+            logger.warning(
+                "%d views of %s read a table that could not be read again: their columns over it are withheld "
+                "until a scan can read it",
+                len(blind), ds["name"],
+            )
+
+    def _reread(
+        self, ds: dict[str, Any], views: list[dict[str, Any]], table_ids: dict[tuple[str, str], str],
+        outside: Callable[[str, str, str], dict[str, Any] | None],
+    ) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, Any] | None], set[str]]:
+        """What the catalog holds that this scan did not read (*table_ids* has what it read) and
+        *views* read, as *outside* reads it from the database now: the views by id, then the tables
+        by id, each None where it cannot be read as what the catalog has it as. Last, the ids of
+        the catalog views that read a table that cannot be read.
+
+        Followed from view to view, through those the catalog lacks too: any of them can read
+        something the catalog holds. No row is read, only definitions and column names.
+        """
+        by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for t in self.store.tables(ds["id"]):
+            by_name[t["name"].casefold()].append(t)
+        scanned = set(table_ids.values())
+        reread: dict[str, dict[str, Any] | None] = {}
+        tables: dict[str, dict[str, Any] | None] = {}
+        blind: set[str] = set()
+        walked: set[tuple[str, str]] = set()
+        # Each view with its id in the catalog, None for one the catalog does not hold as a view.
+        queue: list[tuple[dict[str, Any], str | None]] = [(view, table_ids[view["schema"], view["name"]]) for view in views]
+
+        def follow(source: dict[str, Any] | None) -> None:
+            if source is not None and source["kind"] == "view" and (source["schema"], source["name"]) not in walked:
+                walked.add((source["schema"], source["name"]))
+                queue.append((source, None))
+
+        while queue:
+            view, view_id = queue.pop()
+            for db, name in view.get("view_sources") or []:
+                hits = [
+                    t for t in by_name.get(name.casefold(), [])
+                    if not db or not t["schema_name"] or t["schema_name"].casefold() == db.casefold()
+                ]
+                if not hits:
+                    follow(outside(db, name, view["schema"]))
+                for t in hits:
+                    if t["id"] in scanned:
+                        continue
+                    kind = "view" if t["table_type"] == "view" else "table"
+                    found = reread if kind == "view" else tables
+                    if t["id"] not in found:
+                        source = outside(t["schema_name"] or "", t["name"], "")
+                        found[t["id"]] = source if source is not None and source["kind"] == kind else None
+                        if found[t["id"]] is None:
+                            logger.warning(
+                                "Could not read %s %s.%s again, which the scan did not read and a scanned view reads: %s",
+                                kind, t["schema_name"] or "", t["name"],
+                                "its sources are unknown until it can be read" if kind == "view"
+                                else "the view columns over it are withheld until it can be read",
+                            )
+                        if kind == "view" and found[t["id"]] is not None:
+                            queue.append((source, t["id"]))
+                        elif kind == "table":
+                            # A view by now: the views over it are traced through it, to what it reads.
+                            follow(source)
+                    if kind == "table" and found[t["id"]] is None and view_id is not None:
+                        blind.add(view_id)
+        return reread, tables, blind
+
     def _column_index(self, ds: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
         return {
             ((c["schema_name"] or ""), c["table_name"], c["name"]): c
             for c in self.store.columns_for_datasource(ds["id"])
         }
 
+    def _sqlite_storage_types(self, engine: sa.Engine, schema: Any, table: Any, cols: list[dict[str, Any]]) -> None:
+        """Columns declared without a type reflect as NullType ('NULL'): give them the storage
+        class typeof() reports for the first non-null value among the sampled rows."""
+        untyped = [c for c in cols if isinstance(c.get("type"), sa.types.NullType)]
+        if not untyped:
+            return
+        source = qualified_name(schema, table)
+        picks = ", ".join(
+            f"(SELECT typeof({quote_ident(c['name'])}) FROM (SELECT {quote_ident(c['name'])} FROM {source} "
+            f"LIMIT {int(self.sample_rows)}) WHERE {quote_ident(c['name'])} IS NOT NULL LIMIT 1)"
+            for c in untyped
+        )
+        try:
+            with engine.connect() as conn:
+                row = conn.exec_driver_sql(f"SELECT {picks}").fetchone()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not sample the storage types of untyped columns in %s: %s", table, error_kind(exc))
+            return
+        for col, kind in zip(untyped, row or ()):
+            if kind and kind != "null":
+                col["type"] = kind.upper()
+                logger.info("Untyped column %s.%s stored as %s, from a sampled value", table, col["name"], col["type"])
+
     def _sync_declared_fks(
-        self, ds: dict[str, Any], extracted: list[dict[str, Any]], table_ids: dict[tuple[str, str], str], warnings: list[str]
+        self,
+        ds: dict[str, Any],
+        extracted: list[dict[str, Any]],
+        table_ids: dict[tuple[str, str], str],
+        warnings: list[str],
+        *,
+        backend: str | None = None,
     ) -> None:
         index = self._column_index(ds)
+        sqlite = (backend or ds.get("dialect")) == "sqlite"
+        # SQLite matches table and column names folding ASCII letters only (Ü and ü stay two
+        # names), and REFERENCES parent without a column list means the parent's primary key.
+        folded: dict[tuple[str, str], dict[str, Any]] = {}
+        if sqlite:
+            for (schema, table, col), c in index.items():
+                entry = folded.setdefault((schema, _ascii_fold(table)), {"name": table, "cols": {}, "pk": c.get("table_pk")})
+                entry["cols"].setdefault(_ascii_fold(col), col)
         with self.store.tx() as con:
             for t in extracted:
                 for fk in t["fks"]:
                     target_schema = fk.get("referred_schema") or t["schema"]
-                    if ds.get("dialect") == "sqlite" or not t["schema"]:
+                    if sqlite or not t["schema"]:
                         target_schema = fk.get("referred_schema") or ""
-                    pairs = zip(fk.get("constrained_columns") or [], fk.get("referred_columns") or [])
-                    for src, dst in pairs:
+                    target = fk.get("referred_table")
+                    constrained = list(fk.get("constrained_columns") or [])
+                    referred = list(fk.get("referred_columns") or [])
+                    if sqlite:
+                        own = folded.get((t["schema"], _ascii_fold(t["name"])))
+                        if own:
+                            constrained = [own["cols"].get(_ascii_fold(c), c) for c in constrained]
+                        parent = folded.get((target_schema, _ascii_fold(target or "")))
+                        if parent:
+                            if parent["name"] != target:
+                                logger.info("Declared FK %s → %s matched catalog table %s", t["name"], target, parent["name"])
+                            target = parent["name"]
+                            referred = [parent["cols"].get(_ascii_fold(c), c) for c in referred]
+                            if not referred:
+                                pk = parent["pk"]
+                                referred = list(json.loads(pk) if isinstance(pk, str) else pk or [])
+                                logger.info("Declared FK %s.%s → %s names no columns: using its primary key %s",
+                                            t["name"], constrained, target, referred)
+                    if constrained and not referred:
+                        warnings.append(
+                            f"Declared FK {t['name']}.{', '.join(map(str, constrained))} → {target} names no referred columns "
+                            "and its primary key is unknown"
+                        )
+                        continue
+                    for src, dst in zip(constrained, referred):
                         s = index.get((t["schema"], t["name"], src))
-                        d = index.get((target_schema, fk.get("referred_table"), dst))
+                        d = index.get((target_schema, target, dst))
                         if not s or not d:
                             warnings.append(
-                                f"Declared FK {t['name']}.{src} → {fk.get('referred_table')}.{dst} points outside the scanned tables"
+                                f"Declared FK {t['name']}.{src} → {target}.{dst} points outside the scanned tables"
                             )
                             continue
                         row = con.execute(
@@ -476,34 +776,225 @@ class Scanner:
                                 con,
                             )
 
-    def tag_pii(self, ds: dict[str, Any], patterns: PiiPatterns | None) -> dict[str, Any]:
+    def tag_pii(self, ds: dict[str, Any], patterns: PiiPatterns | None, *, auto: bool = False) -> dict[str, Any]:
         """Apply *patterns* to the catalog's PII tags and withhold the values of tagged columns.
 
         A column tagged after it was profiled keeps nothing profiling derived from its values:
         a stale ``is_unique`` would still make it a key candidate. Idempotent, and run with no
-        patterns it is the backfill for tags set before this pass existed.
+        patterns it is the backfill for tags set before this pass existed. With *auto*, a column
+        no pattern decides is also tagged when its name matches a rule. ``pii_auto_tagged`` lists
+        every column a rule matched; only the ones newly tagged are logged.
+
+        A view column whose values come from a tagged column is tagged with it, and keeps the
+        columns it comes from in ``pii_from`` (see sqlcheck.inherited_pii). Such a tag is not the
+        column's own: it goes when its sources are untagged, and a ``!`` pattern on the view column
+        keeps it off. ``pii_inherited`` lists these columns. A source a table filter left out of the
+        catalog is judged by its name: the patterns, then with *auto* the name rules. So is a column
+        that a cataloged table or view has gained since the scan that read it; a view column the names
+        say nothing of is followed through the view's lineage. A column of a view the catalog lacks that
+        a view reads is judged and followed the same way.
         """
         tagged, untagged, cleared = [], [], 0
+        by_name: dict[str, str] = {}
+        new_by_name: dict[str, str] = {}
+        inherited: dict[str, list[str]] = {}
+        new_inherited: dict[str, list[str]] = {}
         with self.store.tx() as con:
-            for c in self.store.columns_for_datasource(ds["id"]):
-                label = f"{_qualified_label(c)}.{c['name']}"
+            columns = self.store.columns_for_datasource(ds["id"])
+            labels = {c["id"]: f"{_qualified_label(c)}.{c['name']}" for c in columns}
+            own: set[str] = set()
+            excluded: set[str] = set()
+            for c in columns:
                 decision = patterns.decide(c.get("schema_name"), c["table_name"], c["name"]) if patterns else None
-                pii = bool(c.get("pii")) if decision is None else decision
+                rule = pii_name_rule(c["name"]) if auto and decision is None else None
+                if rule:
+                    by_name[labels[c["id"]]] = rule
+                kept = bool(c.get("pii")) and not c.get("pii_from")
+                if (kept or rule is not None) if decision is None else decision:
+                    own.add(c["id"])
+                elif decision is False:
+                    excluded.add(c["id"])
+            tables = [*self.store.tables(ds["id"]), *builtin_tables(ds.get("dialect"))]
+
+            def outside(schema: str, table: str, column: str) -> bool | None:
+                decision = patterns.decide(schema, table, column) if patterns else None
+                if decision is None:
+                    return True if auto and pii_name_rule(column) else None
+                return decision
+
+            judged = auto or bool(patterns and patterns.include)
+            origins = inherited_pii(tables, columns, own, excluded, outside if judged else None)
+            for c in columns:
+                label = labels[c["id"]]
+                origin = origins.get(c["id"])
+                pii = c["id"] in own or origin is not None
+                values: dict[str, Any] = {}
+                if origin:
+                    inherited[label] = origin
+                if origin != (c.get("pii_from") or None):
+                    values["pii_from"] = origin
                 if pii != bool(c.get("pii")):
-                    self.store.update("catalog_column", c["id"], {"pii": pii}, con)
+                    values["pii"] = pii
                     (tagged if pii else untagged).append(label)
+                    if label in by_name:
+                        new_by_name[label] = by_name[label]
+                    if origin:
+                        new_inherited[label] = origin
+                if values:
+                    self.store.update("catalog_column", c["id"], values, con)
                 if pii and _holds_values(c):
                     self.store.update("catalog_column", c["id"], _stored_empty_profile(), con)
                     cleared += 1
+            if cleared:
+                self.store.mark_scrub(con)
+            if tagged:
+                self.store.mark_mask(con)
+                # Now, before inference writes over these rows and no longer shows what to scrub.
+                self._withhold_errors(con)
         if tagged or untagged or cleared:
             logger.info(
                 "PII tags on %s: %d tagged, %d untagged, %d value profiles cleared",
                 ds["name"], len(tagged), len(untagged), cleared,
             )
+        if new_by_name:
+            logger.info("PII tags on %s by column name: %s", ds["name"], new_by_name)
+        if new_inherited:
+            logger.info("PII tags on %s inherited by view columns: %s", ds["name"], new_inherited)
+            # "users.*" and "unknown sources" stand for a view whose columns could not be told apart.
+            untraced = sum(any(o.endswith(".*") or "." not in o for o in origin) for origin in new_inherited.values())
+            if untraced:
+                logger.info(
+                    "%d view columns of %s could not be traced to their sources and are withheld; "
+                    "a scan reads the view definitions again", untraced, ds["name"],
+                )
         pii_columns = sorted(
             f"{_qualified_label(c)}.{c['name']}" for c in self.store.columns_for_datasource(ds["id"]) if c.get("pii")
         )
-        return {"tagged": tagged, "untagged": untagged, "cleared": cleared, "pii_columns": pii_columns}
+        return {
+            "tagged": tagged, "untagged": untagged, "cleared": cleared, "pii_columns": pii_columns,
+            "pii_auto_tagged": dict(sorted(by_name.items())),
+            "pii_inherited": dict(sorted(inherited.items())),
+        }
+
+    def withhold_errors(self) -> None:
+        """Drop the stored database messages of failed value probes and profiles of tables with PII
+        columns and of the views over them."""
+        with self.store.tx() as con:
+            self._withhold_errors(con)
+
+    def _withhold_errors(self, con: sqlite3.Connection) -> None:
+        holds_pii = self._pii_tables(con)
+        self._withhold_probe_errors(con, holds_pii)
+        self._withhold_scan_errors(con, holds_pii)
+
+    def _pii_tables(self, con: sqlite3.Connection, datasource_id: str | None = None) -> set[str]:
+        """The tables and views whose database errors can quote PII (see sqlcheck.pii_tables), of one
+        datasource or of all. Read through *con*, so the tags its transaction set count.
+        """
+        pii = {row[0] for row in con.execute("SELECT DISTINCT table_id FROM catalog_column WHERE pii")}
+        by_datasource: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in con.execute(
+            "SELECT t.id, t.datasource_id, t.schema_name, t.name, t.table_type, t.view_sources, d.dialect "
+            "FROM catalog_table t JOIN datasource d ON d.id = t.datasource_id "
+            "WHERE ?1 IS NULL OR t.datasource_id = ?1",
+            (datasource_id,),
+        ):
+            table = dict(row)
+            try:
+                table["view_sources"] = json.loads(table["view_sources"] or "null")
+            except ValueError:
+                table["view_sources"] = None  # unknown, like a view scanned before its sources were kept
+            by_datasource[table["datasource_id"]].append(table)
+        found: set[str] = set()
+        for tables in by_datasource.values():
+            # Without a tagged column a datasource has nothing to withhold, whatever its views read.
+            if any(t["id"] in pii for t in tables):
+                found |= pii_tables(tables + builtin_tables(tables[0]["dialect"]), pii)
+        return found
+
+    def _can_quote_pii(self, ds: dict[str, Any], table: dict[str, Any]) -> bool:
+        """Whether the database error of a read of *table* can quote PII. Unreadable tags count."""
+        try:
+            if pii_column_names(self.store.columns(table["id"])):
+                return True
+            with self.store.tx() as con:
+                return table["id"] in self._pii_tables(con, ds["id"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not tell whether %s holds PII, its error is withheld: %s", table["name"], error_kind(exc))
+            return True
+
+    def _withhold_probe_errors(self, con: sqlite3.Connection, holds_pii: set[str]) -> None:
+        like = f"%{inference.PROBE_FAILED}%"
+        found = []  # (statement, row id, reasons)
+        for row in con.execute(
+            "SELECT r.id, r.evidence, s.table_id, t.table_id FROM relationship r "
+            "JOIN catalog_column s ON s.id = r.source_column_id JOIN catalog_column t ON t.id = r.target_column_id "
+            "WHERE r.evidence LIKE ?",
+            (like,),
+        ):
+            if row[2] in holds_pii or row[3] in holds_pii:
+                reasons = json.loads(row[1]).get("reasons") or []
+                found.append(("UPDATE relationship SET evidence = json_set(evidence, '$.reasons', json(?)) WHERE id = ?", row[0], reasons))
+        # Reviewing or deleting a relationship copied its reasons into the changelog, under column labels.
+        pii: dict[str, bool] = {}
+        for c in con.execute(
+            "SELECT c.name, t.id, t.name AS table_name, t.schema_name "
+            "FROM catalog_column c JOIN catalog_table t ON t.id = c.table_id"
+        ):
+            label = f"{_qualified_label(dict(c))}.{c['name']}"
+            pii[label] = pii.get(label, False) or c["id"] in holds_pii
+        for row in con.execute("SELECT seq, detail FROM changelog WHERE entity_type = 'relationship' AND detail LIKE ?", (like,)):
+            detail = json.loads(row[1])
+            # A column no longer in any catalog may have been PII.
+            if pii.get(detail.get("source"), True) or pii.get(detail.get("target"), True):
+                reasons = detail.get("evidence") or []
+                found.append(("UPDATE changelog SET detail = json_set(detail, '$.evidence', json(?)) WHERE seq = ?", row[0], reasons))
+        withheld = 0
+        for statement, row_id, reasons in found:
+            kept = [
+                inference.PROBE_FAILED + "[pii]"
+                if r.startswith(inference.PROBE_FAILED) and not WITHHELD_ERROR.fullmatch(r[len(inference.PROBE_FAILED):])
+                else r
+                for r in reasons
+            ]
+            if kept != reasons:
+                con.execute(statement, (json.dumps(kept, ensure_ascii=False), row_id))
+                withheld += 1
+        if withheld:
+            self.store.mark_scrub(con)
+            logger.info("Withheld %d stored value probe errors", withheld)
+
+    def _withhold_scan_errors(self, con: sqlite3.Connection, holds_pii: set[str]) -> None:
+        """The profiling warnings each scan kept in the changelog."""
+        pii: dict[tuple[str, str], bool] = {}  # (datasource id, table name) of the cataloged tables
+        for t in con.execute(
+            "SELECT t.datasource_id, t.name, t.id FROM catalog_table t "
+            "WHERE EXISTS (SELECT 1 FROM catalog_column c WHERE c.table_id = t.id)"
+        ):
+            pii[t[0], t[1]] = pii.get((t[0], t[1]), False) or t[2] in holds_pii
+        found = []  # (warnings, changelog seq)
+        for row in con.execute(
+            "SELECT seq, entity_id, detail FROM changelog "
+            "WHERE entity_type = 'datasource' AND action = 'scan' AND detail LIKE ?",
+            (f"%{PROFILING}%{PROFILING_FAILED}%",),
+        ):
+            warnings = json.loads(row[2]).get("warnings") or []
+            kept = []
+            for warning in warnings:
+                head, failed, error = warning.partition(PROFILING_FAILED)
+                # A table no longer in the catalog may have had PII columns.
+                if (
+                    failed and head.startswith(PROFILING) and not WITHHELD_ERROR.fullmatch(error)
+                    and pii.get((row[1], head[len(PROFILING):]), True)
+                ):
+                    warning = f"{head}{failed}[pii]"
+                kept.append(warning)
+            if kept != warnings:
+                found.append((json.dumps(kept, ensure_ascii=False), row[0]))
+        if found:
+            con.executemany("UPDATE changelog SET detail = json_set(detail, '$.warnings', json(?)) WHERE seq = ?", found)
+            self.store.mark_scrub(con)
+            logger.info("Withheld the stored profiling errors of %d scans", len(found))
 
     def _profile_table(self, ds: dict[str, Any], table: dict[str, Any], warnings: list[str]) -> bool:
         """Profile one table in place (the knowledge store refreshes its catalog this way)."""
@@ -512,6 +1003,7 @@ class Scanner:
         if not probe.ok:
             return False
         self._commit_probe(table, probe)
+        self.store.scrub()
         return True
 
     def _probe_all(self, ds: dict[str, Any], tables: list[dict[str, Any]], workers: int) -> list[tuple[dict[str, Any], _Probe]]:
@@ -525,7 +1017,7 @@ class Scanner:
             try:
                 return self._probe_table(ds, table)
             except Exception as exc:  # noqa: BLE001
-                return _Probe({}, None, [f"Profiling {table['name']} failed: {short_error(exc)}"], False)
+                return _Probe({}, None, [_profiling_warning(table["name"], exc, self._can_quote_pii(ds, table))], False)
 
         if workers > 1 and len(tables) > 1:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="profile") as pool:
@@ -550,6 +1042,7 @@ class Scanner:
                 table.get("row_count"),
                 [f"Could not read the PII tags of {table['name']}: its values were not sampled and stored profiles were cleared"],
                 True,
+                withheld=True,
             )
         qualified = self._qualify(table)
         dialect = sqlglot_dialect(ds.get("dialect"))
@@ -564,7 +1057,9 @@ class Scanner:
                     max_rows=self.sample_rows,
                 )
             except Exception as exc:  # noqa: BLE001
-                return _Probe({}, None, [f"Profiling {table['name']} failed: {short_error(exc)}"], False)
+                # A view has no tagged column of its own: what it reads decides.
+                holds_pii = bool(pii) or self._can_quote_pii(ds, table)
+                return _Probe({}, None, [_profiling_warning(table["name"], exc, holds_pii)], False)
             stats.update(profile_rows(columns, result.columns, result.rows, pii))
         else:
             logger.info("Every column of %s is tagged PII: skipping value sampling", table["name"])
@@ -599,6 +1094,8 @@ class Scanner:
         """Write one table's profile. Serial, in table order, in one transaction."""
         by_name = {c["name"]: c for c in self.store.columns(table["id"])}
         with self.store.tx() as con:
+            if probe.withheld and any(_holds_values(c) for c in by_name.values()):
+                self.store.mark_scrub(con)
             for name, s in probe.stats.items():
                 col = by_name.get(name)
                 if not col:
@@ -630,6 +1127,10 @@ class Scanner:
         filtered scan stays fast on a large catalog."""
         tables = self.store.tables(ds["id"])
         columns_by_table = {t["id"]: self.store.columns(t["id"]) for t in tables}
+        with self.store.tx() as con:
+            holds_pii = self._pii_tables(con, ds["id"])
+        for t in tables:
+            t["pii"] = t["id"] in holds_pii
 
         # 1. Primary keys the schema does not declare.
         inferred_pks = []

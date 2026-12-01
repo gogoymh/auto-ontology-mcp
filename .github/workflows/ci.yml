@@ -9,6 +9,22 @@ on:
     - cron: "17 18 * * *"
 
 jobs:
+  # Required status check on main (ruleset "Protect main"): a lint error blocks the merge.
+  # Same script as the local git hooks: without .venv it runs uvx ruff@<version in uv.lock>,
+  # so CI and local lint cannot pick different ruff versions (and no dependency sync is needed).
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+      - run: scripts/check.sh --output-format=github
+      # Fails the required check when any workflow uses an action that is not node24/composite/docker,
+      # so a new node20 action is caught in its pull request instead of by a later deprecation warning.
+      - name: Check action runtimes
+        run: scripts/check_action_runtimes.sh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   test:
     runs-on: ubuntu-latest
     services:
@@ -20,11 +36,11 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.0
       - run: uv sync --extra postgres --extra duckdb
       - run: uv run pytest -q
         env:

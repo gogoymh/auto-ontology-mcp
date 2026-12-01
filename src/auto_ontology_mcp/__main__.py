@@ -25,7 +25,8 @@ TABLES_HELP = (
 
 PII_HELP = (
     "comma-separated globs of columns holding personal data, e.g. 'email,users.phone,!users.nickname': never sampled "
-    "or returned by the server's probes (added to AUTO_ONTOLOGY_PII_COLUMNS, saved with the datasource)"
+    "or returned by the server's probes (added to AUTO_ONTOLOGY_PII_COLUMNS, saved with the datasource). Columns named "
+    "like email, phone or ssn are tagged without it (not in the knowledge store); '!pattern' turns that off"
 )
 
 

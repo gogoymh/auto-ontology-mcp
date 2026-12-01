@@ -16,6 +16,8 @@ The following parts are adapted from Auto Ontology source files:
 - Column profiling, date format inference and withholding the values of
   PII-tagged columns (src/auto_ontology_mcp/profiling.py), from
   semantic/visit_enter.py and semantic/date_format.py.
+- Tagging columns as PII by their names (src/auto_ontology_mcp/profiling.py:
+  pii_name_rule), from the direct rules of pii_detection/rules.py.
 - Foreign key candidates and their value-containment probe
   (src/auto_ontology_mcp/inference.py), following semantic/fk_suggester.py and
   semantic/semantic_fk.py.

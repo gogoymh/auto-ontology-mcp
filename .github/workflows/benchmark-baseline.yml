@@ -20,8 +20,8 @@ jobs:
     env:
       BENCHMARK_LABEL: runner-${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
       # Same install and command as the ci compare step, so the numbers match what ci measures.
       - run: uv sync --extra postgres --extra duckdb
       - name: Measure default mode
@@ -30,7 +30,7 @@ jobs:
           --repeats 5
           --output out/default-${{ matrix.runner }}.json
       - name: Cache fastembed model
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/fastembed-cache
           key: ${{ runner.os }}-fastembed-paraphrase-multilingual-MiniLM-L12-v2
@@ -45,7 +45,7 @@ jobs:
         env:
           AUTO_ONTOLOGY_EMBEDDING_CACHE: ${{ runner.temp }}/fastembed-cache
           FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed-cache
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: run-${{ matrix.runner }}
           path: out/
@@ -54,10 +54,10 @@ jobs:
     needs: measure
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
       - run: uv sync
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: run-*
           path: out
@@ -75,7 +75,7 @@ jobs:
           --compare-only out/committed.json benchmarks/baseline.json
           --format markdown --summary-file "$GITHUB_STEP_SUMMARY"
           || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: baseline
           path: benchmarks/baseline.json

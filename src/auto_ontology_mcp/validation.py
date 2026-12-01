@@ -10,6 +10,7 @@ that need only the parsed query are in ``structure.py``.
 from __future__ import annotations
 
 import difflib
+import json
 import re
 from typing import Any, Callable
 
@@ -362,6 +363,8 @@ class Validator:
                 for one_side, many_side in fanned:
                     if any(v.table.casefold() == many_side[1].casefold() for v in values):
                         continue  # the value is computed per row of the many side (qty * unit_cost): no fan-out
+                    if self._one_row_per_key(analysis, agg, many_side[1], one_side[1]):
+                        continue  # WHERE line_no = 1 keeps one many-side row per join key
                     one_key = (one_side[0].casefold(), one_side[1].casefold())
                     many_key = (many_side[0].casefold(), many_side[1].casefold())
                     same_table = col.table.casefold() == one_side[1].casefold() and (
@@ -414,7 +417,7 @@ class Validator:
                 for v in sorted(edges.get(u, ())):
                     if v not in scope or v in reached:
                         continue
-                    if (u, v) not in one_to_many:
+                    if (u, v) not in one_to_many or self._one_row_per_key(analysis, agg, v, u):
                         reached.add(v)  # many-to-one (or one-to-one): one row per aggregated row
                         queue.append(v)
                         continue
@@ -437,6 +440,33 @@ class Validator:
                     f"{agg_tables} and {listed} are related only through {parent}: aggregate each one-to-many "
                     f"branch in its own subquery or CTE, then join the results on {parent}."
                 )
+
+    def _one_row_per_key(self, analysis: Analysis, agg: dict[str, Any], many: str, one: str) -> bool:
+        """Whether the aggregate's own scope fixes table *many* to at most one row per join key with
+        *one*: a unique column of *many*, or every column of its composite primary key other than the
+        join columns, set to a single literal (``= 1`` or ``IN (1)``)."""
+        many_cf, one_cf = many.casefold(), one.casefold()
+        pinned = {p.column.casefold() for p in agg.get("pinned") or [] if p.table.casefold() == many_cf}
+        if not pinned:
+            return False
+        rows = [c for k, c in self.cols.items() if k[1] == many_cf]
+        if any(c.get("is_unique") and c["name"].casefold() in pinned for c in rows):
+            return True
+        pk = next((c.get("table_pk") for c in rows if c.get("table_pk")), None)
+        if isinstance(pk, str):
+            try:
+                pk = json.loads(pk)
+            except ValueError:
+                pk = None
+        if not isinstance(pk, list) or len(pk) < 2:
+            return False
+        joined = set()
+        for a, b, _origin in analysis.joins:
+            for x, y in ((a, b), (b, a)):
+                if x.table.casefold() == many_cf and y.table.casefold() == one_cf:
+                    joined.add(x.column.casefold())
+        rest = {str(k).casefold() for k in pk} - joined
+        return bool(joined) and bool(rest) and rest <= pinned
 
     @staticmethod
     def _branch(edges: dict[str, set[str]], start: str, parent: str, scope: set[str]) -> set[str]:

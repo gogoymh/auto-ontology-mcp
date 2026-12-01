@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import decimal
+import re
 import sqlite3
 import threading
 import uuid
@@ -76,9 +77,34 @@ def normalize_url(url: str) -> str:
     return parsed.render_as_string(hide_password=False)
 
 
+# Query keys whose values are credentials: password, pwd, token, secret, private key (passphrase), API key.
+_SECRET_KEY = re.compile(r"pass|pwd|token|secret|private_?key|api_?key|credential|access_?key", re.I)
+# ``PWD=...`` inside a nested ODBC connection string (``odbc_connect``); a value may be ``{braced;}``.
+_NESTED_SECRET = re.compile(r"(?i)\b((?:pwd|password|[a-z_]*token|[a-z_]*secret)\s*=\s*)(\{(?:[^}]|\}\})*\}|[^;]*)")
+_MASK = "***"
+
+
+def _mask_query_value(key: str, value: str) -> str:
+    if _SECRET_KEY.search(key):
+        return _MASK
+    return _NESTED_SECRET.sub(lambda m: m.group(1) + _MASK, value)
+
+
 def mask_url(url: str) -> str:
+    """*url* with its password hidden, in ``user:pass@`` and in the query string.
+
+    Query keys that carry credentials (``password``, ``token``, ``private_key_passphrase`` ...) show
+    ``***``, as does ``PWD=`` inside a nested connection string such as ``odbc_connect``.
+    """
     try:
-        return make_url(url).render_as_string(hide_password=True)
+        parsed = make_url(url)
+        query = {
+            key: tuple(_mask_query_value(key, v) for v in value) if isinstance(value, tuple)
+            else _mask_query_value(key, value)
+            for key, value in parsed.query.items()
+        }
+        rendered = parsed.set(query=query).render_as_string(hide_password=True)
+        return rendered.replace("%2A%2A%2A", _MASK)
     except Exception:
         return "<unparseable url>"
 
@@ -104,6 +130,11 @@ def scans_default_schema_only(backend: str | None) -> bool:
 def builtin_sources(backend: str | None) -> list[tuple[str, str]]:
     """Row sources every query may read besides the catalog (Oracle's one-row ``DUAL``)."""
     return [("", "DUAL"), ("SYS", "DUAL")] if is_oracle(backend) else []
+
+
+def builtin_tables(backend: str | None) -> list[dict[str, Any]]:
+    """Catalog-shaped tables of the builtin row sources: with the catalog, all a query or a view can read."""
+    return [{"id": None, "schema_name": "", "name": name} for _, name in builtin_sources(backend)]
 
 
 def builtin_columns(backend: str | None) -> list[dict[str, Any]]:
@@ -383,6 +414,26 @@ def _short_error(exc: BaseException) -> str:
 
 
 short_error = _short_error
+
+
+_ERROR_CODE = re.compile(r"[0-9A-Z]{5}|[0-9]{1,6}|[A-Z]{2,4}-[0-9]{3,5}")
+# An error already withheld: "[pii]", or the error's kind and code before it.
+WITHHELD_ERROR = re.compile(r"(?:\w+(?: \([\w-]+\))?: )?\[pii\]")
+
+
+def error_kind(exc: BaseException) -> str:
+    """The class of a database error and its code, without the message, which can quote a value."""
+    orig = getattr(exc, "orig", None) or exc
+    first = orig.args[0] if orig.args else None
+    # psycopg 3 and Snowflake; psycopg2; python-oracledb; PyMySQL.
+    codes = (
+        getattr(orig, "sqlstate", None),
+        getattr(orig, "pgcode", None),
+        getattr(first, "full_code", None),
+        first if type(first) is int else None,
+    )
+    code = next((str(c) for c in codes if c is not None and _ERROR_CODE.fullmatch(str(c))), None)
+    return f"{type(orig).__name__} ({code})" if code else type(orig).__name__
 
 
 def quote_ident(name: str) -> str:

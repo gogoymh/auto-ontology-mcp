@@ -9,6 +9,7 @@ example queries, a query log and a change log.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import uuid
@@ -16,6 +17,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterator
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -54,6 +57,8 @@ CREATE TABLE IF NOT EXISTS catalog_table (
     is_junction INTEGER NOT NULL DEFAULT 0,
     junction_reason TEXT,
     profiled_at TEXT,
+    view_sources TEXT,
+    view_lineage TEXT,
     UNIQUE (datasource_id, schema_name, name)
 );
 
@@ -75,6 +80,7 @@ CREATE TABLE IF NOT EXISTS catalog_column (
     value_set_complete INTEGER NOT NULL DEFAULT 0,
     list_separator TEXT,
     pii INTEGER NOT NULL DEFAULT 0,
+    pii_from TEXT,
     UNIQUE (table_id, name)
 );
 
@@ -212,9 +218,97 @@ CREATE INDEX IF NOT EXISTS idx_sqlattr_term ON sql_attribute (term_id);
 CREATE INDEX IF NOT EXISTS idx_rel_source ON relationship (source_column_id);
 CREATE INDEX IF NOT EXISTS idx_rel_target ON relationship (target_column_id);
 CREATE INDEX IF NOT EXISTS idx_term_table ON term (primary_table_id);
+
+-- Not 0 while values deleted from the store may still be in its files (see Store.scrub). A store
+-- scanned before this mark existed starts pending: it may hold values an earlier version cleared.
+INSERT OR IGNORE INTO meta (key, value) SELECT 'scrub_pending', EXISTS (SELECT 1 FROM catalog_column);
+
+-- Not 0 while stored queries may hold values of PII columns. A store with queries starts pending:
+-- an earlier version stored them as written.
+INSERT OR IGNORE INTO meta (key, value)
+SELECT 'mask_pending', EXISTS (SELECT 1 FROM query_log) OR EXISTS (SELECT 1 FROM example_query);
+-- SQL attributes and Term bodies are masked since a later version: a store that has them is pending once more.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_prose')
+    AND (EXISTS (SELECT 1 FROM sql_attribute) OR EXISTS (SELECT 1 FROM term WHERE body IS NOT NULL));
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_prose', 1);
+-- Likewise for the values measures over PII columns returned, which were stored with their validation.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_measure')
+    AND EXISTS (SELECT 1 FROM sql_attribute);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_measure', 1);
+-- Likewise for database error messages, which can quote the values a query read.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_error')
+    AND EXISTS (SELECT 1 FROM query_log WHERE error IS NOT NULL);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_error', 1);
+-- And for the messages of failed value probes, kept as evidence of a relationship and in its changelog.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_probe')
+    AND (EXISTS (SELECT 1 FROM relationship WHERE evidence LIKE '%value probe failed:%')
+        OR EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'relationship' AND detail LIKE '%value probe failed:%'));
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_probe', 1);
+-- And for the messages of failed profiles, kept in the changelog entry of their scan.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_profiling')
+    AND (EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'datasource' AND detail LIKE '%Profiling % failed: %')
+        -- Value probe errors are now withheld for every relationship of a table with a PII column.
+        OR EXISTS (SELECT 1 FROM relationship WHERE evidence LIKE '%value probe failed:%')
+        OR EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'relationship' AND detail LIKE '%value probe failed:%'));
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_profiling', 1);
+-- Query errors are now withheld by the tables read, not only by the tagged columns.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_table_error')
+    AND EXISTS (SELECT 1 FROM query_log WHERE error IS NOT NULL);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_table_error', 1);
+-- Profiling and value probe errors are now withheld for the views over tables with PII columns too.
+UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'mask_view_error')
+    AND (EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'datasource' AND detail LIKE '%Profiling % failed: %')
+        OR EXISTS (SELECT 1 FROM relationship WHERE evidence LIKE '%value probe failed:%')
+        OR EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'relationship' AND detail LIKE '%value probe failed:%'));
+INSERT OR IGNORE INTO meta (key, value) VALUES ('mask_view_error', 1);
+
+-- A scan now follows a view through the views outside the catalog, to the tables under them. Lineage
+-- stored earlier may end at a column of such a view, whose name tells nothing of what it hands out:
+-- lineage that names anything outside the catalog is unknown once, until the next scan.
+UPDATE catalog_table SET view_lineage = NULL
+WHERE view_lineage IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'lineage_outside')
+    AND CASE WHEN json_valid(view_lineage) THEN EXISTS (
+        SELECT 1 FROM json_each(catalog_table.view_lineage) AS col,
+            json_each(CASE WHEN col.type = 'array' THEN col.value ELSE '[]' END) AS ref
+        WHERE NOT EXISTS (
+            SELECT 1 FROM catalog_table AS t
+            WHERE t.datasource_id = catalog_table.datasource_id
+                AND lower(t.name) = lower(CASE WHEN ref.type = 'array' THEN json_extract(ref.value, '$[1]') END)
+        )
+    ) ELSE 1 END;
+INSERT OR IGNORE INTO meta (key, value) VALUES ('lineage_outside', 1);
+
+-- Lineage now keeps the columns of the views outside the catalog it passes through, so their names can
+-- be judged. Earlier lineage lacks them: where no ref names a source that is not a table of the
+-- catalog (a view outside it then, cataloged since or not), it is unknown once, until the next scan.
+UPDATE catalog_table SET view_lineage = NULL
+WHERE view_lineage IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'lineage_through')
+    AND CASE WHEN json_valid(view_lineage) AND json_valid(view_sources) THEN EXISTS (
+        SELECT 1 FROM (
+            SELECT lower(CASE WHEN type = 'array' THEN json_extract(value, '$[1]') END) AS name
+            FROM json_each(catalog_table.view_sources)
+        ) AS source
+        WHERE NOT EXISTS (
+            SELECT 1 FROM catalog_table AS t
+            WHERE t.datasource_id = catalog_table.datasource_id
+                AND t.table_type IS NOT 'view' AND lower(t.name) = source.name
+        ) AND NOT EXISTS (
+            SELECT 1 FROM json_each(catalog_table.view_lineage) AS col,
+                json_each(CASE WHEN col.type = 'array' THEN col.value ELSE '[]' END) AS ref
+            WHERE lower(CASE WHEN ref.type = 'array' THEN json_extract(ref.value, '$[1]') END) = source.name
+        )
+    ) ELSE 1 END;
+INSERT OR IGNORE INTO meta (key, value) VALUES ('lineage_through', 1);
 """
 
-JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec"}
+JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from"}
 
 # Columns added after the first release; ALTER TABLE brings older stores up to date.
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
@@ -222,9 +316,14 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("table_filter", "TEXT"),
         ("pii_columns", "TEXT"),
     ],
+    "catalog_table": [
+        ("view_sources", "TEXT"),
+        ("view_lineage", "TEXT"),
+    ],
     "catalog_column": [
         ("list_separator", "TEXT"),
         ("pii", "INTEGER NOT NULL DEFAULT 0"),
+        ("pii_from", "TEXT"),
     ],
     "column_attribute": [
         ("synonyms", "TEXT"),
@@ -269,6 +368,8 @@ def _encode(value: Any) -> Any:
 class Store:
     """Thin data-access layer. One short-lived connection per operation."""
 
+    busy_timeout_s: float = 30
+
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -287,7 +388,7 @@ class Store:
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            con = sqlite3.connect(self.path, timeout=30)
+            con = sqlite3.connect(self.path, timeout=self.busy_timeout_s)
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA foreign_keys = ON")
             try:
@@ -302,6 +403,41 @@ class Store:
                 raise
             finally:
                 con.close()
+
+    def mark_scrub(self, con: sqlite3.Connection) -> None:
+        """Record, in the transaction that deletes values, that the files still hold their bytes."""
+        con.execute("UPDATE meta SET value = value + 1 WHERE key = 'scrub_pending'")
+
+    def mark_mask(self, con: sqlite3.Connection) -> None:
+        """Record, in the transaction that tags a column PII, that stored text may hold its values."""
+        con.execute("UPDATE meta SET value = value + 1 WHERE key = 'mask_pending'")
+
+    def scrub(self) -> bool:
+        """Rewrite the store and empty its WAL if values were deleted since the last time.
+
+        SQLite leaves deleted bytes in free pages and in the WAL. ``secure_delete`` reaches neither
+        the WAL's older frames nor pages freed before it was on, so the file is vacuumed instead.
+        When another process keeps the store busy, the mark stays and a later call retries.
+        """
+        with self._lock:
+            con = sqlite3.connect(self.path, timeout=self.busy_timeout_s, isolation_level=None)
+            try:
+                mark = con.execute("SELECT value FROM meta WHERE key = 'scrub_pending'").fetchone()[0]
+                if not mark:
+                    return False
+                con.execute("VACUUM")
+                if con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    logger.warning("Could not empty the WAL of %s: the store is in use, will retry", self.path)
+                    return False
+                # Only the mark read above: a deletion another process made meanwhile stays pending.
+                con.execute("UPDATE meta SET value = 0 WHERE key = 'scrub_pending' AND value = ?", (mark,))
+            except sqlite3.Error as exc:
+                logger.warning("Could not scrub deleted values from %s, will retry: %s", self.path, exc)
+                return False
+            finally:
+                con.close()
+        logger.info("Scrubbed deleted values from the store files")
+        return True
 
     # ------------------------------------------------------------------ generic
     def all(self, sql: str, params: tuple | list = ()) -> list[dict[str, Any]]:
