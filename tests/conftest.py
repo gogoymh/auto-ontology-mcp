@@ -5,6 +5,8 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -178,7 +180,83 @@ def _prefetch_semantic_model(why: str) -> None:
         _session_embedder().prefetch()
 
 
+class SemanticTiming(logging.Handler):
+    """Collects the semantic module's timing records by the test phase they happened in (AOM-127).
+
+    The summary splits the model preparation into download wait, model files, tokenizer and ONNX
+    session, and sums the embedding time, so a CI log shows which test phase pays for what.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.where = ("session", "-")
+        self.events: list[tuple[str, str, str, dict]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        timing = getattr(record, "semantic_timing", None)
+        if timing:
+            self.events.append((timing[0], *self.where, dict(timing[1])))
+
+    def lines(self) -> list[str]:
+        out: list[str] = []
+        embeds: dict[tuple[str, str], list[float]] = {}
+        for kind, phase, test, data in self.events:
+            if kind == "embed":
+                agg = embeds.setdefault((phase, test), [0, 0, 0.0, data["seconds"]])
+                agg[0] += 1
+                agg[1] += data["texts"]
+                agg[2] += data["seconds"]
+                continue
+            out.append(f"semantic-timing {kind} {phase} {test} " + " ".join(
+                f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}" for k, v in data.items()))
+        for (phase, test), (calls, texts, sec, first) in embeds.items():
+            out.append(f"semantic-timing embed {phase} {test} calls={calls} texts={texts} seconds={sec:.2f} first={first:.2f}")
+        return out
+
+
+SEMANTIC_TIMING = SemanticTiming()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item):
+    SEMANTIC_TIMING.where = ("setup", item.nodeid)
+    try:
+        return (yield)
+    finally:
+        SEMANTIC_TIMING.where = ("session", "-")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    SEMANTIC_TIMING.where = ("call", item.nodeid)
+    # For model tests, process CPU time (every thread) against wall time and the threads alive at
+    # the start tell a slow call that computes from one that waits or competes with a thread.
+    model_test = "semantic_model" in getattr(item, "fixturenames", ())
+    threads = sorted(t.name for t in threading.enumerate() if t is not threading.current_thread())
+    wall, cpu = time.perf_counter(), time.process_time()
+    try:
+        return (yield)
+    finally:
+        if model_test:
+            log.info("call of %s: wall %.2fs cpu %.2fs threads %s", item.nodeid, time.perf_counter() - wall,
+                     time.process_time() - cpu, threads)
+            SEMANTIC_TIMING.events.append(("call", "call", item.nodeid, {
+                "wall": time.perf_counter() - wall, "cpu": time.process_time() - cpu, "threads": len(threads)}))
+        SEMANTIC_TIMING.where = ("session", "-")
+
+
+def pytest_terminal_summary(terminalreporter) -> None:
+    lines = SEMANTIC_TIMING.lines()
+    if lines:
+        terminalreporter.section("semantic model timing")
+        for line in lines:
+            terminalreporter.write_line(line)
+
+
 def pytest_sessionstart(session) -> None:
+    semantic_log = logging.getLogger(semantic.__name__)
+    semantic_log.addHandler(SEMANTIC_TIMING)
+    semantic_log.setLevel(logging.DEBUG)
     # Nothing is collected yet, so go by the arguments: a named model test file (the CI semantic
     # step) starts the download before collection (AOM-126).
     named = _model_test_file(session.config)
