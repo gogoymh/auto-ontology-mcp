@@ -89,9 +89,9 @@ def _session_embedder() -> FastEmbedder:
 
 def pytest_collection_finish(session) -> None:
     # CI downloads the model on every run (a cache step cost more than it saved, AOM-65); start the
-    # download and ONNX load now so they overlap the tests that run before the first semantic_model user.
+    # download now so it overlaps the tests that run before the first semantic_model user.
     if any("semantic_model" in getattr(item, "fixturenames", ()) for item in session.items) and semantic_dependencies_available():
-        _session_embedder().preload()
+        _session_embedder().prefetch()
 
 
 @pytest.fixture(scope="session")

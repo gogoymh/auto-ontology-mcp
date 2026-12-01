@@ -1,4 +1,4 @@
-"""FastEmbedder.preload loads the model in the background and _model() reuses it."""
+"""FastEmbedder.prefetch downloads the model in the background; _model() waits, then loads it."""
 
 from __future__ import annotations
 
@@ -11,17 +11,18 @@ from auto_ontology_mcp import semantic
 
 
 class _Gate:
-    """A fake fastembed module whose TextEmbedding blocks until released."""
+    """A fake fastembed module whose lazy (download-only) TextEmbedding blocks until released."""
 
     def __init__(self) -> None:
         self.release = threading.Event()
-        self.created: list[str] = []
+        self.created: list[tuple[str, bool]] = []
         gate = self
 
         class TextEmbedding:
-            def __init__(self, model_name: str, cache_dir: str | None = None) -> None:
-                gate.release.wait(5)
-                gate.created.append(threading.current_thread().name)
+            def __init__(self, model_name: str, cache_dir: str | None = None, lazy_load: bool = False) -> None:
+                if lazy_load:
+                    gate.release.wait(5)
+                gate.created.append((threading.current_thread().name, lazy_load))
 
         self.TextEmbedding = TextEmbedding
 
@@ -36,49 +37,49 @@ def fake(monkeypatch):
     gate.release.set()
 
 
-def test_preload_runs_in_background_and_model_waits_for_it(fake):
+def test_prefetch_downloads_in_background_and_model_waits_then_loads_on_its_thread(fake):
     emb = semantic.FastEmbedder("test/preload")
-    thread = emb.preload()
+    thread = emb.prefetch()
     assert thread is not None and thread.is_alive()
-    assert emb.preload() is thread  # a second call does not start another load
+    assert emb.prefetch() is thread  # a second call does not start another download
     threading.Timer(0.05, fake.release.set).start()
     model = emb._model()
-    assert fake.created == ["fastembed-preload"]  # loaded once, by the preload thread
+    me = threading.current_thread().name
+    # Download only in the background; tokenizer and ONNX session load after it, on the caller.
+    assert fake.created == [("fastembed-prefetch", True), (me, False)]
     assert semantic.FastEmbedder("test/preload")._model() is model
-    assert emb.preload() is None  # already cached
+    assert emb.prefetch() is None  # already cached
 
 
-def test_failed_preload_falls_back_to_a_foreground_load(fake, monkeypatch):
-    calls: list[int] = []
+def test_failed_prefetch_falls_back_to_a_foreground_load(fake, monkeypatch):
+    calls: list[bool] = []
 
     class Boom:
         class TextEmbedding:
-            def __init__(self, **kw) -> None:
-                calls.append(1)
-                if len(calls) == 1:
+            def __init__(self, lazy_load: bool = False, **kw) -> None:
+                calls.append(lazy_load)
+                if lazy_load:
                     raise RuntimeError("network down")
 
     monkeypatch.setattr(semantic.importlib, "import_module", lambda name: Boom)
     emb = semantic.FastEmbedder("test/boom")
-    emb.preload().join(5)
-    assert emb._model() is not None and len(calls) == 2
+    emb.prefetch().join(5)
+    assert emb._model() is not None and calls == [True, False]
 
 
-def test_patched_cache_during_preload_neither_waits_nor_steals_the_model(fake, monkeypatch):
-    real_cache = semantic._MODEL_CACHE
+def test_patched_cache_during_prefetch_neither_waits_nor_redirects_it(fake, monkeypatch):
     emb = semantic.FastEmbedder("test/isolated")
-    thread = emb.preload()
+    thread = emb.prefetch()
 
-    # Another test swaps the cache and import while the preload still runs.
+    # Another test swaps the cache and import while the prefetch still runs.
     other = _Gate()
-    other.release.set()
     monkeypatch.setattr(semantic, "_MODEL_CACHE", {})
     monkeypatch.setattr(semantic.importlib, "import_module", lambda name: other)
     started = time.perf_counter()
     semantic.FastEmbedder("test/isolated")._model()
     assert time.perf_counter() - started < 1.0 and thread.is_alive()
-    assert other.created == [threading.current_thread().name]
+    assert other.created == [(threading.current_thread().name, False)]
 
     fake.release.set()
     thread.join(5)
-    assert ("test/isolated", None) in real_cache and fake.created == ["fastembed-preload"]
+    assert fake.created == [("fastembed-prefetch", True)]  # the prefetch kept the real fastembed

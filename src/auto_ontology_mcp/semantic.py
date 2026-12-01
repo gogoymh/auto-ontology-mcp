@@ -112,7 +112,7 @@ def answerable_margin(model_name: str) -> float:
 
 _MODEL_LOCK = threading.Lock()
 _MODEL_CACHE: dict[tuple[str, str | None], Any] = {}
-# Background loads started by FastEmbedder.preload: key -> (thread, the cache dict it fills).
+# Background downloads started by FastEmbedder.prefetch: key -> (thread, the cache dict in use then).
 _PRELOADS: dict[tuple[str, str | None], tuple[threading.Thread, dict]] = {}
 
 
@@ -284,12 +284,15 @@ class FastEmbedder:
             kwargs["cache_dir"] = self._cache_dir
         return kwargs
 
-    def preload(self) -> threading.Thread | None:
-        """Download and load the model in a daemon thread so the network fetch and ONNX setup
-        overlap other work; the first ``_model()`` call then waits for it instead of starting over.
+    def prefetch(self) -> threading.Thread | None:
+        """Download the model files in a daemon thread so the network fetch overlaps other work;
+        the first ``_model()`` call waits for it and then loads the model on its own thread.
 
-        fastembed is imported and the cache dict captured here, before the thread starts, so later
-        monkeypatches of ``importlib`` or ``_MODEL_CACHE`` (tests) neither redirect nor block it.
+        Only the download runs in the background (``lazy_load=True``): parsing the tokenizer and
+        building the ONNX session are CPU work that, run beside other tests on a 4-vCPU CI runner,
+        slowed them by as much as it saved (AOM-124 probe). fastembed is imported and the cache
+        dict captured here, so later monkeypatches of ``importlib`` or ``_MODEL_CACHE`` (tests)
+        neither redirect nor block the prefetch.
         """
         key = (self._model_name, self._cache_dir)
         if key in _MODEL_CACHE:
@@ -298,21 +301,20 @@ class FastEmbedder:
         if pending is not None:
             return pending[0]
         fastembed = importlib.import_module("fastembed")
-        cache, kwargs = _MODEL_CACHE, self._load_kwargs()
+        kwargs = {**self._load_kwargs(), "lazy_load": True}
 
         def run() -> None:
             started = time.perf_counter()
             try:
-                model = fastembed.TextEmbedding(**kwargs)
-            except Exception as exc:  # the first _model() call loads it again and raises
-                logger.warning("semantic preload of %s failed: %s", key[0], exc)
+                fastembed.TextEmbedding(**kwargs)
+            except Exception as exc:  # the first _model() call downloads it again and raises
+                logger.warning("semantic prefetch of %s failed: %s", key[0], exc)
                 return
-            cache.setdefault(key, model)
-            logger.info("semantic preload of %s done in %.2fs", key[0], time.perf_counter() - started)
+            logger.info("semantic prefetch of %s done in %.2fs", key[0], time.perf_counter() - started)
 
-        thread = threading.Thread(target=run, name="fastembed-preload", daemon=True)
-        _PRELOADS[key] = (thread, cache)
-        logger.info("semantic preload of %s started", key[0])
+        thread = threading.Thread(target=run, name="fastembed-prefetch", daemon=True)
+        _PRELOADS[key] = (thread, _MODEL_CACHE)
+        logger.info("semantic prefetch of %s started", key[0])
         thread.start()
         return thread
 
@@ -324,9 +326,6 @@ class FastEmbedder:
         pending = _PRELOADS.get(key)
         if pending is not None and pending[1] is _MODEL_CACHE:
             pending[0].join()
-            cached = _MODEL_CACHE.get(key)
-            if cached is not None:
-                return cached
         with _MODEL_LOCK:
             cached = _MODEL_CACHE.get(key)
             if cached is not None:
