@@ -278,9 +278,11 @@ def test_ci_workflow_fetches_tags_and_runs_semantic_tests():
     assert checkout_with.get("fetch-depth") == 0
     assert checkout_with.get("fetch-tags") is True
 
-    assert not any(
-        isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/cache@") for s in steps
-    )
+    # The model files are not cached (AOM-65); the only cache is the benchmark's document vectors (AOM-129).
+    caches = [s for s in steps if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/cache")]
+    assert [(s.get("name"), s["with"]["path"]) for s in caches] == [
+        ("Cache semantic benchmark vectors", ".cache/semantic-vectors")
+    ]
 
     sync_idx = next(
         i for i, s in enumerate(steps) if isinstance(s, dict) and "uv sync --extra semantic" in (s.get("run") or "")

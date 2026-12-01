@@ -56,7 +56,20 @@ jobs:
           --summary-file "$GITHUB_STEP_SUMMARY"
       - name: Install semantic extra
         run: uv sync --extra semantic
+      # The CLI semantic test embeds the benchmark's 300 documents with the real model: 1.8-3.5s right
+      # after the model download, where nothing else can overlap it. Their vectors (0.4 MB, kept by
+      # content hash) are restored from the last run instead, so only texts that changed are embedded:
+      # the step's tests take a median 6.8s instead of 8.9s and the restore 0.9s (AOM-129, 6 runs each).
+      # A new uv.lock (another fastembed or onnxruntime) starts over.
+      # The model itself is downloaded every run: caching its files cost more than it saved (AOM-65).
+      - name: Cache semantic benchmark vectors
+        uses: actions/cache@v6
+        with:
+          path: .cache/semantic-vectors
+          key: semantic-vectors-${{ runner.os }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('benchmarks/tasks.json', 'src/auto_ontology_mcp/demo*.py') }}
+          restore-keys: semantic-vectors-${{ runner.os }}-${{ hashFiles('uv.lock') }}-
       - name: Run semantic tests
         run: uv run pytest -q --durations=0 --durations-min=0 tests/test_semantic_search.py tests/test_benchmark_semantic_model.py
         env:
           AO_REQUIRE_SEMANTIC: "1"
+          AO_SEMANTIC_VECTORS: .cache/semantic-vectors/benchmark.sqlite
