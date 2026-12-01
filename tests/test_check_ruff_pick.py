@@ -178,3 +178,47 @@ def test_real_uvx_lints_folder_without_venv(tmp_path):
     (tmp_path / "bad.py").write_text(BAD, encoding="utf-8")
     bad = _check(tmp_path, env)
     assert bad.returncode != 0 and "F541" in bad.stdout
+
+
+def _shared_fake_ruff(main: Path, version: str, log: Path) -> Path:
+    """Shared .venv ruff that reports `version` and logs its lint calls."""
+    venv_bin = main / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    path = venv_bin / "ruff"
+    path.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = "--version" ]; then echo "ruff {version}"; exit 0; fi\n'
+        f'echo "shared-ruff $*" >> "{log}"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def test_shared_version_mismatch_uses_uvx(repo):
+    version = _locked_ruff()
+    _shared_fake_ruff(repo["main"], "0.0.1", repo["log"])
+    res = _check(repo["merge"], repo["env"])
+    assert res.returncode == 0, res.stderr
+    assert f"shared ruff 0.0.1 != uv.lock {version}, using uvx" in res.stderr
+    assert f"check.sh: uvx ruff@{version} check" in res.stderr
+    assert _calls(repo["log"]) == f"uvx ruff@{version} check\n"
+
+
+def test_shared_version_match_uses_shared(repo):
+    ruff = _shared_fake_ruff(repo["main"], _locked_ruff(), repo["log"])
+    res = _check(repo["merge"], repo["env"])
+    assert res.returncode == 0, res.stderr
+    assert f"check.sh: {ruff} check" in res.stderr
+    assert _calls(repo["log"]) == "shared-ruff check\n"
+
+
+def test_shared_version_mismatch_without_uvx_keeps_shared(repo):
+    (repo["log"].parent / "bin" / "uvx").unlink()
+    version = _locked_ruff()
+    ruff = _shared_fake_ruff(repo["main"], "0.0.1", repo["log"])
+    res = _check(repo["merge"], repo["env"])
+    assert res.returncode == 0, res.stderr
+    assert f"shared ruff 0.0.1 != uv.lock {version} and no uvx" in res.stderr
+    assert f"check.sh: {ruff} check" in res.stderr
+    assert _calls(repo["log"]) == "shared-ruff check\n"
