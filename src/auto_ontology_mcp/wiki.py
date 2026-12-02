@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from .knowledge import SOURCES_TABLE, is_builtin, q
+from .naming import strip_arabic_diacritics
 from .vault import wikilink
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -23,6 +24,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 MARKER = "auto-ontology-mcp"
 _UNSAFE = re.compile(r'[\\/:*?"<>|#^\[\]]+')
+_RTL_LETTER_RE = re.compile(r"[\u0590-\u08FF]")
 RECORDS_PER_PAGE = 25
 
 
@@ -31,8 +33,23 @@ def safe_name(name: str) -> str:
     return (cleaned or "untitled")[:120]
 
 
-def _frontmatter(data: dict[str, Any]) -> str:
-    body = yaml.safe_dump({k: v for k, v in data.items() if v not in (None, [], "")}, allow_unicode=True, sort_keys=False)
+def _is_rtl(name: str | None, fallback: str | None = None) -> bool:
+    """Decide page direction from the Term's name (falling back to description when the name has no letters)."""
+    for candidate in (name, fallback):
+        probe = strip_arabic_diacritics(candidate or "")
+        rtl = sum(1 for ch in probe if ch.isalpha() and _RTL_LETTER_RE.match(ch))
+        other = sum(1 for ch in probe if ch.isalpha() and not _RTL_LETTER_RE.match(ch))
+        if rtl or other:
+            return rtl > other
+    return False
+
+
+def _frontmatter(data: dict[str, Any], *, rtl: bool = False) -> str:
+    payload = {k: v for k, v in data.items() if v not in (None, [], "")}
+    if rtl:
+        payload.setdefault("dir", "rtl")
+        payload.setdefault("cssclasses", ["rtl"])
+    body = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
     return f"---\n{body}---\n"
 
 
@@ -117,6 +134,7 @@ def export_wiki(svc: "OntologyService", ds: dict[str, Any], directory: Path) -> 
     for t in terms:
         view = svc.get_term(t["id"], datasource=ds["name"])
         spec = t.get("spec") or {}
+        is_rtl = _is_rtl(view.get("name"), view.get("description"))
         lines = [
             _frontmatter(
                 {
@@ -127,7 +145,8 @@ def export_wiki(svc: "OntologyService", ds: dict[str, Any], directory: Path) -> 
                     "aliases": view.get("synonyms") or [],
                     "table": view.get("table"),
                     "records": (view.get("knowledge") or {}).get("records"),
-                }
+                },
+                rtl=is_rtl,
             ),
             f"# {view['name']}",
             "",

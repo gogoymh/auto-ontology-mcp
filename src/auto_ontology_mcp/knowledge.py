@@ -28,7 +28,14 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from . import vault
 from .errors import KnowledgeError
-from .naming import clean_label, to_label
+from .naming import (
+    clean_label,
+    has_arabic,
+    normalize_arabic,
+    normalize_arabic_stem,
+    strip_arabic_diacritics,
+    to_label,
+)
 from .store import new_id, now
 from .textindex import INDEX_TABLES, TextIndex
 
@@ -50,8 +57,92 @@ SUGGESTED_RELATIONS = (
 _IDENT = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 _RELATION = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _LABEL_COLUMNS = ("name", "title", "label", "full_name", "display_name")
-_TRUE = {"true", "yes", "y", "1", "t", "on", "예", "네", "참"}
-_FALSE = {"false", "no", "n", "0", "f", "off", "아니오", "아니요", "거짓"}
+_ARABIC_LABEL_STEMS = frozenset({"اسم", "عنوان", "تسمية", "اسم كامل", "الاسم الكامل"})
+_TRUE = {"true", "yes", "y", "1", "t", "on", "예", "네", "참", "نعم", "صحيح", "صح", "اجل", "موافق", "فعال", "بلي"}
+_FALSE = {"false", "no", "n", "0", "f", "off", "아니오", "아니요", "거짓", "لا", "خطا", "كلا", "غلط", "غير فعال", "باطل"}
+_EASTERN_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬", "01234567890123456789.,")
+_AR_TRANSLIT_MAP = {
+    "ا": "a", "أ": "a", "إ": "i", "آ": "aa", "ٱ": "a", "ب": "b", "پ": "p", "ت": "t",
+    "ث": "th", "ٹ": "t", "ج": "j", "چ": "ch", "ح": "h", "خ": "kh", "د": "d", "ذ": "dh",
+    "ڈ": "d", "ر": "r", "ز": "z", "ژ": "zh", "ڑ": "r", "س": "s", "ش": "sh", "ص": "s",
+    "ض": "d", "ط": "t", "ظ": "z", "ع": "a", "غ": "gh", "ف": "f", "ڤ": "v", "ق": "q",
+    "ڨ": "g", "ك": "k", "ک": "k", "ڪ": "k", "گ": "g", "ڭ": "ng", "ل": "l", "م": "m",
+    "ن": "n", "ں": "n", "ه": "h", "ھ": "h", "ۀ": "h", "ة": "h", "و": "w", "ؤ": "w",
+    "ي": "y", "ى": "a", "ی": "y", "ے": "e", "ئ": "y", "ء": "a", "ٻ": "b",
+}
+
+
+def normalize_digits(text: str) -> str:
+    return (text or "").translate(_EASTERN_ARABIC_DIGITS)
+
+
+def transliterate_arabic_ident(name: str) -> str:
+    """Convert an Arabic/Persian/Urdu label into a snake_case ASCII SQLite identifier.
+
+    Returns '' if any alphabetic character is outside ASCII and ``_AR_TRANSLIT_MAP`` so
+    mixed or unsupported scripts never drop letters silently.
+    """
+    raw = normalize_digits(strip_arabic_diacritics(name or ""))
+    out: list[str] = []
+    for ch in raw:
+        if ch in _AR_TRANSLIT_MAP:
+            out.append(_AR_TRANSLIT_MAP[ch])
+        elif ch.isascii() and ch.isalnum():
+            out.append(ch.lower())
+        elif not ch.isalpha():
+            out.append("_")
+        else:
+            return ""
+    ident = re.sub(r"_+", "_", "".join(out)).strip("_")
+    if ident and ident[0].isdigit():
+        ident = f"t_{ident}"
+    return ident[:63]
+
+
+def _disambiguate_ident(base: str, taken: set[str], *, ref_suffix: bool = False) -> str:
+    if ref_suffix:
+        stem = base[:-3] if base.endswith("_id") else base
+        cand = f"{stem}_id"
+        n = 2
+        while cand in taken:
+            suf = f"_{n}_id"
+            cand = f"{stem[: 63 - len(suf)].rstrip('_')}{suf}"
+            n += 1
+        return cand
+    cand = base
+    n = 2
+    while cand in taken:
+        suf = f"_{n}"
+        cand = f"{base[: 63 - len(suf)].rstrip('_')}{suf}"
+        n += 1
+    return cand
+
+
+def _column_lookup(columns: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    cols = {c["name"]: c for c in columns}
+    aliases: dict[str, str] = {}
+    for c in columns:
+        cname = c["name"]
+        if c["type"] == "ref" and cname.endswith("_id"):
+            aliases.setdefault(cname[:-3], cname)
+        disp = c.get("display_name")
+        if disp:
+            for form in (disp, clean_label(disp), disp.casefold(), normalize_arabic(disp).casefold()):
+                if form and form not in cols:
+                    aliases.setdefault(form, cname)
+    return cols, aliases
+
+
+def _resolve_col_key(key: str, cols: dict[str, dict[str, Any]], aliases: dict[str, str]) -> str | None:
+    if key in cols:
+        return key
+    stripped = key.strip()
+    for candidate in (stripped, stripped.casefold(), normalize_arabic(stripped).casefold()):
+        if candidate in cols:
+            return candidate
+        if candidate in aliases:
+            return aliases[candidate]
+    return None
 
 SOURCES_DDL = f"""
 CREATE TABLE IF NOT EXISTS {SOURCES_TABLE} (
@@ -137,10 +228,16 @@ def coerce(value: Any, ctype: str) -> Any:
         if isinstance(value, (int, float)):
             number = value
         else:
-            text = str(value).strip()
-            if "%" in text:
+            text = normalize_digits(str(value).strip())
+            if "%" in text or "٪" in text:
                 raise KnowledgeError(f"{text!r} is a percentage; pass the number you want stored (12 or 0.12)")
-            cleaned = re.sub(r"[\s,_$€£¥₩]|(?i:krw|usd|eur|jpy|won|원)", "", text)
+            cleaned = re.sub(
+                r"[\s,_$€£¥₩₺﷼]|(?i:krw|usd|eur|jpy|won|원|sar|aed|qar|egp|kwd|jod|omr|bhd|try|tl)"
+                r"|(?:ر\.\s*س|د\.\s*[إا]|ج\.\s*م|ر\.\s*ق|د\.\s*ك|د\.\s*[أا]|ر\.\s*ع|د\.\s*ب|ل\.\s*س|د\.\s*ع|د\.\s*م|د\.\s*ت)\.?"
+                r"|ريال|درهم|جنيه|دينار",
+                "",
+                text,
+            )
             try:
                 number = float(cleaned)
             except ValueError as exc:
@@ -153,7 +250,7 @@ def coerce(value: Any, ctype: str) -> Any:
     if ctype == "boolean":
         if isinstance(value, bool):
             return int(value)
-        text = str(value).strip().lower()
+        text = normalize_arabic(normalize_digits(str(value).strip())).lower()
         if text in _TRUE:
             return 1
         if text in _FALSE:
@@ -164,7 +261,7 @@ def coerce(value: Any, ctype: str) -> Any:
             return value.date().isoformat()
         if isinstance(value, date):
             return value.isoformat()
-        text = str(value).strip()
+        text = normalize_digits(str(value).strip())
         m = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", text)
         if not m:
             raise KnowledgeError(f"{text!r} is not a date; use YYYY-MM-DD")
@@ -175,7 +272,7 @@ def coerce(value: Any, ctype: str) -> Any:
     if ctype == "datetime":
         if isinstance(value, datetime):
             return value.isoformat(timespec="seconds")
-        text = str(value).strip().replace("/", "-")
+        text = normalize_digits(str(value).strip()).replace("/", "-")
         try:
             return datetime.fromisoformat(text).isoformat(timespec="seconds")
         except ValueError as exc:
@@ -350,6 +447,21 @@ class Knowledge:
             table_name = spec["table"]
         else:
             table_name = to_ident(table or label)
+            if not table_name and not table and has_arabic(label):
+                base_table = transliterate_arabic_ident(label)
+                if base_table:
+                    taken_tables = {t["name"] for t in self.store.tables(ds["id"])} | set(RESERVED_TABLES)
+                    candidate = base_table
+                    n = 2
+                    while (
+                        candidate in taken_tables
+                        or candidate.startswith("sqlite_")
+                        or candidate.endswith("_fts")
+                    ):
+                        suf = f"_{n}"
+                        candidate = f"{base_table[: 63 - len(suf)].rstrip('_')}{suf}"
+                        n += 1
+                    table_name = candidate
             if table and to_ident(table) != table:
                 raise KnowledgeError(f"table must be snake_case ASCII (got {table!r}; try {to_ident(table)!r}).")
             if not table_name or not _IDENT.match(table_name):
@@ -361,11 +473,28 @@ class Knowledge:
                 raise KnowledgeError(f"A table named {table_name!r} already exists; pass another table name.")
 
         old_cols = {c["name"]: c for c in (spec or {}).get("columns", [])}
+        old_by_display = {
+            normalize_arabic(c["display_name"]).casefold(): c
+            for c in old_cols.values()
+            if c.get("display_name")
+        }
+        taken_cols = set(old_cols) | set(SYSTEM_COLUMNS)
+        seen_in_call: set[str] = set()
         new_specs: list[dict[str, Any]] = []
         problems: list[str] = []
         for raw in columns or []:
             try:
-                new_specs.append(self._column_spec(ds, raw, table_name))
+                new_specs.append(
+                    self._column_spec(
+                        ds,
+                        raw,
+                        table_name,
+                        old_cols=old_cols,
+                        old_by_display=old_by_display,
+                        taken_cols=taken_cols,
+                        seen_in_call=seen_in_call,
+                    )
+                )
             except KnowledgeError as exc:
                 problems.append(f"column {raw.get('name')!r}: {exc}")
         if problems:
@@ -392,9 +521,11 @@ class Knowledge:
         if problems:
             raise KnowledgeError("Nothing was changed:\n- " + "\n- ".join(problems))
 
-        names = {c["name"] for c in merged}
-        new_keys = list(keys) if keys is not None else (spec or {}).get("keys", [])
-        unknown = [k for k in new_keys if k not in names]
+        merged_cols, merged_aliases = _column_lookup(merged)
+        names = set(merged_cols)
+        raw_keys = list(keys) if keys is not None else (spec or {}).get("keys", [])
+        new_keys = [_resolve_col_key(k, merged_cols, merged_aliases) or k for k in raw_keys]
+        unknown = [raw_k for raw_k, resolved_k in zip(raw_keys, new_keys) if resolved_k not in names]
         if unknown:
             raise KnowledgeError(f"keys {unknown} are not columns of {label}.")
         rows = self._count(table_name) if spec else 0
@@ -458,10 +589,35 @@ class Knowledge:
             "next_step": "Add rows with add_records(entity, records=[{column: value, ...}], source={...}).",
         }
 
-    def _column_spec(self, ds: dict[str, Any], raw: dict[str, Any], table_name: str) -> dict[str, Any]:
-        name = (raw.get("name") or "").strip()
+    def _column_spec(
+        self,
+        ds: dict[str, Any],
+        raw: dict[str, Any],
+        table_name: str,
+        *,
+        old_cols: dict[str, dict[str, Any]] | None = None,
+        old_by_display: dict[str, dict[str, Any]] | None = None,
+        taken_cols: set[str] | None = None,
+        seen_in_call: set[str] | None = None,
+    ) -> dict[str, Any]:
+        raw_name = (raw.get("name") or "").strip()
+        name = raw_name
         ctype, ref = _parse_type(raw.get("type"), raw.get("ref"))
         ident = to_ident(name)
+        orig_display = raw.get("display_name")
+        transliterated = False
+        reused_existing = False
+        if not ident and has_arabic(name):
+            disp_key = normalize_arabic(clean_label(name)).casefold()
+            existing_col = (old_by_display or {}).get(disp_key)
+            if existing_col is not None:
+                ident = existing_col["name"][:-3] if existing_col["type"] == "ref" and existing_col["name"].endswith("_id") else existing_col["name"]
+                reused_existing = True
+            else:
+                ident = transliterate_arabic_ident(name)
+            orig_display = orig_display or name
+            name = ident
+            transliterated = True
         if not ident or ident != name:
             raise KnowledgeError(f"name must be snake_case ASCII (try {ident or 'amount_krw'!r})")
         if ident == "id" or ident.startswith("_"):
@@ -469,7 +625,7 @@ class Knowledge:
         spec: dict[str, Any] = {
             "name": ident,
             "type": ctype,
-            "display_name": clean_label(raw.get("display_name") or "") or None,
+            "display_name": clean_label(orig_display or "") or None,
             "description": raw.get("description"),
             "required": bool(raw.get("required")),
         }
@@ -484,6 +640,17 @@ class Knowledge:
             if not ident.endswith("_id"):
                 spec["name"] = f"{ident}_id"
             spec["display_name"] = spec["display_name"] or target["name"]
+
+        call_key = normalize_arabic(clean_label(raw_name)).casefold() if transliterated else spec["name"]
+        if seen_in_call is not None:
+            if call_key in seen_in_call:
+                raise KnowledgeError(f"duplicate column {raw_name!r}")
+            seen_in_call.add(call_key)
+
+        if taken_cols is not None:
+            if transliterated and not reused_existing and spec["name"] in taken_cols:
+                spec["name"] = _disambiguate_ident(ident, taken_cols, ref_suffix=(ctype == "ref"))
+            taken_cols.add(spec["name"])
         return spec
 
     @staticmethod
@@ -501,6 +668,12 @@ class Knowledge:
         for n in _LABEL_COLUMNS:
             if by_name.get(n, {}).get("type") == "text":
                 return n
+        for c in columns:
+            if c["type"] == "text" and c.get("display_name"):
+                disp_norm = normalize_arabic(c["display_name"]).casefold()
+                disp_stem = normalize_arabic_stem(c["display_name"]).casefold()
+                if disp_norm in _ARABIC_LABEL_STEMS or disp_stem in _ARABIC_LABEL_STEMS:
+                    return c["name"]
         for c in columns:
             if c["type"] == "text":
                 return c["name"]
@@ -674,12 +847,11 @@ class Knowledge:
         return rid
 
     def _coerce_fields(self, term: dict[str, Any], fields: dict[str, Any], strict: bool) -> dict[str, Any]:
-        cols = {c["name"]: c for c in term["spec"]["columns"]}
-        aliases = {c["name"][:-3]: c["name"] for c in cols.values() if c["type"] == "ref"}
+        cols, aliases = _column_lookup(term["spec"]["columns"])
         out: dict[str, Any] = {}
         for key, value in fields.items():
-            name = aliases.get(key, key)
-            col = cols.get(name)
+            name = _resolve_col_key(key, cols, aliases)
+            col = cols.get(name) if name else None
             if col is None:
                 if strict:
                     raise KnowledgeError(f"{term['name']} has no column {key!r}")
@@ -749,8 +921,7 @@ class Knowledge:
             raise KnowledgeError(f"At most {MAX_RECORDS} records per call.")
         if on_conflict not in ("update", "skip", "error"):
             raise KnowledgeError("on_conflict must be update, skip or error.")
-        cols = {c["name"]: c for c in spec["columns"]}
-        aliases = {c["name"][:-3]: c["name"] for c in cols.values() if c["type"] == "ref"}
+        cols, aliases = _column_lookup(spec["columns"])
 
         # Validate everything first so a bad row writes nothing.
         prepared, problems = [], []
@@ -762,8 +933,8 @@ class Knowledge:
             for key, value in rec.items():
                 if key in RECORD_META_KEYS:
                     continue
-                name = aliases.get(key, key)
-                col = cols.get(name)
+                name = _resolve_col_key(key, cols, aliases)
+                col = cols.get(name) if name else None
                 if col is None:
                     problems.append(f"record {i}: unknown column {key!r} (columns: {', '.join(cols)}; add it with define_entity)")
                     continue
@@ -866,8 +1037,7 @@ class Knowledge:
             elif action == "update":
                 if not values:
                     raise KnowledgeError("update needs values.")
-                cols = {c["name"]: c for c in spec["columns"]}
-                aliases = {c["name"][:-3]: c["name"] for c in cols.values() if c["type"] == "ref"}
+                cols, aliases = _column_lookup(spec["columns"])
                 sid = self._source_id(con, source, replaced)
                 created: dict[str, list[str]] = {}
                 clean: dict[str, Any] = {}
@@ -875,8 +1045,8 @@ class Knowledge:
                 for key, value in values.items():
                     if key in ("_locator", "_evidence", "_note"):
                         continue
-                    name = aliases.get(key, key)
-                    col = cols.get(name)
+                    name = _resolve_col_key(key, cols, aliases)
+                    col = cols.get(name) if name else None
                     if col is None:
                         raise KnowledgeError(f"{term['name']} has no column {key!r}.")
                     if col["type"] == "ref":

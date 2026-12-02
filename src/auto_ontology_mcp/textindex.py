@@ -26,7 +26,16 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from .errors import KnowledgeError
-from .naming import clean_label
+from .naming import (
+    ARABIC_PREFIXES,
+    arabic_fts_sql_expr,
+    clean_label,
+    has_arabic,
+    is_arabic_word,
+    normalize_arabic,
+    normalize_arabic_stem,
+    strip_arabic_diacritics,
+)
 from .semantic import VectorHit, rrf_fuse
 from .store import new_id, now
 from .vault import wikilink
@@ -131,14 +140,19 @@ FTS_SOURCES = (
     (SOURCES_FTS, "sources", (("id", "source_id"), ("title", "title"), ("summary", "summary"), ("content", "content"))),
 )
 FTS_TRIGGER_NAMES = tuple(f"{fts}_{op}" for fts, _, _ in FTS_SOURCES for op in ("ai", "ad", "au"))
+_FTS_KEY_COLS = frozenset({"id", "source_id"})
+
+
+def _fts_select_expr(col_expr: str, base_col: str) -> str:
+    return col_expr if base_col in _FTS_KEY_COLS else arabic_fts_sql_expr(col_expr)
 
 
 def _trigger_ddl() -> tuple[str, ...]:
     out: list[str] = []
     for fts, base, pairs in FTS_SOURCES:
-        # Trigger bodies read new.<base column>; name the FTS columns explicitly.
+        # Trigger bodies read new.<base column>; normalize indexed text columns for Arabic FTS parity.
         cols = ", ".join(f for _, f in pairs)
-        new = ", ".join(f"new.{b}" for b, _ in pairs)
+        new = ", ".join(_fts_select_expr(f"new.{b}", b) for b, _ in pairs)
         insert = f"INSERT INTO {fts} (rowid, {cols}) VALUES (new.rowid, {new});"
         watched = ", ".join(b for b, _ in pairs if b != "id")
         out += [
@@ -301,31 +315,49 @@ _HANGUL = re.compile(r"^[가-힣]+$")
 
 def query_words(query: str) -> list[str]:
     words: list[str] = []
-    for w in re.findall(r"\w+", query or ""):
+    for w in re.findall(r"\w+", strip_arabic_diacritics(query or "")):
         if _HANGUL.match(w):
             if len(w) >= 4 and w.endswith(_PARTICLES_2):
                 w = w[:-2]
             elif len(w) >= 3 and w.endswith(_PARTICLES_1):
                 w = w[:-1]
+        elif is_arabic_word(w):
+            w = normalize_arabic_stem(w)
         if w.casefold() not in {x.casefold() for x in words}:
             words.append(w)
     return words[:12]
 
 
+def _fts_word_clause(word: str) -> str:
+    if is_arabic_word(word):
+        forms = (word, *(f"{p}{word}" for p in ARABIC_PREFIXES))
+        return "(" + " OR ".join(f'"{f}"*' for f in forms) + ")"
+    return f'"{word}"*'
+
+
 def fts_query(words: list[str], any_word: bool = False) -> str:
+    if any(is_arabic_word(w) for w in words):
+        joiner = " OR " if any_word else " AND "
+        return joiner.join(_fts_word_clause(w) for w in words)
     return (" OR " if any_word else " ").join(f'"{w}"*' for w in words)
 
 
 def _snippet(text: str, words: list[str], width: int = 70) -> str:
-    low = (text or "").casefold()
+    raw_text = normalize_arabic(text or "") if (has_arabic(text or "") or any(is_arabic_word(w) for w in words)) else (text or "")
+    low = raw_text.casefold()
     hits = [low.find(w.casefold()) for w in words if low.find(w.casefold()) >= 0]
     if not hits:
         return (text or "")[: width * 2]
     start = max(0, min(hits) - width)
-    piece = text[start: start + width * 2]
+    piece = raw_text[start: start + width * 2]
+    prefix_alt = "|".join(ARABIC_PREFIXES)
     for w in sorted(words, key=len, reverse=True):
-        piece = re.sub(re.escape(w), lambda m: f"[{m.group(0)}]", piece, flags=re.IGNORECASE)
-    return ("…" if start else "") + piece + ("…" if start + width * 2 < len(text) else "")
+        if is_arabic_word(w):
+            pat = rf"(?:{prefix_alt})?{re.escape(w)}[\u0600-\u06FF]*"
+        else:
+            pat = re.escape(w)
+        piece = re.sub(pat, lambda m: f"[{m.group(0)}]", piece, flags=re.IGNORECASE)
+    return ("…" if start else "") + piece + ("…" if start + width * 2 < len(raw_text) else "")
 
 
 def _apply_diff(
@@ -396,9 +428,18 @@ class TextIndex:
             if self.fts_available():
                 for ddl in FTS_DDL:
                     con.execute(ddl)
-                triggers = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
-                if not set(FTS_TRIGGER_NAMES) <= triggers:
-                    # New store, or one from before the triggers: index everything once, then row by row.
+                triggers = {
+                    r[0]: (r[1] or "").strip().rstrip(";")
+                    for r in con.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+                }
+                expected = {
+                    name: ddl.replace(" IF NOT EXISTS", "").strip().rstrip(";")
+                    for name, ddl in zip(FTS_TRIGGER_NAMES, TRIGGERS_DDL)
+                }
+                if any(triggers.get(name) != sql for name, sql in expected.items()):
+                    # New store, or one whose FTS triggers predate normalization: recreate triggers and reindex once.
+                    for name in FTS_TRIGGER_NAMES:
+                        con.execute(f"DROP TRIGGER IF EXISTS {name}")
                     for ddl in TRIGGERS_DDL:
                         con.execute(ddl)
                     self._rebuild_fts(con)
@@ -548,12 +589,23 @@ class TextIndex:
         )
 
     def _rebuild_fts(self, con: sqlite3.Connection) -> None:
-        """Reindex every row (a new store, or one written before the FTS triggers existed)."""
+        """Reindex every row with normalized text columns."""
         for fts, base, pairs in FTS_SOURCES:
             con.execute(f"DELETE FROM {fts}")
+            select_cols = ", ".join(_fts_select_expr(b, b) for b, _ in pairs)
             con.execute(
-                f"INSERT INTO {fts} (rowid, {', '.join(f for _, f in pairs)}) SELECT rowid, {', '.join(b for b, _ in pairs)} FROM {base}"
+                f"INSERT INTO {fts} (rowid, {', '.join(f for _, f in pairs)}) SELECT rowid, {select_cols} FROM {base}"
             )
+
+    def rebuild_fts(self) -> None:
+        """Rebuild all FTS5 indexes from the base tables."""
+        ds = self.k.ds(create=False)
+        if ds is None or not self.k.path.exists():
+            return
+        self.ensure_schema(ds)
+        with self.k._write() as con:
+            if self.fts_available():
+                self._rebuild_fts(con)
 
     # ---------------------------------------------------------- passages
     def save_passages(
@@ -971,10 +1023,11 @@ class TextIndex:
 
         def like(columns: list[str]) -> tuple[str, list[str]]:
             joiner = " OR " if any_word else " AND "
+            norm_cols = [arabic_fts_sql_expr(c) for c in columns] if any(is_arabic_word(w) for w in words) else columns
             parts, params = [], []
             for w in words:
-                parts.append("(" + " OR ".join(f"{c} LIKE ?" for c in columns) + ")")
-                params += [f"%{w}%"] * len(columns)
+                parts.append("(" + " OR ".join(f"{c} LIKE ?" for c in norm_cols) + ")")
+                params += [f"%{w}%"] * len(norm_cols)
             return "(" + joiner.join(parts) + ")", params
 
         if "passage" in kinds:
