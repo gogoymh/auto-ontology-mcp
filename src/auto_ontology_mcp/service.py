@@ -10,6 +10,7 @@ import json
 import logging
 import time
 from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import yaml
@@ -103,12 +104,25 @@ def _tags_by_name(ds: dict[str, Any]) -> bool:
 DOCS_CACHE_MAX_FIELDS = 20_000
 
 
+# Remote probes a value lookup may send in one question. The small numbers apply only when the
+# local index can answer for the catalog as it stands; otherwise the budget is what this path had
+# before the index existed, so a stale catalog or a store scanned by an earlier version never
+# answers worse than it used to.
+VALUE_PROBE_BUDGET = 8
+SEARCH_VALUE_BUDGET = 6
+REMOTE_ONLY_BUDGET = 60
+SEARCH_REMOTE_ONLY_BUDGET = 40
+
+
 class OntologyService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.store = Store(settings.store_path)
         self.connections = Connections(settings.query_timeout_s, oracle_client_lib=settings.oracle_client_lib)
-        self.scanner = Scanner(self.store, self.connections, settings.profile_sample_rows, settings.scan_workers)
+        self.scanner = Scanner(
+            self.store, self.connections, settings.profile_sample_rows,
+            settings.scan_workers, settings.value_index_max,
+        )
         vec_path = settings.store_path.with_name(f"{settings.store_path.stem}.vectors.sqlite")
         self.vectors = VectorIndex(
             vec_path,
@@ -1574,7 +1588,7 @@ class OntologyService:
         hits = self._search(ds, query, kinds=[k for k in kinds if k != "value"] if kinds else None, limit=max(1, min(limit, 50)))
         # Records are searched by their stored text in the knowledge store (and elsewhere on request).
         if (kinds is None and self.knowledge.is_knowledge(ds)) or (kinds and "value" in kinds):
-            for v in self._value_hits(ds, query, [40]):
+            for v in self._value_hits(ds, query, [self._value_budget(ds, SEARCH_VALUE_BUDGET)]):
                 hits.append({"kind": "value", "term": v["term"], "attribute": v["attribute"], "column": v["column"], "values": v["values"]})
         out: dict[str, Any] = {
             "datasource": ds["name"],
@@ -1910,7 +1924,7 @@ class OntologyService:
             entities = [t for t in dict.fromkeys(tokens(question)) if t not in QUESTION_WORDS][:6]
         results = []
         covered = 0.0
-        value_budget = [60]  # columns probed across the whole question
+        value_budget = [self._value_budget(ds, VALUE_PROBE_BUDGET)]  # shared by every entity of the question
         for ent in entities:
             found = self._search(
                 ds, ent, kinds=["term", "attribute", "sql_attribute", "glossary", "table"], limit=6, docs=docs,
@@ -2119,7 +2133,16 @@ class OntologyService:
         if found:
             return found[:3]
         candidates.sort(key=lambda a: (0 if a.get("value_set_complete") else 1, 0 if "name" in a["column_name"].lower() else 1))
+        # The local value index answers without a round trip; the remote probe is what is left for
+        # columns whose values are not indexed, or for a catalog too old to trust.
+        indexed = self._value_index_fresh(ds)
+        if indexed:
+            found = self._local_value_hits(ds, candidates, words)
+            if found:
+                return found[:3]
         for a in candidates:
+            if indexed and a.get("value_index_complete") and self._column_index_fresh(ds, a):
+                continue  # every value it holds was in the index, and none of them matched
             if budget[0] <= 0 or len(found) >= 3:
                 break
             budget[0] -= 1
@@ -2135,6 +2158,83 @@ class OntologyService:
                 continue
             if rows:
                 found.append({"term": a["term_name"], "attribute": a["display_name"], "column": f"{a['table_name']}.{a['column_name']}", "values": [r[0] for r in rows]})
+        return found
+
+    def _value_budget(self, ds: dict[str, Any], small: int) -> int:
+        """The remote probes one question may send here.
+
+        The small budget assumes the local index can answer for the catalog as it stands: some
+        column is indexed, and no table was profiled past its age. Otherwise the question gets the
+        budget this path had before the index existed, so an old store or a filtered scan does not
+        answer worse than it used to.
+        """
+        cutoff = (datetime.now(UTC) - timedelta(days=self.settings.value_index_max_age_days)).replace(
+            microsecond=0
+        ).isoformat()
+        counts = self.store.one(
+            """
+            SELECT
+                SUM(CASE WHEN c.value_index_complete = 1 AND COALESCE(t.profiled_at, d.scanned_at) >= ?
+                         THEN 1 ELSE 0 END) AS usable,
+                SUM(CASE WHEN COALESCE(t.profiled_at, d.scanned_at) IS NULL
+                          OR COALESCE(t.profiled_at, d.scanned_at) < ? THEN 1 ELSE 0 END) AS stale
+            FROM catalog_column c
+            JOIN catalog_table t ON t.id = c.table_id
+            JOIN datasource d ON d.id = t.datasource_id
+            WHERE t.datasource_id = ?
+            """,
+            (cutoff, cutoff, ds["id"]),
+        )
+        usable = (counts or {}).get("usable") or 0
+        stale = (counts or {}).get("stale") or 0
+        return small if usable and not stale else self._remote_only_budget(small)
+
+    def _remote_only_budget(self, small: int) -> int:
+        return SEARCH_REMOTE_ONLY_BUDGET if small == SEARCH_VALUE_BUDGET else REMOTE_ONLY_BUDGET
+
+    def _fresh_since(self, stamp: Any) -> bool:
+        if not stamp:
+            return False
+        try:
+            when = datetime.fromisoformat(str(stamp))
+        except ValueError:
+            return False
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - when).total_seconds() <= self.settings.value_index_max_age_days * 86400
+
+    def _value_index_fresh(self, ds: dict[str, Any]) -> bool:
+        """Whether the catalog is young enough for the local value index to be trusted."""
+        return self._fresh_since(ds.get("scanned_at"))
+
+    def _column_index_fresh(self, ds: dict[str, Any], attribute: dict[str, Any]) -> bool:
+        """A filtered scan profiles some tables and not others, so the table's own stamp wins."""
+        return self._fresh_since(attribute.get("table_profiled_at") or ds.get("scanned_at"))
+
+    def _local_value_hits(
+        self, ds: dict[str, Any], candidates: list[dict[str, Any]], words: list[str]
+    ) -> list[dict[str, Any]]:
+        """The candidates whose indexed values contain every word, in candidate order."""
+        usable = [
+            a["column_id"]
+            for a in candidates
+            if a.get("value_index_complete") and self._column_index_fresh(ds, a)
+        ]
+        if not usable:
+            return []
+        indexed = self.store.column_values(usable)
+        found: list[dict[str, Any]] = []
+        for a in candidates:
+            stored = indexed.get(a["column_id"]) or []
+            matched = [v for v in stored if isinstance(v, str) and all(w in v.casefold() for w in words)]
+            if not matched:
+                continue
+            found.append(
+                {"term": a["term_name"], "attribute": a["display_name"],
+                 "column": f"{a['table_name']}.{a['column_name']}", "values": matched[:3]}
+            )
+            if len(found) >= 3:
+                break
         return found
 
     def get_query_context(self, terms: list[str], question: str | None = None, datasource: str | None = None) -> dict[str, Any]:

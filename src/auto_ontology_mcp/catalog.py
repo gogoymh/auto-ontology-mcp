@@ -34,6 +34,7 @@ from .datasources import (
     short_error,
     sqlglot_dialect,
 )
+from .naming import id_base
 from .profiling import (
     EMPTY_PROFILE,
     LOW_CARDINALITY_MAX,
@@ -205,12 +206,44 @@ def _holds_values(c: dict[str, Any]) -> bool:
     return any(c.get(k) not in (None, 0, False) for k in _stored_empty_profile())
 
 
+def _is_text_column(c: dict[str, Any]) -> bool:
+    """A column whose values a name in a question could plausibly match: what _value_hits probes."""
+    declared = (c.get("data_type") or "").lower()
+    return bool(declared) and any(k in declared for k in ("char", "text", "string", "clob", "enum"))
+
+
+# The longest value the index keeps. A column holding anything longer is not indexed at all, so a
+# value is never hidden from both the local match and the remote probe.
+VALUE_INDEX_MAX_LENGTH = 60
+
+
+def _indexable_column(c: dict[str, Any], stats: dict[str, Any], row_count: Any, index_max: int) -> bool:
+    """Whether the value index can hold this column, matching the filters _value_hits applies."""
+    if not _is_text_column(c) or stats.get("format") or id_base(c["name"]) is not None:
+        return False
+    distinct = stats.get("distinct_in_sample")
+    if not distinct:
+        return False  # unknown, or every sampled value was NULL
+    # A unique column is a lookup table's name column when the table is small, and a large table's
+    # key otherwise; the row count tells them apart without a probe.
+    if stats.get("is_unique") and row_count is not None and row_count > index_max:
+        return False
+    return distinct <= index_max or bool(stats.get("value_set_complete"))
+
+
+def _indexable_values(values: list[Any]) -> bool:
+    return all(isinstance(v, str) and len(v) <= VALUE_INDEX_MAX_LENGTH for v in values)
+
+
 class Scanner:
-    def __init__(self, store: Store, connections: Connections, sample_rows: int, workers: int = 1) -> None:
+    def __init__(
+        self, store: Store, connections: Connections, sample_rows: int, workers: int = 1, value_index_max: int = 200
+    ) -> None:
         self.store = store
         self.connections = connections
         self.sample_rows = sample_rows
         self.workers = max(1, workers)
+        self.value_index_max = max(1, value_index_max)
 
     # ------------------------------------------------------------------ helpers
     def _run(self, ds: dict[str, Any], sql: str, max_rows: int | None = None) -> list[list[Any]]:
@@ -840,10 +873,16 @@ class Scanner:
                         new_by_name[label] = by_name[label]
                     if origin:
                         new_inherited[label] = origin
+                # A column that becomes PII loses everything profiling derived from its values,
+                # including the local value index, in the same update as the tag.
+                scrub = pii and (_holds_values(c) or c.get("value_index_complete"))
+                if scrub:
+                    values.update(_stored_empty_profile())
+                    values["value_index_complete"] = 0
                 if values:
                     self.store.update("catalog_column", c["id"], values, con)
-                if pii and _holds_values(c):
-                    self.store.update("catalog_column", c["id"], _stored_empty_profile(), con)
+                if scrub:
+                    self.store.clear_column_values(c["id"], con)
                     cleared += 1
             if cleared:
                 self.store.mark_scrub(con)
@@ -1080,6 +1119,7 @@ class Scanner:
                 )
                 values = [r[0] for r in rows]
                 if len(values) <= LOW_CARDINALITY_MAX:
+                    column_stats["distinct_values"] = values
                     merged = list(column_stats["sample_values"])
                     for value in values:
                         if value not in merged and not (isinstance(value, str) and len(value) > 60):
@@ -1088,6 +1128,35 @@ class Scanner:
                     column_stats["value_set_complete"] = True
             except Exception:  # noqa: BLE001
                 pass
+
+        # The local value index: the small value sets a question can name, kept so answerability
+        # does not have to LIKE-sweep the database later. PII columns never reach this point with
+        # values, and are excluded again in the commit.
+        by_name = {c["name"]: c for c in columns}
+        for name, column_stats in stats.items():
+            column = by_name.get(name)
+            column_stats["index_values"] = None
+            if column is None or name in pii:
+                continue
+            if not _indexable_column(column, column_stats, row_count, self.value_index_max):
+                continue
+            if column_stats.get("value_set_complete"):
+                values = column_stats.get("distinct_values")
+            else:
+                try:
+                    quoted = quote_ident(name)
+                    rows = self._run(
+                        ds,
+                        f"SELECT DISTINCT {quoted} FROM {qualified} WHERE {quoted} IS NOT NULL "
+                        f"LIMIT {self.value_index_max + 1}",
+                    )
+                    found = [r[0] for r in rows]
+                except Exception:  # noqa: BLE001
+                    found = None
+                values = found if found is not None and len(found) <= self.value_index_max else None
+            if values is None or not _indexable_values(values):
+                continue
+            column_stats["index_values"] = values
         return _Probe(stats, row_count, [], True)
 
     def _commit_probe(self, table: dict[str, Any], probe: _Probe) -> None:
@@ -1100,6 +1169,11 @@ class Scanner:
                 col = by_name.get(name)
                 if not col:
                     continue
+                values = None if col.get("pii") else s.get("index_values")
+                if values is None:
+                    self.store.clear_column_values(col["id"], con)
+                else:
+                    self.store.replace_column_values(col["id"], values, con)
                 self.store.update(
                     "catalog_column",
                     col["id"],
@@ -1113,6 +1187,7 @@ class Scanner:
                         "format": s["format"],
                         "value_set_complete": bool(s.get("value_set_complete")),
                         "list_separator": s.get("list_separator"),
+                        "value_index_complete": 1 if values is not None else 0,
                     },
                     con,
                 )

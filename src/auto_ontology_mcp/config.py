@@ -101,6 +101,14 @@ class Settings:
     client found on the library path, for servers that enforce native network encryption. Unset: python-oracledb
     thin mode (no client install). Both modes need Oracle 12.1+."""
 
+    value_index_max: int = 200
+    """Values per text column kept in the local value index (AUTO_ONTOLOGY_VALUE_INDEX_MAX), so an
+    answerability check can match a stored name without a LIKE sweep over the connected database."""
+
+    value_index_max_age_days: int = 7
+    """How old the catalog may be while the value index is trusted (AUTO_ONTOLOGY_VALUE_INDEX_MAX_AGE_DAYS).
+    Past it, the remote probe answers instead, because rows may have changed since the scan."""
+
     scan_workers: int = 1
     """Tables a scan reads and profiles in parallel (AUTO_ONTOLOGY_SCAN_WORKERS). 1 keeps it serial,
     which is the right default for a database that is not ours to load."""
@@ -146,6 +154,8 @@ class Settings:
             query_timeout_s=max(1, _int("AUTO_ONTOLOGY_QUERY_TIMEOUT_S", 30)),
             profile_sample_rows=max(10, _int("AUTO_ONTOLOGY_PROFILE_ROWS", 1000)),
             scan_workers=max(1, min(8, _int("AUTO_ONTOLOGY_SCAN_WORKERS", 1))),
+            value_index_max=max(1, min(1000, _int("AUTO_ONTOLOGY_VALUE_INDEX_MAX", 200))),
+            value_index_max_age_days=max(1, _int("AUTO_ONTOLOGY_VALUE_INDEX_MAX_AGE_DAYS", 7)),
             allow_datasource_tools=_bool("AUTO_ONTOLOGY_ALLOW_DATASOURCE_TOOLS", True),
             token=os.environ.get("AUTO_ONTOLOGY_MCP_TOKEN") or None,
             host=os.environ.get("AUTO_ONTOLOGY_MCP_HOST", "127.0.0.1"),
