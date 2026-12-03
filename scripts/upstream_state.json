@@ -1,7 +1,7 @@
 {
   "remote": "https://github.com/NVIDIA/auto-ontology",
-  "reviewed": "a26273764cd5fe37825b8838289ab10c873bc87a",
-  "reviewed_at": "2026-12-02",
+  "reviewed": "d5217e0dc3326d1e8cb816068284c2fc561a5d88",
+  "reviewed_at": "2026-12-03",
   "ported": {
     "auto_ontology/semantic/term_extractor.py": {
       "local": [
