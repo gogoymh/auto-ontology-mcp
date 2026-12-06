@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 from sqlglot import exp
 
-from . import __version__, guidance
+from . import __version__, guidance, structure
 from .catalog import PiiPatterns, Scanner, TableFilter
 from .config import Settings, split_patterns
 from .datasources import (
@@ -2397,7 +2397,8 @@ class OntologyService:
             self.knowledge.index.sync()
         dialect = self.dialect(ds)
         try:
-            guard_sources(guard_readonly(sql, dialect), self._catalog_tables(ds))
+            tree = guard_readonly(sql, dialect)
+            guard_sources(tree, self._catalog_tables(ds))
         except SqlGuardError as exc:
             raise OntologyError(str(exc)) from exc
         cap = max(1, min(int(max_rows or 100), self.settings.max_rows))
@@ -2432,7 +2433,10 @@ class OntologyService:
             },
         )
         warnings = list(static["errors"]) + list(static["warnings"])
-        if not result.rows and static.get("valid"):
+        if static.get("valid") and (
+            not result.rows
+            or (tree.find(exp.Where) is not None and structure.is_aggregate_over_nothing(tree, result.rows))
+        ):
             literal_check = validator.validate(sql, probe=True)
             warnings += [w for w in literal_check["warnings"] if w not in warnings]
         out = {

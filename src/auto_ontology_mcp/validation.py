@@ -174,6 +174,9 @@ class Validator:
         placeholder = structure.degenerate(tree)
         if placeholder:
             errors.append(placeholder)
+        grouped_agg = structure.grouped_aggregate_only(tree, self.dialect)
+        if grouped_agg:
+            warnings.append(grouped_agg)
 
         analysis = analyze(tree, self.catalog_columns, self.dialect)
         if analysis.error:

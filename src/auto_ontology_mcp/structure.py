@@ -11,6 +11,7 @@ so each finding is returned to it with the corrected spelling.
 from __future__ import annotations
 
 import json
+import numbers
 from typing import Any, Callable
 
 from sqlglot import exp
@@ -463,6 +464,81 @@ def cartesian_products(tree: exp.Expression, lookup: Lookup | None = None, hint:
             message += " " + " ".join(details[:2])
         out.append(message)
     return out
+
+# ------------------------------------------------ empty-result & aggregate shape
+def _unwrap_select(tree: exp.Expression) -> exp.Select | None:
+    node = tree
+    while isinstance(node, exp.Subquery):
+        node = node.this
+    return node if isinstance(node, exp.Select) else None
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, numbers.Number) and not isinstance(value, bool)
+
+
+def _bare_aggregate(output: exp.Expression) -> exp.Expression:
+    """*output* without alias or parentheses, and the aggregate inside ``AGG(...) FILTER (...)``."""
+    expr = output.unalias().unnest()
+    return expr.this.unnest() if isinstance(expr, exp.Filter) else expr
+
+
+def _aggregates_only(output: exp.Expression) -> bool:
+    """Whether *output* reads columns only through aggregates of this SELECT."""
+    expr = output.unalias()
+    if expr.find(exp.Window, exp.Subquery, exp.Select) is not None:
+        return False
+    return expr.find(exp.AggFunc) is not None and all(
+        # An aggregate's FILTER (WHERE ...) sits beside it under exp.Filter.
+        col.find_ancestor(exp.AggFunc, exp.Filter) is not None
+        for col in expr.find_all(exp.Column)
+    )
+
+
+def grouped_aggregate_only(tree: exp.Expression, dialect: str | None = None) -> str | None:
+    """Warn when a query has GROUP BY and selects only aggregates.
+
+    Such a query returns one row per qualifying group, so 0 rows when no group qualifies
+    rather than a single row holding 0.
+    """
+    select = _unwrap_select(tree)
+    if select is None:
+        return None
+    group = select.args.get("group")
+    if group is None:
+        return None
+    outputs = list(select.expressions)
+    if not outputs or not all(_aggregates_only(o) for o in outputs):
+        return None
+    keys = ", ".join(key.sql(dialect=dialect) for key in group.expressions)
+    return (
+        f"GROUP BY {keys} with only aggregates in SELECT returns one row per qualifying group, "
+        "and 0 rows when no group qualifies (not a single row holding 0). If you want one summary "
+        "number over the groups, aggregate outside a subquery (for example, SELECT COUNT(*) FROM "
+        "(<this query>) AS g)."
+    )
+
+
+def is_aggregate_over_nothing(tree: exp.Expression, rows: list[list[Any]]) -> bool:
+    """Whether an ungrouped all-aggregate query returned what it produces over 0 rows.
+
+    That is exactly one row where every value is NULL or the 0 of a bare ``COUNT``.
+    A 0 from SUM/MIN/MAX can come from real rows and does not qualify.
+    """
+    select = _unwrap_select(tree)
+    if select is None or select.args.get("group") is not None:
+        return False
+    outputs = list(select.expressions)
+    if not outputs or not all(_aggregates_only(o) for o in outputs):
+        return False
+    if len(rows) != 1 or len(rows[0]) != len(outputs):
+        return False
+    return all(
+        value is None
+        or (isinstance(_bare_aggregate(output), exp.Count) and _is_number(value) and value == 0)
+        for output, value in zip(outputs, rows[0])
+    )
+
 
 # ------------------------------------------------------- mixed-case identifiers
 def quote_mixed_case(
