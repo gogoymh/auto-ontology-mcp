@@ -28,6 +28,12 @@ NOUNSTACK = [
     r"(?<![가-힣])기존",
 ]
 # 불명확한 names the subject, so 명확한 must not match inside it
+# a form-letter particle that writes both forms, 이(가), 을(를), (으)로, instead of the one the word before takes.
+# The word before is kept in the excerpt. '(가) 항목' (a list marker after a space) is not a particle.
+PARTICLE = re.compile(
+    r"[^\s(]*(?:이\(가\)|가\(이\)|을\(를\)|를\(을\)|은\(는\)|는\(은\)|와\(과\)|과\(와\)|아\(야\)|야\(아\)"
+    r"|\(으\)로|\(이\)[나라며랑여])"
+)
 SELFRATE = [r"(?<![가-힣])명확한", r"완결할 수 있", r"바로 마무리"]
 # a sentence that only announces completion; a result in that same sentence is not an empty report
 # '작업 완료.' ends on the bare noun, so 완료 alone also closes an empty sentence
@@ -59,6 +65,7 @@ HINTS = {
     "middot": "가운뎃점: '구현하고 검증해'처럼 동사로 푼다 (함께 지킬 것)",
     "nounstack": "한자어 명사: '앞으로', '설치하지 않으면', '맡은 사람이 없다'처럼 풀어 쓴다 (패턴 5)",
     "selfrate": "스스로 매긴 평가: '명확한', '완결할 수 있는'을 지우고 근거 사실을 쓴다 (패턴 6)",
+    "particle": "조사 자리표시: 앞말 받침에 맞는 조사 하나만 쓴다(Claude가, Antigravity로). 발음이 애매하면 문장을 바꾼다 (조사 자리표시)",
     "empty": "빈 보고: 무엇이 달라졌는지 한 문장을 붙인다 (패턴 7)",
     "title": "제목: 파일 경로, 명령, '작업:' 머리말을 빼고 사용자가 얻는 결과를 짧게 쓴다 (제목)",
 }
@@ -184,6 +191,9 @@ def lint(text: str) -> list[tuple[str, str]]:
                 m = re.search(rx, plain)
                 if m:
                     found.append((kind, m.group(0)))
+        m = PARTICLE.search(plain)
+        if m:
+            found.append(("particle", m.group(0)))
         if "·" in plain:
             found.append(("middot", plain[max(0, plain.find("·") - 6) : plain.find("·") + 6]))
         # 을(를), 이(가), (으)로 hint a particle and (>) names a symbol; one character in parentheses explains nothing

@@ -18,6 +18,7 @@ SECTIONS = {
     "(noun stack)": "nounstack",
     "(self-rating)": "selfrate",
     "(empty report)": "empty",
+    "(particle placeholder)": "particle",
 }
 
 
@@ -361,3 +362,31 @@ def test_corpus_fp_clean(text: str) -> None:
 def test_corpus_fp_still_flagged(text: str, kind: str) -> None:
     code, kinds = _kinds(text)
     assert code == 1 and kind in kinds, (text, kinds)
+
+
+# AOM-163: handoff notices wrote both particle forms, 이(가) and (으)로, like a form letter.
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Claude이(가) 사용 한도에 닿아 Antigravity(으)로 이어서 합니다.",
+        "미션 AOM-13을(를) 마쳐 병합했습니다.",
+        "검색은(는) 그대로 두고 점수와(과) 순위만 바꿉니다.",
+    ],
+)
+def test_particle_placeholder_flagged(text: str) -> None:
+    code, kinds = _kinds(text)
+    assert code == 1 and "particle" in kinds, (text, kinds)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Claude가 사용 한도에 닿아 Antigravity로 이어서 합니다.",
+        "조사 괄호 '을(를)'과 '이(가)'는 나열로 세지 않습니다.",
+        "(가) 항목과 (나) 항목을 비교합니다.",
+        "`이(가)`처럼 두 꼴을 적은 자리를 찾습니다.",
+    ],
+)
+def test_particle_placeholder_false_positives_pass(text: str) -> None:
+    code, kinds = _kinds(text)
+    assert "particle" not in kinds, (text, kinds)

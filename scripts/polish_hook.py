@@ -43,6 +43,7 @@ SECTIONS = {
     "nounstack": "(noun stack)",
     "selfrate": "(self-rating)",
     "empty": "(empty report)",
+    "particle": "(particle placeholder)",
     "title": "(title)",
 }
 # finding id -> phrase that picks the rule line under "함께 지킬 것"
