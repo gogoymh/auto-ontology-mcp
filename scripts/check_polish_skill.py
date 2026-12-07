@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that .claude/skills/polish/SKILL.md covers one pattern with a before/after example.
 
-Usage: python3 scripts/check_polish_skill.py <frontmatter|translationese|crammed|english|chained|nounstack|selfrate|empty|checklist|guide>
+Usage: python3 scripts/check_polish_skill.py <frontmatter|translationese|crammed|english|chained|nounstack|selfrate|particle|empty|checklist|guide>
 Exits 0 only when the requested part is present and its rewrite drops the flagged phrase.
 "checklist" checks the pre-report procedure and checklist; "guide" checks that CLAUDE.md points report writers to it.
 """
@@ -23,6 +23,7 @@ PATTERNS = {
     "chained": ("(chained sentence)", r"상태에서.*되었고"),
     "nounstack": ("(noun stack)", r"향후|미설치|비활성화|기존 "),
     "selfrate": ("(self-rating)", r"명확한|완결할 수 있|바로 마무리"),
+    "particle": ("(particle placeholder)", r"이\(가\)|가\(이\)|을\(를\)|를\(을\)|은\(는\)|와\(과\)|\(으\)로"),
     "empty": ("(empty report)", r"^\S+ (\S+[을를] )?(마쳤|끝났|끝냈)습니다\.?\s*$"),
 }
 HOOKED = ("mission_finish", "issue_update", "message_post")  # tools polish_hook.py checks
