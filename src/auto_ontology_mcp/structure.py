@@ -561,13 +561,16 @@ _NUMBER_WORDS = {
         "fifteen sixteen seventeen eighteen nineteen twenty".split()
     )
 }
-_N = r"(\d{1,3}(?:,\d{3})*|" + "|".join(_NUMBER_WORDS) + r")"
+# A whole number: never part of a longer number ("10%" gives no 1, "1000" no 100), digits grouped
+# by commas or not; or a number word standing on its own.
+_N = r"(?<![\d.,])(\d+(?:,\d{3})*(?![\d.]|,\d)|(?:" + "|".join(sorted(_NUMBER_WORDS, key=len, reverse=True)) + r")\b)"
+# What turns "top 5" into a share or a window: "top 5%", "top 5 percent", "상위 20퍼센트", "first 3 days".
+_NOT_COUNT = r"(?!\s*(?:%|percent\b|per\s*cent\b|pct\b|퍼센트|프로|days?\b|weeks?\b|months?\b|quarters?\b|years?\b|hours?\b|일|주|개월|달|분기|년))"
 # "top 5", "bottom three", "first 10", "5 largest", "상위 5개", "하위 3", "5위까지". "top 5%" is a share.
 _TOP_N = re.compile(
-    rf"\b(?:top|bottom|first|last|highest|lowest|largest|smallest|biggest)\s+{_N}\b(?!\s*(?:%|percent|"
-    r"days?|weeks?|months?|quarters?|years?|hours?))"
-    rf"|\b{_N}\s+(?:most|least|highest|lowest|largest|smallest|biggest|best|worst|top)\b"
-    rf"|(?:상위|하위|탑|top)\s*{_N}(?!\s*(?:%|퍼센트|일|주|개월|달|년))|{_N}\s*위까지",
+    rf"\b(?:top|bottom|first|last|highest|lowest|largest|smallest|biggest)\s+{_N}{_NOT_COUNT}"
+    rf"|{_N}\s+(?:most|least|highest|lowest|largest|smallest|biggest|best|worst|top)\b"
+    rf"|(?:상위|하위|탑|(?<![a-z])top)\s*{_N}{_NOT_COUNT}|{_N}\s*위까지",
     re.IGNORECASE,
 )
 # A single extreme with no count: "which region has the highest revenue", "가장 많이 팔린".
@@ -597,9 +600,16 @@ _RATIO = re.compile(
     r"|(?<![\d.\s])\s*\bpercent\s+of\b|비율|비중|점유율|몇\s*(?:퍼센트|%|프로)",
     re.IGNORECASE,
 )
-_SCALE = re.compile(r"\bin\s+(thousands|millions|billions)\b|(천|백만|십억|억)\s*(?:원\s*|달러\s*)?단위", re.IGNORECASE)
-_SCALE_FACTORS = {"thousands": 1_000, "millions": 1_000_000, "billions": 1_000_000_000,
-                  "천": 1_000, "백만": 1_000_000, "억": 100_000_000, "십억": 1_000_000_000}
+# Korean units compose ("백억" is 10^10, not 억): the longest unit before 단위 is the one stated.
+_KO_SCALE = {"천": 10**3, "만": 10**4, "십만": 10**5, "백만": 10**6, "천만": 10**7, "억": 10**8,
+             "십억": 10**9, "백억": 10**10, "천억": 10**11, "조": 10**12}
+_SCALE = re.compile(
+    r"\bin\s+(thousands|millions|billions)\b|(?<![가-힣])("
+    + "|".join(sorted(_KO_SCALE, key=len, reverse=True))
+    + r")\s*(?:원\s*|달러\s*)?단위",
+    re.IGNORECASE,
+)
+_SCALE_FACTORS = {"thousands": 1_000, "millions": 1_000_000, "billions": 1_000_000_000, **_KO_SCALE}
 _DISTINCT = re.compile(
     r"\b(?:distinct|unique)\b|\bhow\s+many\s+different\b|고유|중복\s*(?:없|을?\s*제외|\s*제거)|서로\s*다른",
     re.IGNORECASE,
