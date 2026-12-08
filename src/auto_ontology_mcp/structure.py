@@ -11,7 +11,11 @@ so each finding is returned to it with the corrected spelling.
 from __future__ import annotations
 
 import json
+import logging
 import numbers
+import re
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 from sqlglot import exp
@@ -28,6 +32,7 @@ TRUNCATING_DIALECTS = {"sqlite", "postgres", "redshift", "tsql", "trino", "prest
 FOLDS_LOWER = {"postgres", "redshift"}
 
 Lookup = Callable[[PhysicalColumn], dict[str, Any] | None]
+logger = logging.getLogger(__name__)
 
 
 def _scopes(tree: exp.Expression) -> list[Scope]:
@@ -538,6 +543,200 @@ def is_aggregate_over_nothing(tree: exp.Expression, rows: list[list[Any]]) -> bo
         or (isinstance(_bare_aggregate(output), exp.Count) and _is_number(value) and value == 0)
         for output, value in zip(outputs, rows[0])
     )
+
+
+# ------------------------------------------------- what the question states
+# Adapted from NVIDIA Auto Ontology's react/requirements.py (#831), which reads a question's
+# requirements with one LLM call and checks each against the final SQL. Here the host model
+# wrote the SQL and no LLM is called: the requirements are read from the question with
+# patterns (English and Korean), and the check stays lenient because a false alarm costs the
+# model a turn. Showing a requirement is not meeting it; this catches a query that cannot.
+
+_YEAR = re.compile(r"(?<![\d.])(?<!\d,)(?:19|20)\d{2}(?!\d|[.,]\d|\s*(?:%|percent\b|퍼센트))", re.IGNORECASE)
+_DATE_TEXT = re.compile(r"\d{4}-\d{2}")
+_NUMBER_WORDS = {
+    w: i
+    for i, w in enumerate(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+        "fifteen sixteen seventeen eighteen nineteen twenty".split()
+    )
+}
+_N = r"(\d{1,3}(?:,\d{3})*|" + "|".join(_NUMBER_WORDS) + r")"
+# "top 5", "bottom three", "first 10", "5 largest", "상위 5개", "하위 3", "5위까지". "top 5%" is a share.
+_TOP_N = re.compile(
+    rf"\b(?:top|bottom|first|last|highest|lowest|largest|smallest|biggest)\s+{_N}\b(?!\s*(?:%|percent|"
+    r"days?|weeks?|months?|quarters?|years?|hours?))"
+    rf"|\b{_N}\s+(?:most|least|highest|lowest|largest|smallest|biggest|best|worst|top)\b"
+    rf"|(?:상위|하위|탑|top)\s*{_N}(?!\s*(?:%|퍼센트|일|주|개월|달|년))|{_N}\s*위까지",
+    re.IGNORECASE,
+)
+# A single extreme with no count: "which region has the highest revenue", "가장 많이 팔린".
+_TOP_ONE = re.compile(
+    r"\bthe\s+(?:highest|lowest|most|least|largest|smallest|biggest|best|worst|top|maximum|minimum)\b"
+    r"|가장\s*(?:많|높|큰|적|낮|작|비싼|싼|긴|짧|오래|최근)|최대|최소|최고|최저",
+    re.IGNORECASE,
+)
+_RELATIVE = re.compile(
+    r"\b(?:last|past|previous|recent|next)\s+(?:\d+|" + "|".join(_NUMBER_WORDS) + r"|few|several)?\s*"
+    r"(?:days?|weeks?|months?|quarters?|years?)\b"
+    r"|\b(?:this|current)\s+(?:week|month|quarter|year)\b|\byesterday\b|\btoday\b"
+    r"|\byear[- ]to[- ]date\b|\bytd\b|\bmonth[- ]to[- ]date\b"
+    r"|최근\s*\d*\s*(?:일|주|개월|달|분기|년|해)|지난\s*\d*\s*(?:일|주|개월|달|분기|년|해)"
+    r"|올해|금년|작년|지난해|전년|이번\s*(?:주|달|분기)|이달|어제|오늘|금일",
+    re.IGNORECASE,
+)
+_ORDER = re.compile(
+    r"\b(?:sort(?:ed)?|order(?:ed)?|rank(?:ed)?|list(?:ed)?)\s+(?:them\s+|it\s+)?by\b"
+    r"|\bin\s+(?:descending|ascending|alphabetical|chronological|reverse)\s+order\b"
+    r"|\bfrom\s+(?:highest|lowest|largest|smallest|most|least|newest|oldest)\s+to\b"
+    r"|정렬|내림차순|오름차순|순으로|순서대로",
+    re.IGNORECASE,
+)
+_RATIO = re.compile(
+    r"\b(?:percentage|proportion|ratio|fraction\s+of|share\s+of|what\s+percent|how\s+many\s+percent)\b"
+    r"|(?<![\d.\s])\s*\bpercent\s+of\b|비율|비중|점유율|몇\s*(?:퍼센트|%|프로)",
+    re.IGNORECASE,
+)
+_SCALE = re.compile(r"\bin\s+(thousands|millions|billions)\b|(천|백만|십억|억)\s*(?:원\s*|달러\s*)?단위", re.IGNORECASE)
+_SCALE_FACTORS = {"thousands": 1_000, "millions": 1_000_000, "billions": 1_000_000_000,
+                  "천": 1_000, "백만": 1_000_000, "억": 100_000_000, "십억": 1_000_000_000}
+_DISTINCT = re.compile(
+    r"\b(?:distinct|unique)\b|\bhow\s+many\s+different\b|고유|중복\s*(?:없|을?\s*제외|\s*제거)|서로\s*다른",
+    re.IGNORECASE,
+)
+_DATE_NODE = re.compile(r"Date|Time|Interval|Current|Now", re.IGNORECASE)
+_DATE_FUNCTIONS = {"now", "date", "datetime", "julianday", "strftime", "getdate", "sysdate", "today"}
+_RANK_FUNCTIONS = (exp.RowNumber, exp.Rank, exp.DenseRank)
+
+
+@dataclass(frozen=True)
+class Requirement:
+    """One thing the question states the answer must respect: kind, the question's words, a value."""
+
+    kind: str
+    phrase: str
+    value: int | None = None
+
+
+def _count(text: str) -> int | None:
+    text = text.strip().casefold().replace(",", "")
+    return int(text) if text.isdigit() else _NUMBER_WORDS.get(text)
+
+
+def question_requirements(question: str | None) -> list[Requirement]:
+    """The requirements *question* states in words the patterns know, each with its phrase."""
+    q = " ".join((question or "").split())
+    if not q:
+        return []
+    out: list[Requirement] = []
+    for m in dict.fromkeys(m.group(0) for m in _YEAR.finditer(q)):
+        out.append(Requirement("time", m, int(m)))
+    top = next(_TOP_N.finditer(q), None)
+    if top:
+        n = _count(next(g for g in top.groups() if g))
+        if n:
+            out.append(Requirement("top_n", top.group(0), n))
+    elif (one := _TOP_ONE.search(q)) is not None:
+        out.append(Requirement("top_one", one.group(0), 1))
+    for kind, pattern in (("relative_time", _RELATIVE), ("order", _ORDER), ("ratio", _RATIO), ("distinct", _DISTINCT)):
+        if (m := pattern.search(q)) is not None:
+            out.append(Requirement(kind, m.group(0).strip()))
+    if (m := _SCALE.search(q)) is not None:
+        out.append(Requirement("scale", m.group(0), _SCALE_FACTORS[(m.group(1) or m.group(2)).casefold()]))
+    return out
+
+
+def _literals(tree: exp.Expression) -> tuple[list[str], list[Decimal]]:
+    strings: list[str] = []
+    values: list[Decimal] = []
+    for lit in tree.find_all(exp.Literal):
+        text = str(lit.this)
+        if lit.is_string:
+            strings.append(text)
+            continue
+        try:
+            value = Decimal(text)
+        except InvalidOperation:
+            continue
+        values.append(-value if isinstance(lit.parent, exp.Neg) else value)
+    return strings, values
+
+
+def _computes_dates(tree: exp.Expression, strings: list[str], values: list[Decimal]) -> bool:
+    """Whether *tree* can bound a time window: a date function, an interval, a date or year literal."""
+    if any(_DATE_TEXT.search(s) or _YEAR.fullmatch(s.strip()) for s in strings):
+        return True
+    if any(v == v.to_integral_value() and 1900 <= v <= 2099 for v in values):
+        return True
+    for node in tree.walk():
+        if isinstance(node, exp.Interval):
+            return True
+        if isinstance(node, exp.Anonymous):
+            if str(node.name).casefold() in _DATE_FUNCTIONS:
+                return True
+        elif isinstance(node, exp.Func) and _DATE_NODE.search(type(node).__name__):
+            return True
+    return False
+
+
+def _unmet(req: Requirement, tree: exp.Expression, strings: list[str], values: list[Decimal]) -> str | None:
+    """Why *tree* cannot meet *req*, or None."""
+    kind = req.kind
+    if kind == "time":
+        year = str(req.value)
+        if any(year in s for s in strings) or any(str(v).startswith(year) for v in values):
+            return None
+        return f"no literal in the query holds the year {year}"
+    if kind == "top_n":
+        if Decimal(req.value or 0) in values:
+            return None
+        return f"the query has no {req.value}, as a LIMIT or a rank cutoff"
+    if kind == "top_one":
+        if tree.find(exp.Max, exp.Min, exp.Limit, exp.Fetch, exp.Order, *_RANK_FUNCTIONS) is not None or Decimal(1) in values:
+            return None
+        return "the query has no ORDER BY with LIMIT, no MAX or MIN and no rank, so it does not pick the extreme row"
+    if kind == "relative_time":
+        if _computes_dates(tree, strings, values):
+            return None
+        return "the query has no date function, interval, current date or date literal to bound the window"
+    if kind == "order":
+        if tree.find(exp.Order) is not None:
+            return None
+        return "the query has no ORDER BY"
+    if kind == "ratio":
+        if tree.find(exp.Div, exp.Avg, exp.CumeDist, exp.PercentRank) is not None or any(
+            str(n.name).casefold() == "ratio_to_report" for n in tree.find_all(exp.Anonymous)
+        ):
+            return None
+        return "the query divides nothing and averages nothing, so it returns a quantity, not a share"
+    if kind == "scale":
+        if Decimal(req.value or 0) in values or tree.find(exp.Pow) is not None:
+            return None
+        return f"the query has no {req.value:,} to scale the figure by"
+    if kind == "distinct":
+        if tree.find(exp.Distinct, exp.Group) is not None:
+            return None
+        return "the query has no DISTINCT and no GROUP BY"
+    return None
+
+
+def unmet_requirements(tree: exp.Expression, question: str | None) -> list[str]:
+    """One warning for each requirement *question* states that *tree* shows no sign of meeting."""
+    reqs = question_requirements(question)
+    if not reqs:
+        return []
+    strings, values = _literals(tree)
+    out = []
+    for req in reqs:
+        why = _unmet(req, tree, strings, values)
+        if why:
+            out.append(
+                f'The question states "{req.phrase}", but {why}. Fix the query if it drops this; '
+                "if it meets it another way, ignore this warning."
+            )
+    if out:
+        logger.info("question requirements unmet: %s of %s (%s)", len(out), len(reqs), ", ".join(r.kind for r in reqs))
+    return out
 
 
 # ------------------------------------------------------- mixed-case identifiers

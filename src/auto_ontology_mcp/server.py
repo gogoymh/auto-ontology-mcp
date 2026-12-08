@@ -556,10 +556,10 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         datasource: DatasourceArg = None,
         question: Annotated[
             str | None,
-            Field(description="User question; percentages mentioned in it are checked against the numeric scale of filtered columns."),
+            Field(description="User question; percentages in it are checked against the scale of filtered columns, and years, time windows, top-N, ordering, shares, scales and distinct counts it states are checked against the query."),
         ] = None,
     ) -> dict[str, Any]:
-        """Validate a single SELECT query without returning rows: enforces the read-only guard, checks table/column names, verifies joins and default roles, flags near-miss literals, percent-vs-fraction scale mismatches, and one-to-many fan-out under aggregations, and runs a database dry run. Always call before run_sql and pass question when percentages appear; use run_sql only after fixing every reported error. Returns ok, errors, warnings, and the draft/certified status of relied-on Terms."""
+        """Validate a single SELECT query without returning rows: enforces the read-only guard, checks table/column names, verifies joins and default roles, flags near-miss literals, percent-vs-fraction scale mismatches, one-to-many fan-out under aggregations, and conditions the question states that the query drops (a year, a time window, top-N, ordering, a share), and runs a database dry run. Always call before run_sql and pass question; use run_sql only after fixing every reported error. Returns ok, errors, warnings, and the draft/certified status of relied-on Terms."""
         return svc.validate_sql(sql, datasource, question)
 
     @tool(READ_DB, title="Execute a read-only SQL query")
@@ -567,7 +567,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         sql: Annotated[str, Field(description="Single read-only SELECT statement in the datasource's SQL dialect.")],
         question: Annotated[
             str | None,
-            Field(description="User question logged with the query for provenance and used to check percent-vs-fraction thresholds."),
+            Field(description="User question logged with the query for provenance and used to check percent-vs-fraction thresholds and the years, top-N, ordering and shares it states."),
         ] = None,
         max_rows: Annotated[int, Field(ge=1, description="Maximum rows to return (>= 1; capped by the server's AUTO_ONTOLOGY_MAX_ROWS limit).")] = 100,
         datasource: DatasourceArg = None,

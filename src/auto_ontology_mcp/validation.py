@@ -151,7 +151,8 @@ class Validator:
     def validate(self, sql: str, *, probe: bool = True, scale: bool = False, question: str | None = None) -> dict[str, Any]:
         """Check *sql*. probe runs every data probe (literals, scale, dry run); scale runs only the
         min/max probes behind the percent-vs-fraction checks; question lets those checks compare the
-        percentages the question states with the numbers in the query."""
+        percentages the question states with the numbers in the query, and warns when the query
+        shows no sign of a year, window, top-N, ordering, share, scale or distinctness it states."""
         errors: list[str] = []
         warnings: list[str] = []
         notes: list[str] = []
@@ -205,6 +206,8 @@ class Validator:
             self._check_numeric_scale(analysis, warnings)
             if question:
                 self._check_question_percents(analysis, question, warnings)
+        if question:
+            warnings += structure.unmet_requirements(tree, question)
         if probe and not errors:
             self._dry_run(tree, errors)
 
