@@ -30,6 +30,10 @@ The following parts are adapted from Auto Ontology source files:
   retrieval/text_to_sql/db_probe/literal_check.py; placeholder queries, a GROUP BY on a
   primary key, a many-side column selected next to an aggregate and unquoted mixed-case
   identifiers, from retrieval/text_to_sql/agents/sql_parse_validation.py.
+- Conditions the question states that the query drops (src/auto_ontology_mcp/structure.py:
+  unmet_requirements, called from validation.py), following
+  retrieval/text_to_sql/react/requirements.py, with the requirements read by patterns
+  instead of an LLM call.
 
 Changes: the LLM, embedding and reranking calls were removed. The MCP client's
 model performs those steps through the tools, and the server keeps the
