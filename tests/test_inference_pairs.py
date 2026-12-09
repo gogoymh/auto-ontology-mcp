@@ -50,7 +50,7 @@ def _reference(tables, columns_by_table, declared):
                     continue
                 score, role, reason = hit
                 if is_own_pk:
-                    score -= 0.2
+                    score = min(score - 0.2, inference._OWN_PK_CEILING)
                 best.append((score, role, reason, target_col))
             if best:
                 best.sort(key=lambda item: item[0], reverse=True)
