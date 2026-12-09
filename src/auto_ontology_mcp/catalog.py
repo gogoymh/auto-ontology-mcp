@@ -1257,6 +1257,8 @@ class Scanner:
                 "containment": cand.containment,
                 "probe_size": cand.probe_size,
             }
+            if cand.extension_of:
+                evidence["extension_of"] = cand.extension_of
             with self.store.tx() as con:
                 row = existing.get(key)
                 values = {
@@ -1271,6 +1273,8 @@ class Scanner:
                         {"id": new_id("rel"), "datasource_id": ds["id"], "source_column_id": key[0], "target_column_id": key[1], "is_default": 1, **values},
                         con,
                     )
+            if status == "accepted" and cand.extension_of:
+                self.store.drop_key_attributes(key[0], f"key of an extension of {cand.extension_of}")
         # Inferred rows no longer supported by evidence disappear (reviewed ones stay).
         with self.store.tx() as con:
             for key, row in existing.items():

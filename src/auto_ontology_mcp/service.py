@@ -1095,11 +1095,23 @@ class OntologyService:
                     ev["default_reviewed"] = True
                     flag = (r["id"] == rel["id"]) if is_default else (0 if r["id"] == rel["id"] else r.get("is_default"))
                     self.store.update("relationship", r["id"], {"is_default": bool(flag), "evidence": ev}, con)
+        dropped: list[str] = []
+        if rel["status"] == "accepted":
+            # An accepted reference from a table's own single key makes that table an extension of the
+            # target (dim_customer.id -> customers.id): its key no longer models an entity of its own.
+            source_table = self.store.table(rel["source_table_id"]) or {}
+            if (source_table.get("pk") or []) == [rel["source_column"]]:
+                dropped = self.store.drop_key_attributes(
+                    rel["source_column_id"], f"key of an extension of {rel['target_table']}"
+                )
         self.scanner._refresh_cardinality_and_defaults(ds)
         self.scanner._refresh_junctions(ds, self.store.tables(ds["id"]), {t["id"]: self.store.columns(t["id"]) for t in self.store.tables(ds["id"])})
         rel = self._rel_by_id(ds, rel["id"])
         self.store.log("relationship", rel["id"], action, self._relationship_view(rel))
-        return {"relationship": self._relationship_view(rel)}
+        out: dict[str, Any] = {"relationship": self._relationship_view(rel)}
+        if dropped:
+            out["removed_key_attributes"] = dropped
+        return out
 
     def _rel_by_id(self, ds: dict[str, Any], rid: str) -> dict[str, Any]:
         for r in self.store.relationships(ds["id"], ("accepted", "proposed", "rejected")):

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .datasources import error_kind
-from .naming import compact, compact_singular, id_base, split_words
+from .naming import compact, compact_singular, id_base, singular, split_words
 from .profiling import is_numeric_type, is_text_type
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,80 @@ _MEASURE_HINTS = (
 )
 
 
+# A table's own single PK that does not extend the target never auto-accepts: two tables keyed by the
+# same column (customers.customer_id, customer_scores.customer_id) would otherwise accept each other
+# and both lose their key to an FK.
+_OWN_PK_CEILING = round(AUTO_ACCEPT_NAME - 0.01, 2)
+# Name score of an extension table's key referencing its parent's (dim_customer.id -> customers.id).
+EXTENSION_NAME_SCORE = 0.9
+
+# Name tokens and schema names that say how a table was derived, not which entity it holds.
+_DERIVED_TOKENS = frozenset(
+    {
+        "dim", "fact", "v", "vw", "view", "stg", "staging", "clean", "cleaned", "curated", "enriched",
+        "ext", "extension", "detail", "details", "info", "profile", "profiles", "extra", "meta", "metadata",
+        "attrs", "attributes", "satellite", "sat", "tbl", "table", "mart", "dw", "raw", "src", "landing",
+    }
+)  # fmt: skip
+
+
+def _derivation(table: dict[str, Any]) -> tuple[tuple[str, ...], bool]:
+    """*table*'s entity tokens (affixes dropped, singular) and whether its name or schema marks it derived."""
+    core, derived = [], table.get("table_type") == "view"
+    for word in split_words(table["name"]):
+        word = word.lower()
+        if word in _DERIVED_TOKENS:
+            derived = True
+        else:
+            core.append(singular(word))
+    if any(word.lower() in _DERIVED_TOKENS for word in split_words(table.get("schema_name") or "")):
+        derived = True
+    return tuple(core), derived
+
+
+def _view_source_names(table: dict[str, Any]) -> set[str]:
+    names = set()
+    for ref in table.get("view_sources") or []:
+        if isinstance(ref, (list, tuple)) and len(ref) == 2 and ref[1]:
+            names.add(str(ref[1]).casefold())
+    return names
+
+
+def extension_parents(tables: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
+    """Tables that extend another keyed by the same entity: child id -> (parent id, reason).
+
+    ``dim_customer``, ``customers_clean``, ``staging.customers`` and a view over ``customers`` hold
+    the same customer rows as ``customers``: their key is a reference to its key, not an entity of
+    their own. Only single-key tables count, a parent is never derived itself (so no chains and no
+    mutual picks), and a group with several base tables is ambiguous unless a view names its source.
+    """
+    groups: dict[tuple[str, ...], list[tuple[dict[str, Any], bool]]] = {}
+    for table in tables:
+        if len(table.get("pk") or []) != 1:
+            continue
+        core, derived = _derivation(table)
+        if core:
+            groups.setdefault(core, []).append((table, derived))
+    parents: dict[str, tuple[str, str]] = {}
+    for members in groups.values():
+        bases = [t for t, derived in members if not derived]
+        if not bases or len(members) < 2:
+            continue
+        for child, derived in members:
+            if not derived:
+                continue
+            read = _view_source_names(child)
+            named = [t for t in bases if t["name"].casefold() in read]
+            if len(named) == 1:
+                parent, why = named[0], "a view over"
+            elif len(bases) == 1:
+                parent, why = bases[0], "a derived copy of"
+            else:
+                continue
+            parents[child["id"]] = (parent["id"], f"{child['name']} is {why} {parent['name']} (same entity key)")
+    return parents
+
+
 @dataclass
 class Candidate:
     source: dict[str, Any]
@@ -45,6 +119,8 @@ class Candidate:
     reasons: list[str] = field(default_factory=list)
     containment: float | None = None
     probe_size: int | None = None
+    # The parent table's name when the source is an extension table's key referencing the parent's.
+    extension_of: str | None = None
 
 
 def _type_family(data_type: str | None) -> str:
@@ -272,6 +348,10 @@ def candidate_pairs(
             if col["name"] == pk[0]:
                 targets.append(_prepare(col, table))
     index = _TargetIndex(targets)
+    key_of = {target.table["id"]: target for target in targets}
+    parents = extension_parents(tables)
+    if parents:
+        logger.info("extension tables: %d keyed by a parent's entity", len(parents))
 
     candidates: list[Candidate] = []
     unlinked: list[dict[str, Any]] = []
@@ -285,12 +365,19 @@ def candidate_pairs(
             id_like = source.base is not None
             if _looks_like_measure(col["name"]) and not id_like:
                 continue
+            extends = parents.get(table["id"]) if is_own_pk else None
+
             def score_all(candidates: Any) -> list[tuple[float, str | None, str, _Prepared]]:
                 out: list[tuple[float, str | None, str, _Prepared]] = []
                 for target in candidates:
                     if target.column["id"] == col["id"]:
                         continue
                     if is_own_pk and target.table["id"] == table["id"]:
+                        continue
+                    if is_own_pk and (
+                        (extends and target.table["id"] == extends[0])  # scored as an extension below
+                        or parents.get(target.table["id"], ("",))[0] == table["id"]  # a parent never references its extension
+                    ):
                         continue
                     if not _families_compatible(source.family, target.family):
                         continue
@@ -299,13 +386,16 @@ def candidate_pairs(
                         continue
                     score, role, reason = hit
                     # A table's own single PK only references another table in 1:1 extension tables.
-                    out.append((score - 0.2 if is_own_pk else score, role, reason, target))
+                    out.append((min(score - 0.2, _OWN_PK_CEILING) if is_own_pk else score, role, reason, target))
                 return out
 
             found = score_all(index.candidates(source))
             if not found or max(item[0] for item in found) <= _FUZZY_FLOOR:
                 matched = {item[3].column["id"] for item in found}
                 found += score_all(target for target in index.fuzzy_candidates(source) if target.column["id"] not in matched)
+            parent_key = key_of.get(extends[0]) if extends else None
+            if parent_key is not None and _families_compatible(source.family, parent_key.family):
+                found.append((EXTENSION_NAME_SCORE, None, extends[1], parent_key))
             if found:
                 # The old loop appended candidates in target order and sorted by score (stable), so
                 # an equal score keeps the earlier target. Sorting by (-score, position) reproduces
@@ -319,6 +409,7 @@ def candidate_pairs(
                         name_score=score,
                         role=role,
                         reasons=[reason],
+                        extension_of=target.table["name"] if target is parent_key and reason == extends[1] else None,
                     )
                     for score, role, reason, target in found
                     if score >= top - 0.1

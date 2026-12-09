@@ -542,6 +542,27 @@ class Store:
             con,
         )
 
+    def drop_key_attributes(self, column_id: str, reason: str) -> list[str]:
+        """Remove the draft Term attributes mapped to *column_id*, once its key became a reference.
+
+        An extension table's key (dim_customer.id -> customers.id) identifies the parent's entity, so
+        an attribute of its own would model the same entity twice. Certified Terms keep theirs: the
+        user signed those off. Returns the display names removed.
+        """
+        with self.tx() as con:
+            rows = con.execute(
+                "SELECT a.id, a.display_name FROM column_attribute a JOIN term tm ON tm.id = a.term_id "
+                "WHERE a.column_id = ? AND tm.status != 'certified'",
+                (column_id,),
+            ).fetchall()
+            for row in rows:
+                con.execute("DELETE FROM column_attribute WHERE id = ?", (row["id"],))
+            if rows:
+                self.log("column", column_id, "drop_key_attributes", {"removed": [r["display_name"] for r in rows], "reason": reason}, con)
+        if rows:
+            logger.info("drop_key_attributes: %d attribute(s) of column %s removed (%s)", len(rows), column_id, reason)
+        return [r["display_name"] for r in rows]
+
     # -------------------------------------------------------------- datasources
     def datasources(self) -> list[dict[str, Any]]:
         return self.all("SELECT * FROM datasource ORDER BY name")

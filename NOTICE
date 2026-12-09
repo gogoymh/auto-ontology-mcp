@@ -21,6 +21,10 @@ The following parts are adapted from Auto Ontology source files:
 - Foreign key candidates and their value-containment probe
   (src/auto_ontology_mcp/inference.py), following semantic/fk_suggester.py and
   semantic/semantic_fk.py.
+- Extension tables keyed by a parent's entity (src/auto_ontology_mcp/inference.py:
+  extension_parents) and dropping the draft attributes of their key once the reference
+  is accepted (src/auto_ontology_mcp/service.py: set_relationship), following
+  semantic/extension_tables.py, with the parent picked by name rules instead of an LLM call.
 - Expression mining for SQL attribute suggestions
   (src/auto_ontology_mcp/sqlcheck.py: extract_expressions), from
   semantic/sql_attribute_suggester.py.
