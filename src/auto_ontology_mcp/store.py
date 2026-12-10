@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS catalog_column (
     pii INTEGER NOT NULL DEFAULT 0,
     pii_from TEXT,
     value_index_complete INTEGER NOT NULL DEFAULT 0,
+    holds_no_value INTEGER,
     UNIQUE (table_id, name)
 );
 
@@ -332,6 +333,7 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("pii", "INTEGER NOT NULL DEFAULT 0"),
         ("pii_from", "TEXT"),
         ("value_index_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("holds_no_value", "INTEGER"),
     ],
     "column_attribute": [
         ("synonyms", "TEXT"),
@@ -657,7 +659,7 @@ class Store:
             """
             SELECT a.*, c.name AS column_name, c.data_type, c.sample_values, c.is_unique,
                    c.format, c.null_fraction, c.min_value, c.max_value, c.value_set_complete, c.list_separator, c.pii,
-                   t.id AS table_id, t.name AS table_name, t.schema_name AS schema_name
+                   c.holds_no_value, t.id AS table_id, t.name AS table_name, t.schema_name AS schema_name
             FROM column_attribute a
             JOIN catalog_column c ON c.id = a.column_id
             JOIN catalog_table t ON t.id = c.table_id

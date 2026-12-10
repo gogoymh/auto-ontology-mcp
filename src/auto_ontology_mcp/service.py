@@ -70,6 +70,9 @@ TERM_STATUSES = ("draft", "certified", "deprecated")
 SQL_ATTR_KINDS = ("measure", "filter", "dimension", "join", "query")
 SAMPLES_SHOWN = 3  # sample values per column in Term and table views (complete value sets are shown in full)
 SAMPLE_CHARS = 40
+# A column profiling proved NULL in every row (Auto Ontology #966). A snapshot of scan time, not a
+# ban: a later load may fill it, so the model is told to prefer another column, not to avoid it.
+EMPTY_COLUMN_NOTE = "no values when scanned; prefer another column unless the question needs this one"
 # Missing driver module → the package extra that installs it.
 _DRIVER_EXTRAS = {
     "psycopg": "postgres", "psycopg2": "postgres", "pymysql": "mysql", "duckdb_engine": "duckdb", "duckdb": "duckdb",
@@ -652,7 +655,9 @@ class OntologyService:
         if c.get("is_unique"):
             out["unique_in_sample"] = True
         null_fraction = round(c.get("null_fraction") or 0, 2)
-        if null_fraction:
+        if c.get("holds_no_value"):
+            out["no_values"] = EMPTY_COLUMN_NOTE
+        elif null_fraction:
             out["null_fraction"] = null_fraction
         if c.get("format"):
             out["format"] = c["format"]
@@ -2723,7 +2728,9 @@ def _column_line(a: dict[str, Any]) -> str:
         flags.append("PII, values withheld")
     if a.get("unique_in_sample"):
         flags.append("unique")
-    if a.get("null_fraction"):
+    if a.get("no_values"):
+        flags.append(a["no_values"])
+    elif a.get("null_fraction"):
         flags.append(f"{round(a['null_fraction'] * 100)}% null")
     if a.get("format"):
         flags.append(f"format {a['format']}")

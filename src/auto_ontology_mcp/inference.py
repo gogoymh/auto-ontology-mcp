@@ -53,26 +53,29 @@ _DERIVED_TOKENS = frozenset(
 )  # fmt: skip
 
 
-def _derivation(table: dict[str, Any]) -> tuple[tuple[str, ...], bool]:
-    """*table*'s entity tokens (affixes dropped, singular) and whether its name or schema marks it derived."""
-    core, derived = [], table.get("table_type") == "view"
+def _derivation(table: dict[str, Any]) -> tuple[tuple[str, ...], int]:
+    """*table*'s entity tokens (affixes dropped, singular) and how it is marked derived: 0 not at
+    all, 1 by its schema only (``staging.customers``, ``dw.customers``), 2 by its own name or as a view."""
+    core, derived = [], 2 if table.get("table_type") == "view" else 0
     for word in split_words(table["name"]):
         word = word.lower()
         if word in _DERIVED_TOKENS:
-            derived = True
+            derived = 2
         else:
             core.append(singular(word))
-    if any(word.lower() in _DERIVED_TOKENS for word in split_words(table.get("schema_name") or "")):
-        derived = True
+    if not derived and any(word.lower() in _DERIVED_TOKENS for word in split_words(table.get("schema_name") or "")):
+        derived = 1
     return tuple(core), derived
 
 
-def _view_source_names(table: dict[str, Any]) -> set[str]:
-    names = set()
-    for ref in table.get("view_sources") or []:
-        if isinstance(ref, (list, tuple)) and len(ref) == 2 and ref[1]:
-            names.add(str(ref[1]).casefold())
-    return names
+def _reads(view: dict[str, Any], table: dict[str, Any]) -> bool:
+    """Whether *view*'s definition names *table*: by name, and by schema when the reference gives one."""
+    name, schema = table["name"].casefold(), (table.get("schema_name") or "").casefold()
+    for ref in view.get("view_sources") or []:
+        if isinstance(ref, (list, tuple)) and len(ref) == 2 and ref[1] and str(ref[1]).casefold() == name:
+            if not ref[0] or not schema or str(ref[0]).casefold() == schema:
+                return True
+    return False
 
 
 def extension_parents(tables: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
@@ -82,8 +85,10 @@ def extension_parents(tables: list[dict[str, Any]]) -> dict[str, tuple[str, str]
     the same customer rows as ``customers``: their key is a reference to its key, not an entity of
     their own. Only single-key tables count, a parent is never derived itself (so no chains and no
     mutual picks), and a group with several base tables is ambiguous unless a view names its source.
+    A group whose every table sits in a derived schema (``dw.customers`` next to ``dw.dim_customer``)
+    takes the tables whose own name is plain as its bases.
     """
-    groups: dict[tuple[str, ...], list[tuple[dict[str, Any], bool]]] = {}
+    groups: dict[tuple[str, ...], list[tuple[dict[str, Any], int]]] = {}
     for table in tables:
         if len(table.get("pk") or []) != 1:
             continue
@@ -92,14 +97,16 @@ def extension_parents(tables: list[dict[str, Any]]) -> dict[str, tuple[str, str]
             groups.setdefault(core, []).append((table, derived))
     parents: dict[str, tuple[str, str]] = {}
     for members in groups.values():
-        bases = [t for t, derived in members if not derived]
-        if not bases or len(members) < 2:
+        if len(members) < 2:
             continue
+        floor = min(derived for _, derived in members)
+        if floor == 2:
+            continue
+        bases = [t for t, derived in members if derived == floor]
         for child, derived in members:
-            if not derived:
+            if derived == floor:
                 continue
-            read = _view_source_names(child)
-            named = [t for t in bases if t["name"].casefold() in read]
+            named = [t for t in bases if _reads(child, t)]
             if len(named) == 1:
                 parent, why = named[0], "a view over"
             elif len(bases) == 1:
@@ -149,7 +156,8 @@ def infer_primary_key(table: dict[str, Any], columns: list[dict[str, Any]]) -> l
     tsing = compact_singular(table["name"])
     best: tuple[int, str] | None = None
     for col in columns:
-        if col.get("is_unique") is not True or (col.get("null_fraction") or 0) > 0:
+        # The store keeps flags as 0/1, so any true value counts (a stored 1 used to be skipped).
+        if not col.get("is_unique") or (col.get("null_fraction") or 0) > 0:
             continue
         name = compact(col["name"])
         rank = None

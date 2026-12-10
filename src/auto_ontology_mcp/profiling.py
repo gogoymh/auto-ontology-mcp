@@ -66,6 +66,7 @@ EMPTY_PROFILE: dict[str, Any] = {
     "format": None,
     "value_set_complete": False,
     "needs_distinct_probe": False,
+    "holds_no_value": None,
 }
 
 
@@ -274,6 +275,9 @@ def profile_rows(
             "min_value": None if minimum is None else str(minimum),
             "max_value": None if maximum is None else str(maximum),
             "format": fmt,
+            # False once a value was seen; a column NULL in every sampled row stays unproven (None)
+            # until a count over the whole table says it holds no value (Scanner).
+            "holds_no_value": False if values else None,
             # Small text enums get a DISTINCT probe so rare values (e.g. a
             # 'Cancelled' status hidden behind a dominant one) are not missed.
             "needs_distinct_probe": (
