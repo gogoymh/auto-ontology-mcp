@@ -174,6 +174,9 @@ class _Probe:
     withheld: bool = False  # the PII tags were unreadable, so the stored profiles are to be deleted
 
 
+# Columns one statement counts when proving which hold no value (_mark_empty_columns).
+EMPTY_COUNT_BATCH = 500
+
 PROFILING = "Profiling "
 PROFILING_FAILED = " failed: "
 
@@ -1107,6 +1110,8 @@ class Scanner:
             row_count = self._run(ds, f"SELECT COUNT(*) FROM {qualified}")[0][0]
         except Exception:  # noqa: BLE001
             pass
+        if selected:
+            self._mark_empty_columns(ds, table, stats, qualified, covered=len(result.rows) < self.sample_rows)
 
         for name, column_stats in stats.items():
             if not column_stats.get("needs_distinct_probe") or name in pii:
@@ -1159,6 +1164,41 @@ class Scanner:
             column_stats["index_values"] = values
         return _Probe(stats, row_count, [], True)
 
+    def _mark_empty_columns(
+        self, ds: dict[str, Any], table: dict[str, Any], stats: dict[str, dict[str, Any]], qualified: str, *, covered: bool
+    ) -> None:
+        """Prove which columns NULL in every sampled row hold no value in the whole table.
+
+        Follows Auto Ontology's empty-column marks (#966): such a column looks like one never
+        profiled, and a query filtering on it returns no rows. A sample that read the whole table is
+        proof enough; otherwise one ``COUNT(col), ...`` statement per batch of columns settles it. A
+        failed count leaves the rest unproven rather than marked.
+        """
+        blank = [name for name, s in stats.items() if s.get("null_fraction") == 1.0 and s.get("holds_no_value") is None]
+        if not blank:
+            return
+        if covered:
+            empty = set(blank)
+        else:
+            empty = set()
+            for start in range(0, len(blank), EMPTY_COUNT_BATCH):
+                batch = blank[start : start + EMPTY_COUNT_BATCH]
+                counts = ", ".join(f"COUNT({quote_ident(name)})" for name in batch)
+                try:
+                    row = self._run(ds, f"SELECT {counts} FROM {qualified}")[0]
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("Could not count the empty columns of %s: %s", table["name"], type(exc).__name__)
+                    return
+                for name, count in zip(batch, row):
+                    if count == 0:
+                        empty.add(name)
+                    else:
+                        stats[name]["holds_no_value"] = False
+        for name in empty:
+            stats[name]["holds_no_value"] = True
+        if empty:
+            logger.info("Columns of %s with no value: %s", table["name"], ", ".join(sorted(empty)))
+
     def _commit_probe(self, table: dict[str, Any], probe: _Probe) -> None:
         """Write one table's profile. Serial, in table order, in one transaction."""
         by_name = {c["name"]: c for c in self.store.columns(table["id"])}
@@ -1188,6 +1228,7 @@ class Scanner:
                         "value_set_complete": bool(s.get("value_set_complete")),
                         "list_separator": s.get("list_separator"),
                         "value_index_complete": 1 if values is not None else 0,
+                        "holds_no_value": s.get("holds_no_value"),
                     },
                     con,
                 )
