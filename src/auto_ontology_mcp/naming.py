@@ -14,6 +14,75 @@ _TOKEN = re.compile(r"[0-9A-Za-zÀ-￿]+")
 # Suffixes that mark identifier-like columns (customer_id, CustomerID, order_no …).
 _ID_SUFFIXES = ("id", "key", "code", "no", "num", "number", "ref", "uuid", "guid")
 
+ARABIC_PREFIXES = ("وال", "بال", "كال", "فال", "لل", "ال")
+ARABIC_DIACRITICS_CHARS = "\u0640" + "".join(chr(c) for c in range(0x064B, 0x0660)) + "\u0670"
+ARABIC_LETTER_MAP = (
+    ("أ", "ا"),
+    ("إ", "ا"),
+    ("آ", "ا"),
+    ("ٱ", "ا"),
+    ("ى", "ي"),
+    ("ؤ", "و"),
+    ("ئ", "ي"),
+    ("ک", "ك"),
+    ("ی", "ي"),
+)
+_ARABIC_DIACRITICS = re.compile(r"[\u0610-\u061A\u0640\u064B-\u065F\u0670\u06D6-\u06ED]+")
+_ARABIC_CHAR = re.compile(r"[\u0600-\u06FF]")
+_ARABIC_WORD = re.compile(r"^[\u0600-\u06FF]+$")
+_ARABIC_LETTER_TABLE = str.maketrans(dict(ARABIC_LETTER_MAP))
+
+
+def has_arabic(text: str) -> bool:
+    return bool(text and _ARABIC_CHAR.search(text))
+
+
+def is_arabic_word(word: str) -> bool:
+    return bool(word and _ARABIC_WORD.match(word))
+
+
+def strip_arabic_diacritics(text: str) -> str:
+    return _ARABIC_DIACRITICS.sub("", text) if text else ""
+
+
+def normalize_arabic(text: str, *, strip_norm_chars: bool = True) -> str:
+    """Strip Arabic diacritics/tatweel and unify Alef/Ya/Hamza/Persian letter variants."""
+    if not text:
+        return ""
+    s = strip_arabic_diacritics(text)
+    if strip_norm_chars and _ARABIC_CHAR.search(s):
+        s = s.translate(_ARABIC_LETTER_TABLE)
+    return s
+
+
+def strip_arabic_prefix(word: str) -> str:
+    """Strip attached Arabic definite article / preposition clitics when stem >= 3 chars."""
+    if word in ("الله", "اللهم"):
+        return word
+    for p in ARABIC_PREFIXES:
+        if word.startswith(p) and len(word) - len(p) >= 3:
+            return word[len(p):]
+    return word
+
+
+def normalize_arabic_stem(word: str) -> str:
+    """Canonical stem for one Arabic word: strip diacritics, drop definite clitics, unify letters."""
+    if not word:
+        return ""
+    s = strip_arabic_diacritics(word)
+    s = strip_arabic_prefix(s)
+    return s.translate(_ARABIC_LETTER_TABLE)
+
+
+def arabic_fts_sql_expr(column_expr: str) -> str:
+    """Pure SQLite replace() chain matching normalize_arabic for FTS triggers and reindexing."""
+    expr = column_expr
+    for ch in ARABIC_DIACRITICS_CHARS:
+        expr = f"replace({expr}, '{ch}', '')"
+    for src, dst in ARABIC_LETTER_MAP:
+        expr = f"replace({expr}, '{src}', '{dst}')"
+    return expr
+
 STOPWORDS = frozenset(
     """
     a an the of for to in on at by with from and or per vs versus is are was were be been
@@ -102,18 +171,26 @@ def is_id_like(column: str) -> bool:
 
 
 def normalize_text(text: str) -> str:
-    return unicodedata.normalize("NFKC", text or "").casefold()
+    s = unicodedata.normalize("NFKC", text or "")
+    s = normalize_arabic(s, strip_norm_chars=True)
+    return s.casefold()
 
 
 def tokens(text: str, *, drop_stopwords: bool = True) -> list[str]:
-    """Search tokens: split camel/snake case, lowercase, singularize."""
+    """Search tokens: split camel/snake case, lowercase, singularize, and stem Arabic (one token per word)."""
     out: list[str] = []
-    for raw in _TOKEN.findall(unicodedata.normalize("NFKC", text or "")):
+    cleaned = strip_arabic_diacritics(unicodedata.normalize("NFKC", text or ""))
+    for raw in _TOKEN.findall(cleaned):
         for word in split_words(raw) or [raw]:
             w = word.casefold()
             if drop_stopwords and w in STOPWORDS:
                 continue
-            out.append(singular(w) if w.isascii() else w)
+            if w.isascii():
+                out.append(singular(w))
+            elif _ARABIC_CHAR.search(w):
+                out.append(normalize_arabic_stem(w))
+            else:
+                out.append(w)
     return out
 
 

@@ -324,3 +324,55 @@ def test_observed_joins_feed_relationship_review(modeled):
     svc.run_sql("SELECT COUNT(*) FROM cities c JOIN regions r ON r.region_id = c.state_id")
     seen = svc.list_relationships()["joins_seen_in_queries"]
     assert seen[0]["join"] in ("cities.state_id = regions.region_id", "regions.region_id = cities.state_id")
+
+
+def test_export_wiki_disambiguates_colliding_page_names_and_links(settings, tmp_path):
+    svc = OntologyService(settings)
+    k = svc.knowledge
+
+    k.define_entity("Item: Alpha", [{"name": "title", "type": "text"}], table="item_alpha")
+    k.define_entity("Item? Alpha", [{"name": "title", "type": "text"}], table="item_alpha_2")
+    k.define_entity(
+        "Purchase",
+        [{"name": "item", "type": "ref:Item? Alpha"}],
+        table="purchases",
+    )
+    doc = {"title": "doc", "kind": "note"}
+    k.add_records("Item? Alpha", [{"title": "Widget"}], source=doc)
+    k.add_records("Purchase", [{"item": "Widget"}], source=doc)
+
+    k.save_concept("A: B", description="First concept", relations=[{"relation": "related_to", "target": "A? B"}])
+    k.save_concept("A? B", description="Second concept", source=doc, locator="p. 4")
+    k.save_passages([{"text": "Passage attached to second concept.", "terms": ["A? B"]}], source=doc)
+
+    vault = tmp_path / "vault"
+    svc.export_wiki(directory=str(vault))
+
+    assert (vault / "A- B.md").exists()
+    assert (vault / "A- B (2).md").exists()
+    assert (vault / "Item- Alpha.md").exists()
+    assert (vault / "Item- Alpha (2).md").exists()
+
+    first_concept = (vault / "A- B.md").read_text(encoding="utf-8")
+    second_concept = (vault / "A- B (2).md").read_text(encoding="utf-8")
+    purchase_page = (vault / "Purchase.md").read_text(encoding="utf-8")
+    source_page = (vault / "sources" / "1 - doc.md").read_text(encoding="utf-8")
+    index_page = (vault / "index.md").read_text(encoding="utf-8")
+
+    # Relations and index point to the disambiguated page.
+    assert "related to [[A- B (2)]]" in first_concept
+    assert "[[A- B]]" in index_page and "[[A- B (2)]]" in index_page
+
+    # Joins on Purchase point to [[Item- Alpha (2)]], not [[Item- Alpha]].
+    assert "[[Item- Alpha (2)]] via `purchases.item_id = item_alpha_2.id`" in purchase_page
+
+    # Passage "about" links on both the Term page and the Source page point to [[A- B (2)]].
+    assert "about [[A- B (2)]]" in second_concept
+    assert "about [[A- B (2)]]" in source_page
+    assert "about [[A- B]]" not in source_page
+
+    # Source records and concepts point to the disambiguated entity and concept pages.
+    assert "- 1 [[Item- Alpha (2)]] record(s)" in source_page
+    assert "- [[A- B (2)]], p. 4" in source_page
+    assert "- [[A- B]]," not in source_page
+

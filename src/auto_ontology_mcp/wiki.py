@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from .knowledge import SOURCES_TABLE, is_builtin, q
+from .naming import strip_arabic_diacritics
 from .vault import wikilink
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -23,6 +24,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 MARKER = "auto-ontology-mcp"
 _UNSAFE = re.compile(r'[\\/:*?"<>|#^\[\]]+')
+_RTL_LETTER_RE = re.compile(r"[\u0590-\u08FF]")
 RECORDS_PER_PAGE = 25
 
 
@@ -31,8 +33,23 @@ def safe_name(name: str) -> str:
     return (cleaned or "untitled")[:120]
 
 
-def _frontmatter(data: dict[str, Any]) -> str:
-    body = yaml.safe_dump({k: v for k, v in data.items() if v not in (None, [], "")}, allow_unicode=True, sort_keys=False)
+def _is_rtl(name: str | None, fallback: str | None = None) -> bool:
+    """Decide page direction from the Term's name (falling back to description when the name has no letters)."""
+    for candidate in (name, fallback):
+        probe = strip_arabic_diacritics(candidate or "")
+        rtl = sum(1 for ch in probe if ch.isalpha() and _RTL_LETTER_RE.match(ch))
+        other = sum(1 for ch in probe if ch.isalpha() and not _RTL_LETTER_RE.match(ch))
+        if rtl or other:
+            return rtl > other
+    return False
+
+
+def _frontmatter(data: dict[str, Any], *, rtl: bool = False) -> str:
+    payload = {k: v for k, v in data.items() if v not in (None, [], "")}
+    if rtl:
+        payload.setdefault("dir", "rtl")
+        payload.setdefault("cssclasses", ["rtl"])
+    body = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
     return f"---\n{body}---\n"
 
 
@@ -65,8 +82,28 @@ def export_wiki(svc: "OntologyService", ds: dict[str, Any], directory: Path) -> 
     directory = Path(directory).expanduser()
     (directory / "sources").mkdir(parents=True, exist_ok=True)
     k = svc.knowledge
-    terms = svc.store.terms(ds["id"])
-    page_of = {t["id"]: safe_name(t["name"]) for t in terms}
+    all_terms = svc.store.terms(ds["id"])
+    # Built-in tables (sources, passages, the Term mirror, search indexes) get no Term page;
+    # sources are shown as the sources/ folder.
+    terms = [t for t in all_terms if not (k.is_knowledge(ds) and is_builtin(t))]
+    page_of: dict[str, str] = {}
+    page_by_name: dict[str, str] = {}
+    used_page_names: set[str] = set()
+    for t in terms:
+        base_page = safe_name(t["name"])
+        candidate = base_page
+        n = 2
+        while candidate.casefold() in used_page_names:
+            candidate = f"{base_page} ({n})"
+            n += 1
+        used_page_names.add(candidate.casefold())
+        page_of[t["id"]] = candidate
+        page_by_name[t["name"]] = candidate
+        page_by_name.setdefault(t["name"].casefold(), candidate)
+
+    def term_page(name: str) -> str:
+        return page_by_name.get(name) or page_by_name.get(name.casefold()) or safe_name(name)
+
     written: set[Path] = set()
     skipped: list[str] = []
 
@@ -88,7 +125,7 @@ def export_wiki(svc: "OntologyService", ds: dict[str, Any], directory: Path) -> 
         if with_source and p["source_id"] in source_pages:
             line += f" from [[{source_pages[p['source_id']]}|{p['source_title']}]]"
         if p.get("terms"):
-            line += " about " + ", ".join(f"[[{safe_name(n)}]]" for n in p["terms"])
+            line += " about " + ", ".join(f"[[{term_page(n)}]]" for n in p["terms"])
         return line
 
     # Sources (knowledge store only).
@@ -109,14 +146,12 @@ def export_wiki(svc: "OntologyService", ds: dict[str, Any], directory: Path) -> 
         (ds["id"],),
     )
 
-    # Built-in tables (sources, passages, the Term mirror, search indexes) get no Term page;
-    # sources are shown as the sources/ folder.
-    terms = [t for t in terms if not (k.is_knowledge(ds) and is_builtin(t))]
-    labels = _record_labels(k, svc.store.terms(ds["id"])) if k.is_knowledge(ds) and k.path.exists() else {}
+    labels = _record_labels(k, all_terms) if k.is_knowledge(ds) and k.path.exists() else {}
 
     for t in terms:
         view = svc.get_term(t["id"], datasource=ds["name"])
         spec = t.get("spec") or {}
+        is_rtl = _is_rtl(view.get("name"), view.get("description"))
         lines = [
             _frontmatter(
                 {
@@ -127,7 +162,8 @@ def export_wiki(svc: "OntologyService", ds: dict[str, Any], directory: Path) -> 
                     "aliases": view.get("synonyms") or [],
                     "table": view.get("table"),
                     "records": (view.get("knowledge") or {}).get("records"),
-                }
+                },
+                rtl=is_rtl,
             ),
             f"# {view['name']}",
             "",
@@ -149,7 +185,7 @@ def export_wiki(svc: "OntologyService", ds: dict[str, Any], directory: Path) -> 
         if joins:
             lines.append("## Joins")
             for j in joins:
-                targets = ", ".join(f"[[{safe_name(n)}]]" for n in j["terms"]) or "an unmodeled table"
+                targets = ", ".join(f"[[{term_page(n)}]]" for n in j["terms"]) or "an unmodeled table"
                 lines.append(f"- {targets} via `{j['join']}` ({j['multiplicity']}{', role ' + j['role'] if j.get('role') else ''})")
             lines.append("")
         attrs = view.get("attributes") or []
@@ -210,9 +246,9 @@ def export_wiki(svc: "OntologyService", ds: dict[str, Any], directory: Path) -> 
         if detail["records"] or detail["concepts"]:
             lines.append("## Stored from this source")
             for r in detail["records"]:
-                lines.append(f"- {r['records']} [[{safe_name(r['entity'])}]] record(s)")
+                lines.append(f"- {r['records']} [[{term_page(r['entity'])}]] record(s)")
             for c in detail["concepts"]:
-                lines.append(f"- [[{safe_name(c['name'])}]]" + (f", {c['locator']}" if c.get("locator") else ""))
+                lines.append(f"- [[{term_page(c['name'])}]]" + (f", {c['locator']}" if c.get("locator") else ""))
             lines.append("")
         if detail.get("passages"):
             lines += [f"## Passages ({len(detail['passages'])})", ""] + [passage_line(p, with_source=False) for p in detail["passages"]] + [""]
