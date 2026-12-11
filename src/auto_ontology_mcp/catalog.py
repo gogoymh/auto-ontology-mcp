@@ -1300,6 +1300,8 @@ class Scanner:
             }
             if cand.extension_of:
                 evidence["extension_of"] = cand.extension_of
+            if cand.trimmed:
+                evidence["trimmed"] = True
             with self.store.tx() as con:
                 row = existing.get(key)
                 values = {
@@ -1334,13 +1336,15 @@ class Scanner:
 
     def _refresh_cardinality_and_defaults(self, ds: dict[str, Any]) -> None:
         rels = self.store.relationships(ds["id"], ("accepted", "proposed"))
-        groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        # One default per unordered pair of tables: orders.customer_id and customers.last_order_id
+        # join the same two tables, so only one of them may be the default path.
+        groups: dict[frozenset[str], list[dict[str, Any]]] = defaultdict(list)
         with self.store.tx() as con:
             for r in rels:
                 card = "one_to_one" if r.get("source_is_unique") else "many_to_one"
                 con.execute("UPDATE relationship SET cardinality = ? WHERE id = ?", (card, r["id"]))
                 if r["status"] == "accepted":
-                    groups[(r["source_table_id"], r["target_table_id"])].append(r)
+                    groups[inference.join_pair(r)].append(r)
             for group in groups.values():
                 if len(group) == 1:
                     if not (group[0].get("evidence") or {}).get("reviewed"):
@@ -1349,6 +1353,11 @@ class Scanner:
                 if any((r.get("evidence") or {}).get("default_reviewed") for r in group):
                     continue
                 chosen = inference.default_join_choice(group)
+                logger.info(
+                    "join default for %s: %s",
+                    " <-> ".join(sorted({group[0]["source_table"], group[0]["target_table"]})),
+                    next(f"{r['source_table']}.{r['source_column']} ({r.get('origin')})" for r in group if r["id"] == chosen),
+                )
                 for r in group:
                     con.execute("UPDATE relationship SET is_default = ? WHERE id = ?", (1 if r["id"] == chosen else 0, r["id"]))
 

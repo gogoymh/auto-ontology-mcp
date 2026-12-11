@@ -128,6 +128,8 @@ class Candidate:
     probe_size: int | None = None
     # The parent table's name when the source is an extension table's key referencing the parent's.
     extension_of: str | None = None
+    # The values match only with surrounding whitespace trimmed ('C001 ' = 'C001').
+    trimmed: bool = False
 
 
 def _type_family(data_type: str | None) -> str:
@@ -437,6 +439,25 @@ def _holds_pii(candidate: Candidate) -> bool:
     return any(side.get("pii") or side["table"].get("pii") for side in (candidate.source, candidate.target))
 
 
+def containment_sql(
+    source: str, s_col: str, target: str, t_col: str, *, trim: bool = False, limit: int = 500
+) -> str:
+    """Count up to *limit* distinct source values, and those the target column holds.
+
+    Membership is tested with ``IN`` rather than a ``LEFT JOIN``: ClickHouse fills an unmatched
+    join row with the type's default instead of NULL (unless ``join_use_nulls``), so counting the
+    joined column would report every value as held. With *trim*, both sides are compared as text
+    with surrounding whitespace removed (``'C001 '`` holds ``C001``).
+    """
+    s_expr = f"TRIM(CAST({s_col} AS TEXT))" if trim else s_col
+    t_expr = f"TRIM(CAST({t_col} AS TEXT))" if trim else t_col
+    return (
+        "SELECT COUNT(*) AS total, "
+        f"SUM(CASE WHEN s.v IN (SELECT {t_expr} FROM {target} WHERE {t_col} IS NOT NULL) THEN 1 ELSE 0 END) AS hits "
+        f"FROM (SELECT DISTINCT {s_expr} AS v FROM {source} WHERE {s_col} IS NOT NULL LIMIT {limit}) s"
+    )
+
+
 def probe_containment(
     candidate: Candidate,
     run: Callable[[str], list[list[Any]]],
@@ -444,16 +465,16 @@ def probe_containment(
     quote: Callable[[str], str],
     limit: int = 500,
 ) -> None:
-    """Fraction of distinct source values found in the target column (sampled)."""
+    """Fraction of distinct source values found in the target column (sampled).
+
+    When either side is text and some values miss, the probe is repeated with both sides trimmed:
+    keys padded with spaces are the same keys, and a join on them only needs TRIM.
+    """
     s_tab, t_tab = candidate.source["table"], candidate.target["table"]
     s_col, t_col = quote(candidate.source["name"]), quote(candidate.target["name"])
-    sql = (
-        f"SELECT COUNT(*) AS total, COUNT(t.{t_col}) AS hits "
-        f"FROM (SELECT DISTINCT {s_col} AS v FROM {qualify(s_tab)} WHERE {s_col} IS NOT NULL LIMIT {limit}) s "
-        f"LEFT JOIN {qualify(t_tab)} t ON t.{t_col} = s.v"
-    )
+    args = (qualify(s_tab), s_col, qualify(t_tab), t_col)
     try:
-        rows = run(sql)
+        rows = run(containment_sql(*args, limit=limit))
     except Exception as exc:  # noqa: BLE001
         # The message can quote a key value, so a PII column leaves only the error's kind and code.
         message = f"{error_kind(exc)}: [pii]" if _holds_pii(candidate) else str(exc).splitlines()[0][:160]
@@ -462,10 +483,24 @@ def probe_containment(
     if not rows:
         return
     total, hits = rows[0][0] or 0, rows[0][1] or 0
+    trimmed = False
+    if total and hits < total and (is_text_type(candidate.source.get("data_type")) or is_text_type(candidate.target.get("data_type"))):
+        try:
+            again = run(containment_sql(*args, trim=True, limit=limit))
+        except Exception as exc:  # noqa: BLE001
+            logger.info(
+                "trimmed containment probe failed for %s.%s: %s", s_tab["name"], candidate.source["name"], error_kind(exc)
+            )
+            again = []
+        if again and (again[0][1] or 0) > hits:
+            total, hits, trimmed = again[0][0] or 0, again[0][1] or 0, True
     candidate.probe_size = int(total)
     if total:
         candidate.containment = round(float(hits) / float(total), 4)
         candidate.reasons.append(f"{hits}/{total} sampled distinct values exist in the target")
+        if trimmed:
+            candidate.trimmed = True
+            candidate.reasons.append("values match only with surrounding whitespace trimmed: join on TRIM(...)")
     else:
         candidate.reasons.append("source column has no non-null values to probe")
 
@@ -505,16 +540,25 @@ def junction_verdict(table: dict[str, Any], columns: list[dict[str, Any]], fk_co
 
 
 def default_join_choice(group: list[dict[str, Any]]) -> str:
-    """Among several FKs from one table to the same target, pick the unqualified role.
+    """Pick the one default join among the accepted relationships between two tables.
 
-    ``orders.customer_id`` beats ``orders.billing_customer_id``; otherwise the
-    alphabetically first column wins (Auto Ontology's deterministic fallback).
+    A declared foreign key beats every inferred one between the same two tables, in either
+    direction: the database asserts it, an inferred one only matched values. Among the rest,
+    the unqualified role wins (``orders.customer_id`` beats ``orders.billing_customer_id``);
+    otherwise the alphabetically first column (Auto Ontology's deterministic fallback).
     """
-    def key(rel: dict[str, Any]) -> tuple[int, str]:
+    declared = [r for r in group if r.get("origin") == "declared"]
+    pool = declared or group
+
+    def key(rel: dict[str, Any]) -> tuple[int, str, str]:
         target_stem = compact_singular(rel["target_table"])
         base = id_base(rel["source_column"]) or compact(rel["source_column"])
         exact = base in (target_stem, compact(rel["target_table"]), compact(rel["target_column"]))
-        return (0 if exact else 1, rel["source_column"].casefold())
+        return (0 if exact else 1, rel["source_column"].casefold(), rel["source_table"].casefold())
 
-    return min(group, key=key)["id"]
+    return min(pool, key=key)["id"]
 
+
+def join_pair(rel: dict[str, Any]) -> frozenset[str]:
+    """The unordered pair of tables a relationship joins: A->B and B->A share one default."""
+    return frozenset((rel["source_table_id"], rel["target_table_id"]))
