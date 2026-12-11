@@ -17,7 +17,8 @@
   <a href="#personal-knowledge-base">Knowledge base</a> ·
   <a href="#tools">Tools</a> ·
   <a href="#how-it-works">How it works</a> ·
-  <a href="#safety">Safety</a>
+  <a href="#safety">Safety</a> ·
+  <a href="https://github.com/gogoymh/Ontology-Anything">Ontology Anything</a>
 </p>
 
 <a href="https://github.com/gogoymh/auto-ontology-mcp"><img src="docs/assets/star.gif" width="380" alt="Animation: a cursor clicks the Star button and it turns into Starred"></a>
@@ -28,6 +29,13 @@
 
 - **Ask your databases.** Point it at a database, and the model you already use (Claude Code, Codex, OpenClaw, Hermes Agent, Cursor, VS Code, or the Claude and ChatGPT apps) builds business Terms, reviews joins and answers questions with SQL that the server checks against the ontology and the data.
 - **Keep a personal knowledge base.** Share receipts, statements, papers, book notes or screenshots with your assistant; it reads them and stores the facts as records, the ideas as linked concepts, the passages worth finding again in a full-text index, and where each came from. The full originals stay in your Obsidian vault. Later questions get exact numbers, searchable quotes and links back to the original.
+
+> [!IMPORTANT]
+> **Pair it with [Ontology Anything](https://github.com/gogoymh/ontology-anything).** Its Rust CLI and HTTP/gRPC engine turn text, PDF, Office, HWP, images, audio and video into a schema-checked ontology, with the page, slide, cell or timestamp behind every fact. Ask it for `-f auto_ontology_mcp` and the output comes in this server's shape: records, concepts, passages and glossary terms, with `_locator` pointing back into the source.
+>
+> ```bash
+> ontology-anything extract demo.mp4 -f auto_ontology_mcp -o demo.json
+> ```
 
 > [!TIP]
 > **Use it in place of an LLM Wiki.** In Karpathy's [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) pattern the model compiles your sources into markdown pages that you read in Obsidian. Auto Ontology MCP runs the same loop (ingest, query, lint, with an index and a log) on an ontology instead of loose pages: facts go into typed tables you can sum, filter and compare with SQL, ideas become concept pages with typed links, every record, page and link keeps its source and the quote behind it, and `export_wiki` writes it all out as an Obsidian vault with aliases, `[[links]]` and the graph view. [How the two map](#personal-knowledge-base)
