@@ -51,6 +51,9 @@ _INDISTINGUISHABLE = (
     frozenset({"DD/MM/YYYY", "MM/DD/YYYY"}),
     frozenset({"DD-MM-YYYY", "MM-DD-YYYY"}),
 )
+_PATTERN_OF = {label: pattern for pattern, label in _DATE_CANDIDATES}
+# A day or month written before the year (07/05/2023, 5.7.2023): text order is not date order.
+_YEAR_LAST = re.compile(r"\s*\d{1,2}[/.-]\d{1,2}[/.-]\d{4}")
 
 
 # Every catalog_column field profiling derives from a column's values, as it is stored when the
@@ -174,6 +177,27 @@ def infer_date_format(values: Iterable[Any]) -> str | None:
     return first
 
 
+def _date_range(values: list[str], notation: str | None) -> tuple[str | None, str | None]:
+    """The earliest and the latest of *values* as they are stored, or (None, None).
+
+    The notation comes from the first values only, so a later one may not parse with it. Text
+    order then still serves notations that lead with the year; for the others no range is
+    better than a wrong one.
+    """
+    distinct = list(dict.fromkeys(values))
+    if notation:
+        pattern = _PATTERN_OF[notation]
+        try:
+            by_date = {v: datetime.strptime(v.strip(), pattern) for v in distinct}
+        except ValueError:
+            pass
+        else:
+            return min(distinct, key=by_date.__getitem__), max(distinct, key=by_date.__getitem__)
+    if any(_YEAR_LAST.match(v) for v in distinct):
+        return None, None
+    return min(distinct), max(distinct)
+
+
 _LIST_SEPARATORS = (",", ";", "|")
 
 
@@ -244,20 +268,15 @@ def profile_rows(
             if keep_samples and not isinstance(v, (dict, list)) and not (isinstance(v, str) and len(v) > MAX_SAMPLE_LEN)
         ]
 
+        fmt = infer_date_format(values) if is_date_type(declared) or is_text_type(declared) else None
         minimum = maximum = None
         comparable = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
         if comparable and (is_numeric_type(declared) or len(comparable) == len(values)):
             minimum, maximum = min(comparable), max(comparable)
-        elif values and (is_date_type(declared) or all(isinstance(v, str) for v in values)):
+        elif is_date_type(declared) or (fmt and all(isinstance(v, str) for v in values)):
             strings = [v for v in values if isinstance(v, str)]
-            if strings and is_date_type(declared):
-                minimum, maximum = min(strings), max(strings)
-
-        fmt = None
-        if is_date_type(declared) or is_text_type(declared):
-            fmt = infer_date_format(values)
-            if fmt and not minimum and all(isinstance(v, str) for v in values):
-                minimum, maximum = min(values), max(values)
+            if strings:
+                minimum, maximum = _date_range(strings, fmt)
 
         list_sep = infer_list_separator(values) if is_text_type(declared) and fmt is None else None
         if list_sep:
