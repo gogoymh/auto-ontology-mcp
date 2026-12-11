@@ -76,7 +76,10 @@ def test_arabic_tokens_fts_coercion_identifiers_and_wiki_rtl(settings, tmp_path)
     hit_vocalized = k.search_text("فاتورة", kinds=["term"])["hits"]
     assert {h["name"] for h in hit_vocalized} >= {"بند مالي", "الفاتورة"}
     hit_hamza = k.search_text("الايرادات", kinds=["term"])["hits"]
-    assert [h["name"] for h in hit_hamza] == ["عوائد"]
+    # The Alef/Hamza variant is a word match; with the semantic model installed, loose semantic
+    # neighbours may follow it, so only the lexical hits are pinned.
+    assert hit_hamza[0]["name"] == "عوائد"
+    assert [h["name"] for h in hit_hamza if h.get("match") != "semantic"] == ["عوائد"]
 
     ans = svc.check_answerable("المبيعات والعملاء الفاتورة الطلبات", datasource="knowledge")
     assert [e["entity"] for e in ans["entities"]] == ["مبيعات", "عملاء", "فاتورة", "طلبات"]
@@ -100,7 +103,8 @@ def test_arabic_tokens_fts_coercion_identifiers_and_wiki_rtl(settings, tmp_path)
     con.close()
 
     reopened = OntologyService(settings)
-    assert [h["name"] for h in reopened.knowledge.search_text("الايرادات", kinds=["term"])["hits"]] == ["عوائد"]
+    reopened_hits = reopened.knowledge.search_text("الايرادات", kinds=["term"])["hits"]
+    assert [h["name"] for h in reopened_hits if h.get("match") != "semantic"] == ["عوائد"]
     reopened.knowledge.index.rebuild_fts()
     assert {h["name"] for h in reopened.knowledge.search_text("فاتورة", kinds=["term"])["hits"]} >= {"بند مالي", "الفاتورة"}
 

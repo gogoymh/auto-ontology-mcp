@@ -33,7 +33,7 @@ from .datasources import (
 )
 from .errors import KnowledgeError, OntologyError  # noqa: F401 (re-exported)
 from .graph import JoinGraph, shared_parents
-from .inference import names_own_table
+from .inference import join_pair, names_own_table
 from .knowledge import KNOWLEDGE_DS, SOURCES_TABLE, Knowledge, is_builtin
 from .naming import clean_label, compact, id_base, to_label
 from .profiling import is_numeric_type
@@ -915,7 +915,7 @@ class OntologyService:
     # ============================================================ relationships
     def _relationship_view(self, r: dict[str, Any]) -> dict[str, Any]:
         ev = r.get("evidence") or {}
-        return {
+        view = {
             "id": r["id"],
             "source": f"{_label(r['source_schema'], r['source_table'])}.{r['source_column']}",
             "target": f"{_label(r['target_schema'], r['target_table'])}.{r['target_column']}",
@@ -929,6 +929,9 @@ class OntologyService:
             "evidence": ev.get("reasons") or [],
             "description": r.get("description"),
         }
+        if ev.get("trimmed"):
+            view["trimmed"] = True  # keys match only with surrounding whitespace trimmed
+        return view
 
     def list_relationships(self, datasource: str | None = None, status: str = "proposed", table: str | None = None) -> dict[str, Any]:
         ds = self.ds(datasource)
@@ -1050,10 +1053,14 @@ class OntologyService:
             )
             evidence: dict[str, Any] = {"reasons": ["added by the host model"], "reviewed": True}
             v = Validator(dialect=self.dialect(ds), catalog_columns=[], relationships=[], attributes=[], sql_attributes=[], run=lambda q: self._run(ds, q))
-            ratio = v._containment({**s}, {**t})
-            if ratio is not None:
+            measured = v._containment({**s}, {**t})
+            if measured is not None:
+                ratio, trimmed = measured
                 evidence["containment"] = round(ratio, 4)
                 evidence["reasons"].append(f"{ratio:.0%} of sampled source values exist in the target")
+                if trimmed:
+                    evidence["trimmed"] = True
+                    evidence["reasons"].append("values match only with surrounding whitespace trimmed: join on TRIM(...)")
             values = {
                 "origin": "manual", "status": "accepted", "confidence": 1.0, "evidence": evidence,
                 "role": role, "description": description, "updated_at": now(),
@@ -1092,7 +1099,7 @@ class OntologyService:
         if is_default is not None:
             group = [
                 r for r in self.store.relationships(ds["id"], ("accepted", "proposed"))
-                if r["source_table_id"] == rel["source_table_id"] and r["target_table_id"] == rel["target_table_id"]
+                if join_pair(r) == join_pair(rel)
             ]
             with self.store.tx() as con:
                 for r in group:

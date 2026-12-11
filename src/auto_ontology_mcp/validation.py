@@ -289,6 +289,11 @@ class Validator:
                     errors.append(f"Join {label} was reviewed and rejected in the ontology.")
                 elif rel["status"] == "proposed":
                     warnings.append(f"Join {label} is only a proposed (unreviewed) relationship.")
+                if (rel.get("evidence") or {}).get("trimmed"):
+                    warnings.append(
+                        f"Join {label}: the key values match only with surrounding whitespace trimmed; "
+                        f"compare TRIM({a.table}.{a.column}) = TRIM({b.table}.{b.column})."
+                    )
                 if rel.get("role") and not rel.get("is_default"):
                     notes.append(f"Join {label} uses the '{rel['role']}' role, not the default relationship.")
                 if rel.get("cardinality") != "one_to_one":
@@ -313,9 +318,15 @@ class Validator:
                 errors.append(f"Join {label} compares {ca.get('data_type')} with {cb.get('data_type')}.")
                 continue
             if probe:
-                ratio = self._containment(ca, cb)
-                if ratio is not None:
-                    if ratio < 0.5:
+                found_ratio = self._containment(ca, cb)
+                if found_ratio is not None:
+                    ratio, trimmed = found_ratio
+                    if trimmed and ratio >= 0.5:
+                        warnings.append(
+                            f"Join {label}: {ratio:.0%} of sampled values match only with surrounding whitespace "
+                            f"trimmed; compare TRIM({a.table}.{a.column}) = TRIM({b.table}.{b.column})."
+                        )
+                    elif ratio < 0.5:
                         errors.append(f"Join {label}: only {ratio:.0%} of {a.table}.{a.column} values exist in {b.table}.{b.column}; this join is very likely wrong.")
                     else:
                         notes.append(f"Join {label}: {ratio:.0%} of sampled values match.")
@@ -332,27 +343,45 @@ class Validator:
         t = _coarse_type(c.get("data_type"))
         return "number" if t in ("BIGINT", "DOUBLE") else ("text" if t == "TEXT" else t)
 
-    def _containment(self, a: dict[str, Any], b: dict[str, Any]) -> float | None:
+    def _containment_query(self, a: dict[str, Any], b: dict[str, Any], trim: bool) -> exp.Expression:
+        """Distinct sampled values of *a*, and how many of them *b* holds.
+
+        Membership is an ``IN``, not a ``LEFT JOIN``: ClickHouse fills an unmatched join row with
+        the type's default instead of NULL, which would count every value as held. With *trim*,
+        both sides compare as text without surrounding whitespace.
+        """
+
+        def side(c: dict[str, Any]) -> exp.Expression:
+            return exp.Trim(this=exp.cast(qcol(c["name"]), "TEXT")) if trim else qcol(c["name"])
+
+        def present(c: dict[str, Any]) -> exp.Expression:
+            return exp.Not(this=exp.Is(this=qcol(c["name"]), expression=exp.Null()))
+
         src = (
-            exp.select(qcol(a["name"]).as_("v"))
-            .distinct()
-            .from_(self._table_expr(a))
-            .where(exp.Not(this=exp.Is(this=qcol(a["name"]), expression=exp.Null())))
-            .limit(300)
-            .subquery("s")
+            exp.select(side(a).as_("v")).distinct().from_(self._table_expr(a)).where(present(a)).limit(300).subquery("s")
         )
-        tgt = self._table_expr(b).as_("t")
-        query = (
-            exp.select(exp.Count(this=exp.Star()).as_("total"), exp.Count(this=exp.column(exp.to_identifier(b["name"], quoted=True), table="t")).as_("hits"))
-            .from_(src)
-            .join(tgt, on=exp.EQ(this=exp.column(exp.to_identifier(b["name"], quoted=True), table="t"), expression=exp.column("v", table="s")), join_type="left")
-        )
-        try:
-            rows = self._probe(query)
-        except Exception:  # noqa: BLE001
-            return None
-        total, hits = rows[0][0] or 0, rows[0][1] or 0
-        return (hits / total) if total else None
+        held = exp.select(side(b)).from_(self._table_expr(b)).where(present(b))
+        hit = exp.Case().when(exp.column("v", table="s").isin(query=held), exp.Literal.number(1)).else_(exp.Literal.number(0))
+        return exp.select(exp.Count(this=exp.Star()).as_("total"), exp.Sum(this=hit).as_("hits")).from_(src)
+
+    def _containment(self, a: dict[str, Any], b: dict[str, Any]) -> tuple[float, bool] | None:
+        """Share of *a*'s sampled values that *b* holds, and whether they match only trimmed."""
+        best: tuple[float, bool] | None = None
+        texty = "text" in (self._family(a), self._family(b))
+        for trim in (False, True) if texty else (False,):
+            try:
+                rows = self._probe(self._containment_query(a, b, trim))
+            except Exception:  # noqa: BLE001
+                continue
+            total, hits = rows[0][0] or 0, rows[0][1] or 0
+            if not total:
+                return best
+            ratio = hits / total
+            if best is None or ratio > best[0]:
+                best = (ratio, trim)
+            if ratio >= 1:
+                break
+        return best
 
     # ---------------------------------------------------------------- fan-out
     def _check_fanout(self, analysis: Analysis, fanned: set[tuple[tuple[str, str], tuple[str, str]]], warnings: list[str]) -> None:
