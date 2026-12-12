@@ -38,10 +38,10 @@ async def test_each_mapping_relation_is_stored(settings, relation):
     async with Client(build_server(settings, OntologyService(settings))) as client:
         saved = await client.call_tool("save_concept", {"name": "Person", "relations": [
             {"relation": relation, "target": "Employee", "description": "checked mapping"}]})
-        assert not saved.is_error
+        assert not saved.is_error, f"save_concept refused the mapping relation {relation!r}"
         rows = (await client.call_tool("run_sql", {"datasource": "knowledge", "sql":
             f"SELECT from_term, relation, to_term FROM term_relations WHERE relation = '{relation}'"})).data["rows"]
-    assert len(rows) == 1
+    assert len(rows) == 1, f"{relation!r} was not kept in term_relations: {rows}"
     assert list(rows[0]) == ["Person", relation, "Employee"]
 
 
