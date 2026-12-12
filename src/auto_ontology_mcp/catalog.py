@@ -1270,6 +1270,7 @@ class Scanner:
         kept: set[tuple[str, str]] = set()
         counts = {"accepted": 0, "proposed": 0}
         with_probe = probe
+        keys: list[dict[str, Any]] | None = None  # single-column keys, built for the first chance check
         for cand in candidates:
             key = (cand.source["id"], cand.target["id"])
             if key in locked:
@@ -1286,6 +1287,16 @@ class Scanner:
                     qualify=self._qualify,
                     quote=quote_ident,
                 )
+                if cand.containment is not None and cand.containment < inference.MIN_CONTAINMENT:
+                    if keys is None:
+                        keys = inference.key_columns(tables, columns_by_table)
+                    inference.probe_chance(
+                        cand,
+                        run=lambda sql: self._run(ds, sql),
+                        qualify=self._qualify,
+                        quote=quote_ident,
+                        decoys=inference.decoy_keys(cand, keys),
+                    )
             verdict = inference.decide(cand)
             if verdict is None:
                 continue
@@ -1302,6 +1313,8 @@ class Scanner:
                 evidence["extension_of"] = cand.extension_of
             if cand.trimmed:
                 evidence["trimmed"] = True
+            if cand.chance is not None:
+                evidence["chance"] = cand.chance
             with self.store.tx() as con:
                 row = existing.get(key)
                 values = {
