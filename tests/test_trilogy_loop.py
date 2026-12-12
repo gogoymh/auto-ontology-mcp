@@ -1,0 +1,189 @@
+"""The trilogy loop as it ran on 2026-12-12: Ontology Anything output in, checked mappings in, known keys out.
+
+The two `names_*.auto_ontology_mcp.json` files are Ontology Anything outputs (`-f auto_ontology_mcp`) of
+two groups that name the same people `StaffMember` and `TeamMember`. They are loaded call by call as
+an MCP client would, so a change that drops a camel-case entity, an enum or the known keys fails here.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
+
+from auto_ontology_mcp.server import build_server
+from auto_ontology_mcp.service import OntologyService
+
+DATA = Path(__file__).parent / "data" / "trilogy"
+OUTPUTS = [DATA / "names_a.auto_ontology_mcp.json", DATA / "names_b.auto_ontology_mcp.json"]
+STORE_ERRORS = ("UNIQUE constraint", "IntegrityError", "sqlite3", "constraint failed", "FOREIGN KEY")
+
+
+async def _call(client: Client, tool: str, args: dict) -> dict:
+    res = await client.call_tool(tool, args)
+    return res.data if res.data is not None else res.structured_content
+
+
+async def _load(client: Client, path: Path) -> list[str]:
+    """Every call an Ontology Anything output asks for; returns the refused ones."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    src = doc.get("source")
+    refused = []
+    for tool, items in (("define_entity", doc.get("entities", [])),
+                        ("add_records", [{**b, "source": src} for b in doc.get("records", [])]),
+                        ("save_concept", [{**x, "source": src} for x in doc.get("concepts", [])])):
+        for args in items:
+            try:
+                await client.call_tool(tool, args)
+            except ToolError as exc:
+                refused.append(f"{tool} {args.get('name') or args.get('entity')}: {exc}")
+    return refused
+
+
+async def _count(client: Client, table: str) -> int:
+    rows = (await _call(client, "run_sql", {"datasource": "knowledge", "sql": f"SELECT COUNT(*) AS n FROM {table}"}))["rows"]
+    return rows[0][0]
+
+
+async def test_ontology_anything_outputs_load_whole(settings):
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        refused = [r for p in OUTPUTS for r in await _load(client, p)]
+        assert refused == [], "calls of the Ontology Anything outputs were refused:\n" + "\n".join(refused)
+        assert await _count(client, "staff_members") == 3
+        assert await _count(client, "team_members") == 3
+
+
+@pytest.mark.parametrize("spelling", ["StaffMember", "staff_member", "Staff Member", "STAFFMEMBER"])
+async def test_entity_is_found_by_any_spelling_of_its_name(settings, spelling):
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        await _call(client, "define_entity", {"name": "StaffMember", "table": "staff_members", "keys": ["name"],
+                                               "columns": [{"name": "name", "type": "text", "required": True}]})
+        await _call(client, "define_entity", {"name": "Desk", "table": "desks",
+                                               "columns": [{"name": "name", "type": "text"}, {"name": "owner", "type": f"ref:{spelling}"}]})
+        added = await _call(client, "add_records", {"entity": spelling, "records": [{"name": "Alex Chen"}]})
+        assert added["inserted"], added
+        ids = added["inserted"]
+        edited = await _call(client, "edit_records", {"entity": spelling, "action": "update", "ids": ids, "values": {"_note": "seen"}})
+        assert edited
+        await _call(client, "add_records", {"entity": "Desk", "records": [{"name": "D1", "owner": "Alex Chen"}]})
+        assert await _count(client, "staff_members") == 1
+
+
+async def test_mapping_on_the_defined_name_attaches_to_the_entity(settings):
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        for p in OUTPUTS:
+            await _load(client, p)
+        before = await _call(client, "run_sql", {"datasource": "knowledge", "sql": "SELECT COUNT(*) FROM terms"})
+        saved = await _call(client, "save_concept", {"name": "StaffMember", "relations": [{"relation": "same_as", "target": "TeamMember"}]})
+        after = await _call(client, "run_sql", {"datasource": "knowledge", "sql": "SELECT COUNT(*) FROM terms"})
+        rows = (await _call(client, "run_sql", {"datasource": "knowledge", "sql":
+            "SELECT from_term, relation, to_term FROM term_relations WHERE relation = 'same_as'"}))["rows"]
+    assert saved["created"] is False and saved["stub_concepts_created"] == []
+    assert before["rows"] == after["rows"], "save_concept made a new Term instead of using the entity"
+    assert [list(r) for r in rows] == [["Staff Member", "same_as", "Team Member"]]
+
+
+async def test_store_errors_never_reach_the_caller(settings, monkeypatch):
+    import sqlite3
+
+    svc = OntologyService(settings)
+    async with Client(build_server(settings, svc)) as client:
+        await _call(client, "define_entity", {"name": "StaffMember", "table": "staff_members", "columns": [{"name": "name", "type": "text"}]})
+
+        def clash(*a, **k):
+            raise sqlite3.IntegrityError("UNIQUE constraint failed: term.datasource_id, term.name")
+
+        monkeypatch.setattr(svc.knowledge, "save_concept", clash)
+        with pytest.raises(ToolError) as err:
+            await client.call_tool("save_concept", {"name": "x"})
+    assert not any(s in str(err.value) for s in STORE_ERRORS), str(err.value)
+    assert "Nothing was changed" in str(err.value)
+
+
+ENUM_COLUMN = {"name": "language", "type": "text", "enum_values": ["Rust", "TypeScript", "Python", "Go"]}
+
+
+async def test_enum_values_are_kept_and_exported(settings):
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        defined = await _call(client, "define_entity", {"name": "Product", "table": "products", "keys": ["name"],
+                                                         "columns": [ENUM_COLUMN, {"name": "name", "type": "text", "required": True}]})
+        # Values are not checked against the list.
+        await _call(client, "add_records", {"entity": "Product", "records": [{"name": "Lint", "language": "Zig"}]})
+        doc = yaml.safe_load((await _call(client, "export_ontology", {"datasource": "knowledge"}))["document"])
+    assert next(c for c in defined["columns"] if c["name"] == "language")["enum_values"] == ENUM_COLUMN["enum_values"]
+    spec = next(t["spec"] for t in doc["terms"] if t["name"] == "Product")
+    assert next(c for c in spec["columns"] if c["name"] == "language")["enum_values"] == ENUM_COLUMN["enum_values"]
+
+
+def _strip_time(doc: dict) -> dict:
+    return {k: v for k, v in doc.items() if k != "exported_at"}
+
+
+async def test_known_entities_export(settings):
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        for p in OUTPUTS:
+            await _load(client, p)
+        await _call(client, "save_concept", {"name": "Alex Chen", "synonyms": ["A. Chen"]})
+        plain = await _call(client, "export_ontology", {"format": "json", "datasource": "knowledge"})
+        asked = await _call(client, "export_ontology", {"format": "json", "datasource": "knowledge", "known_entities": True})
+    plain_doc, asked_doc = json.loads(plain["document"]), json.loads(asked["document"])
+    assert "known_entities" not in plain_doc and "known_entities" not in plain
+    assert list(asked_doc)[0] == "known_entities"
+    rest = {k: v for k, v in asked_doc.items() if k != "known_entities"}
+    assert _strip_time(rest) == _strip_time(plain_doc), "asking for known_entities changed the rest of the document"
+    known = asked_doc["known_entities"]
+    assert all(k["type"] and k["name"] and isinstance(k["keys"], dict) for k in known)
+    assert len(known) == 24 == asked["known_entities"]
+    staff = [k for k in known if k["type"] == "StaffMember"]
+    assert {k["name"] for k in staff} == {"Alex Chen", "Priya Natarajan", "Mateo Alvarez"}
+    assert {"type": "StaffMember", "name": "Alex Chen", "aliases": ["A. Chen"], "keys": {"name": "Alex Chen"}} in staff
+    assert {k["type"] for k in known} == {"StaffMember", "TeamMember", "Company", "Firm", "직원", "사원", "제품", "상품"}
+    assert "known_entities_truncated" not in asked_doc
+
+
+async def test_known_entities_cut_is_noted(settings):
+    svc = OntologyService(settings)
+    async with Client(build_server(settings, svc)) as client:
+        await _load(client, OUTPUTS[0])
+    out = svc.export_ontology("knowledge", "json", known_entities=True, known_entities_limit=4)
+    doc = json.loads(out["document"])
+    assert len(doc["known_entities"]) == 4
+    assert doc["known_entities_truncated"] == {"limit": 4, "listed": 4, "total": 12}
+    assert out["known_entities_truncated"]["total"] == 12
+
+
+# Argument schemas as Meta Ontology Lean (save_concept, set_relationship) and Ontology Anything (its
+# five tools) copy them into their contract tests, taken before known_entities and enum_values came in.
+CONTRACT = json.loads((DATA / "contract_schemas.json").read_text(encoding="utf-8"))
+FROZEN = ("save_concept", "set_relationship")
+
+
+def _extends(old, new, path="") -> list[str]:
+    """Where ``new`` drops or changes something of ``old``; added keys are allowed."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        out = []
+        for k, v in old.items():
+            if k not in new:
+                out.append(f"{path}/{k} removed")
+            elif k == "required" and sorted(v) != sorted(new[k]):
+                out.append(f"{path}/required {v} -> {new[k]}")
+            else:
+                out += _extends(v, new[k], f"{path}/{k}")
+        return out
+    if isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+        return [d for i, (o, n) in enumerate(zip(old, new)) for d in _extends(o, n, f"{path}[{i}]")]
+    return [] if old == new else [f"{path}: {old!r} -> {new!r}"]
+
+
+async def test_contract_argument_schemas_only_grow(settings):
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        tools = {t.name: t.input_schema for t in await client.list_tools()}
+    for name, old in CONTRACT.items():
+        if name in FROZEN:
+            assert tools[name] == old, f"{name}'s argument schema changed; Meta Ontology Lean's contract test copies it"
+        else:
+            assert _extends(old, tools[name]) == [], f"{name} changed an existing argument field"

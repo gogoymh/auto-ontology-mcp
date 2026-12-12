@@ -35,7 +35,7 @@ from .errors import KnowledgeError, OntologyError  # noqa: F401 (re-exported)
 from .graph import JoinGraph, shared_parents
 from .inference import join_pair, names_own_table
 from .knowledge import KNOWLEDGE_DS, SOURCES_TABLE, Knowledge, is_builtin
-from .naming import clean_label, compact, id_base, to_label
+from .naming import clean_label, compact, find_term, id_base, to_label
 from .profiling import is_numeric_type
 from .search import KINDS as SEARCH_DOC_KINDS, NAME_SUFFIX, Doc, build_docs, doc_text, name_text, search
 from .semantic import LEARN_FLOOR_RATIO, VectorIndex, content_hash
@@ -70,6 +70,7 @@ TERM_STATUSES = ("draft", "certified", "deprecated")
 SQL_ATTR_KINDS = ("measure", "filter", "dimension", "join", "query")
 SAMPLES_SHOWN = 3  # sample values per column in Term and table views (complete value sets are shown in full)
 SAMPLE_CHARS = 40
+KNOWN_ENTITIES_LIMIT = 5000  # rows export_ontology(known_entities=true) lists before it notes the cut
 # A column profiling proved NULL in every row (Auto Ontology #966). A snapshot of scan time, not a
 # ban: a later load may fill it, so the model is told to prefer another column, not to avoid it.
 EMPTY_COLUMN_NOTE = "no values when scanned; prefer another column unless the question needs this one"
@@ -389,13 +390,9 @@ class OntologyService:
 
     def term_ref(self, ds: dict[str, Any], ref: str) -> dict[str, Any]:
         ref = (ref or "").strip()
-        terms = self.store.terms(ds["id"])
-        for t in terms:
-            if t["id"] == ref or t["name"].casefold() == ref.casefold():
-                return t
-        for t in terms:
-            if any(s.casefold() == ref.casefold() for s in t.get("synonyms") or []):
-                return t
+        found = find_term(self.store.terms(ds["id"]), ref)
+        if found is not None:
+            return found
         hits = self._search(ds, ref, kinds=["term"], limit=5)
         suggestion = f" Closest Terms: {', '.join(h['name'] for h in hits)}." if hits else ""
         raise OntologyError(f"No Term named {ref!r}.{suggestion}")
@@ -2505,10 +2502,17 @@ class OntologyService:
         return out
 
     # ======================================================== export / import
-    def export_ontology(self, datasource: str | None = None, fmt: str = "yaml") -> dict[str, Any]:
+    def export_ontology(
+        self, datasource: str | None = None, fmt: str = "yaml", known_entities: bool = False,
+        known_entities_limit: int = KNOWN_ENTITIES_LIMIT,
+    ) -> dict[str, Any]:
         ds = self.ds(datasource)
         tables = self.store.tables(ds["id"])
+        known: dict[str, Any] = {}
+        if known_entities:
+            known = self.knowledge.known_entities(ds, max(0, known_entities_limit))
         doc = {
+            **known,
             "format": "auto-ontology-mcp/v1",
             "exported_at": now(),
             "datasource": {"name": ds["name"], "dialect": ds.get("dialect"), "url": mask_url(ds["url"]), "description": ds.get("description")},
@@ -2549,7 +2553,7 @@ class OntologyService:
                     ],
                     **({"kind": t["kind"]} if (t.get("kind") or "entity") != "entity" else {}),
                     **({"body": t["body"]} if t.get("body") else {}),
-                    **({"spec": t["spec"]} if t.get("spec") else {}),
+                    **({"spec": {k: v for k, v in t["spec"].items() if k != "defined_as"}} if t.get("spec") else {}),
                 }
             )
         doc["term_relations"] = [
@@ -2565,7 +2569,13 @@ class OntologyService:
             )
         ]
         text = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=120) if fmt == "yaml" else json.dumps(doc, ensure_ascii=False, indent=2)
-        return {"format": fmt, "document": text, "terms": len(doc["terms"]), "relationships": len(doc["relationships"])}
+        out = {"format": fmt, "document": text, "terms": len(doc["terms"]), "relationships": len(doc["relationships"])}
+        if known_entities:
+            out["known_entities"] = len(known["known_entities"])
+            if known.get("known_entities_truncated"):
+                out["known_entities_truncated"] = known["known_entities_truncated"]
+            logger.info("Exported %d known entities of %s%s", out["known_entities"], ds["name"], " (truncated)" if "known_entities_truncated" in out else "")
+        return out
 
     def import_ontology(self, document: str, datasource: str | None = None) -> dict[str, Any]:
         ds = self.ds(datasource)
@@ -2590,7 +2600,7 @@ class OntologyService:
             retry = []
             for t in pending:
                 cols = [
-                    {**{k: c.get(k) for k in ("name", "display_name", "description", "required")},
+                    {**{k: c.get(k) for k in ("name", "display_name", "description", "required", "enum_values")},
                      "type": f"ref:{c['ref']}" if c["type"] == "ref" else c["type"]}
                     for c in t["spec"]["columns"]
                 ]
