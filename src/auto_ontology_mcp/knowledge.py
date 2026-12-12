@@ -30,10 +30,12 @@ from . import vault
 from .errors import KnowledgeError
 from .naming import (
     clean_label,
+    find_term,
     has_arabic,
     normalize_arabic,
     normalize_arabic_stem,
     strip_arabic_diacritics,
+    term_key,
     to_label,
 )
 from .store import new_id, now
@@ -203,7 +205,7 @@ def q(name: str) -> str:
 def _parse_type(raw: str | None, ref: str | None) -> tuple[str, str | None]:
     t = (raw or "text").strip().lower()
     if t.startswith("ref:"):
-        return "ref", t[4:].strip() or ref
+        return "ref", (raw or "").strip()[4:].strip() or ref  # the target as written, e.g. StaffMember
     if t in ("ref", "reference", "link"):
         return "ref", ref
     aliases = {"string": "text", "str": "text", "int": "integer", "float": "number", "real": "number",
@@ -359,14 +361,7 @@ class Knowledge:
                 scanner._profile_table(ds, tables[name], warnings)
 
     def _find_term(self, ds: dict[str, Any], ref: str) -> dict[str, Any] | None:
-        ref = (ref or "").strip()
-        for t in self.store.terms(ds["id"]):
-            if t["id"] == ref or t["name"].casefold() == ref.casefold():
-                return t
-        for t in self.store.terms(ds["id"]):
-            if any(s.casefold() == ref.casefold() for s in t.get("synonyms") or []):
-                return t
-        return None
+        return find_term(self.store.terms(ds["id"]), ref)
 
     def entity(self, ds: dict[str, Any], ref: str) -> dict[str, Any]:
         t = self._find_term(ds, ref)
@@ -512,7 +507,7 @@ class Knowledge:
                     continue
                 for m in merged:
                     if m["name"] == c["name"]:
-                        for k in ("display_name", "description", "required"):
+                        for k in ("display_name", "description", "required", "enum_values"):
                             if c.get(k) is not None:
                                 m[k] = c[k]
             else:
@@ -545,6 +540,11 @@ class Knowledge:
                     con.execute(f"ALTER TABLE {q(table_name)} ADD COLUMN {self._column_ddl(c)}")
 
         new_spec = {"table": table_name, "columns": merged, "keys": new_keys, "label": self._label_column(merged, new_keys)}
+        # The name as the caller spelled it ('StaffMember' for the Term 'Staff Member'): export_ontology
+        # gives it back as the type of known_entities, so the extractor that defined it finds its own type.
+        defined_as = (spec or {}).get("defined_as") or " ".join(name.split())
+        if defined_as != label:
+            new_spec["defined_as"] = defined_as
         self._refresh(ds)
         stamp = now()
         if existing is None:
@@ -629,6 +629,14 @@ class Knowledge:
             "description": raw.get("description"),
             "required": bool(raw.get("required")),
         }
+        # Allowed values as the extractor declared them; kept for export_ontology, not enforced on records.
+        enum_values = raw.get("enum_values")
+        if enum_values is not None:
+            if not isinstance(enum_values, list) or not all(isinstance(v, (str, int, float)) and not isinstance(v, bool) for v in enum_values):
+                raise KnowledgeError("enum_values must be a list of values, e.g. ['Rust', 'Go']")
+            values = list(dict.fromkeys(v.strip() if isinstance(v, str) else v for v in enum_values))
+            if values:
+                spec["enum_values"] = values
         if ctype == "ref":
             if not ref:
                 raise KnowledgeError("ref columns need a target: type='ref:Merchant'")
@@ -682,7 +690,7 @@ class Knowledge:
     @staticmethod
     def _column_view(c: dict[str, Any]) -> dict[str, Any]:
         out = {"name": c["name"], "type": c["type"] if c["type"] != "ref" else f"ref:{c['ref']}"}
-        for k in ("display_name", "description"):
+        for k in ("display_name", "description", "enum_values"):
             if c.get(k):
                 out[k] = c[k]
         if c.get("required"):
@@ -1205,6 +1213,58 @@ class Knowledge:
             out["pii_masked"] = pii_masked
         if replaced:
             out["originals_replaced"] = replaced
+        return out
+
+    def known_entities(self, ds: dict[str, Any], limit: int) -> dict[str, Any]:
+        """Stored records as Ontology Anything's ``--known-entities`` reads them: one item per row,
+        ``{"type", "name", "aliases", "keys"}``, at most ``limit`` rows; a cut is noted with the total."""
+        items: list[dict[str, Any]] = []
+        total = 0
+        if not self.is_knowledge(ds) or not self.path.exists():
+            return {"known_entities": items}
+        terms = self.store.terms(ds["id"])
+        entities = sorted((t for t in terms if t.get("spec") and not is_builtin(t)), key=lambda t: t["name"].casefold())
+        aliases: dict[str, list[str]] = {}
+        for t in terms:
+            if (t.get("kind") or "entity") == "concept" and t.get("synonyms"):
+                aliases.setdefault(term_key(t["name"]), []).extend(t["synonyms"])
+        with self._write() as con:
+            for t in entities:
+                spec = t["spec"]
+                label = spec.get("label")
+                keys = [k for k in spec.get("keys") or [] if k != label]
+                if not label and not keys:
+                    continue
+                cols = list(dict.fromkeys([c for c in (label, *keys) if c]))
+                try:
+                    total += con.execute(f"SELECT COUNT(*) FROM {q(spec['table'])}").fetchone()[0]
+                    room = limit - len(items)
+                    if room <= 0:
+                        continue
+                    rows = con.execute(
+                        f"SELECT {', '.join(q(c) for c in cols)} FROM {q(spec['table'])} ORDER BY id LIMIT ?", (room,)
+                    ).fetchall()
+                except sqlite3.OperationalError as exc:
+                    logger.warning("known_entities: skipped %s: %s", spec["table"], exc)
+                    continue
+                for row in rows:
+                    vals = dict(zip(cols, row))
+                    name = vals.get(label) if label else None
+                    if name is None or not str(name).strip():
+                        name = next((vals[k] for k in keys if vals.get(k) is not None), None)
+                    if name is None or not str(name).strip():
+                        total -= 1
+                        continue
+                    item: dict[str, Any] = {
+                        "type": spec.get("defined_as") or t["name"],
+                        "name": str(name),
+                        "aliases": list(dict.fromkeys(aliases.get(term_key(str(name)), []))),
+                        "keys": {k: vals[k] for k in spec.get("keys") or [] if vals.get(k) is not None},
+                    }
+                    items.append(item)
+        out: dict[str, Any] = {"known_entities": items}
+        if total > len(items):
+            out["known_entities_truncated"] = {"limit": limit, "listed": len(items), "total": total}
         return out
 
     # ------------------------------------------------------------- passages

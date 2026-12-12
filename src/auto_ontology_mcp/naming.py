@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from functools import lru_cache
+from typing import Any
 
 _CAMEL_1 = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
 _CAMEL_2 = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -229,3 +230,30 @@ def clean_label(name: str) -> str:
     if " " in name or not name.isascii():
         return name
     return to_label(name)
+
+
+def term_key(name: str) -> str:
+    """Comparison key of a Term name: ``StaffMember``, ``staff_member``, ``staffmember`` and
+    ``Staff Member`` share one (case folded, without spaces; punctuation still tells names apart)."""
+    return "".join(clean_label(name or "").casefold().split())
+
+
+def find_term(terms: list[dict[str, Any]], ref: str) -> dict[str, Any] | None:
+    """The Term ``ref`` names: by id or exact name (ignoring case), then by the name in the
+    spelling it was given (``StaffMember`` finds ``Staff Member``), then by a synonym."""
+    ref = (ref or "").strip()
+    if not ref:
+        return None
+    folded = ref.casefold()
+    for t in terms:
+        if t["id"] == ref or t["name"].casefold() == folded:
+            return t
+    key = term_key(ref)
+    for t in terms:
+        if term_key(t["name"]) == key:
+            return t
+    for t in terms:
+        syns = t.get("synonyms") or []
+        if any(s.casefold() == folded for s in syns) or any(term_key(s) == key for s in syns):
+            return t
+    return None

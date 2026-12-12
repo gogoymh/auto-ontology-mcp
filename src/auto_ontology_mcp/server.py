@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import sqlite3
 from typing import Annotated, Any, Callable, Literal
 
 from fastmcp import FastMCP
@@ -15,7 +16,7 @@ from starlette.responses import JSONResponse
 
 from . import __version__, guidance
 from .config import Settings
-from .service import OntologyError, OntologyService
+from .service import KNOWN_ENTITIES_LIMIT, OntologyError, OntologyService
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,9 @@ class EntityColumn(BaseModel):
     display_name: str | None = Field(default=None, description="Label in the user's words, e.g. 'Paid On'.")
     description: str | None = Field(default=None, description="Meaning, unit or format.")
     required: bool = Field(default=False, description="Reject records without this value.")
+    enum_values: list[str] | None = Field(
+        default=None, description="Allowed values as the source lists them, e.g. ['Rust', 'Go']; kept in the schema and exported, not enforced on records."
+    )
 
 
 class SourceInput(BaseModel):
@@ -142,6 +146,16 @@ def _tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
             return fn(*args, **kwargs)
         except OntologyError as exc:
             raise ToolError(str(exc)) from exc
+        except sqlite3.IntegrityError as exc:
+            # The store's own wording (UNIQUE constraint failed: term.name ...) means nothing to the caller.
+            logger.warning("%s: integrity error: %s", fn.__name__, exc)
+            raise ToolError(
+                f"{fn.__name__} would duplicate or break a link to something already saved (a name, key or reference in use). "
+                "Nothing was changed. Look it up with search_ontology or get_term, then update it instead."
+            ) from exc
+        except sqlite3.Error as exc:
+            logger.warning("%s: store error: %s", fn.__name__, exc)
+            raise ToolError(f"{fn.__name__} could not read or write the store. Nothing was changed; check_readiness shows its state.") from exc
 
     return wrapper
 
@@ -590,9 +604,17 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
     def export_ontology(
         format: Annotated[Literal["yaml", "json"], Field(description="Output serialization format: 'yaml' (human-readable) or 'json'.")] = "yaml",
         datasource: DatasourceArg = None,
+        known_entities: Annotated[
+            bool,
+            Field(
+                description="Set true to put a known_entities list first in the document: one {type, name, aliases, keys} item per stored record, "
+                "as Ontology Anything's --known-entities reads it, so the same file serves --schema and --known-entities. "
+                f"Lists at most {KNOWN_ENTITIES_LIMIT} records and notes a cut in known_entities_truncated."
+            ),
+        ] = False,
     ) -> dict[str, Any]:
-        """Serialize one datasource's entire semantic layer as a single YAML or JSON document containing tables, relationships, Terms with column mappings, SQL attributes, concepts, typed relations, glossary entries, and example queries. Use for backup, review, version control, or migrating via import_ontology; use export_wiki to render Obsidian markdown pages instead. Does not include structured record rows from the knowledge store."""
-        return svc.export_ontology(datasource, format)
+        """Serialize one datasource's entire semantic layer as a single YAML or JSON document containing tables, relationships, Terms with column mappings, SQL attributes, concepts, typed relations, glossary entries, and example queries. Use for backup, review, version control, or migrating via import_ontology; use export_wiki to render Obsidian markdown pages instead. Does not include structured record rows unless known_entities=true lists their names and keys."""
+        return svc.export_ontology(datasource, format, known_entities)
 
     @tool(WRITE_DESTRUCTIVE, title="Import semantic layer document")
     def import_ontology(

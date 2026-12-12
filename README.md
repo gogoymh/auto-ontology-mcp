@@ -18,7 +18,7 @@
   <a href="#tools">Tools</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#safety">Safety</a> ·
-  <a href="https://github.com/gogoymh/Ontology-Anything">Ontology Anything</a> ·
+  <a href="https://github.com/gogoymh/ontology-anything">Ontology Anything</a> ·
   <a href="#the-ontology-trilogy">Trilogy</a>
 </p>
 
@@ -38,7 +38,14 @@
 > ontology-anything extract demo.mp4 -f auto_ontology_mcp -o demo.json
 > ```
 >
-> **Connect groups with [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean)** (in preparation). It checks the mappings between several groups' ontologies in Lean and exports the checked ones as this server's tool arguments: term relations (`same_as`, `is_a`, `overlaps`, `disjoint_with`) go in through `save_concept` `relations`, and joins go in through `set_relationship` with `action: "add"` and `table.column` endpoints.
+> Send what the store already knows back the other way: export it with `--known-entities` and give the one file to both flags, so the next extraction uses your entity types and reuses the names and keys you saved.
+>
+> ```bash
+> auto-ontology-mcp export knowledge --format json --known-entities -o store.json
+> ontology-anything extract minutes.pdf --schema store.json --known-entities store.json -f auto_ontology_mcp
+> ```
+>
+> **Connect groups with [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean).** It checks the mappings between several groups' ontologies in Lean and exports the checked ones as this server's tool arguments: term relations (`same_as`, `is_a`, `overlaps`, `disjoint_with`) go in through `save_concept` `relations`, and joins go in through `set_relationship` with `action: "add"` and `table.column` endpoints.
 
 > [!TIP]
 > **Use it in place of an LLM Wiki.** In Karpathy's [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) pattern the model compiles your sources into markdown pages that you read in Obsidian. Auto Ontology MCP runs the same loop (ingest, query, lint, with an index and a log) on an ontology instead of loose pages: facts go into typed tables you can sum, filter and compare with SQL, ideas become concept pages with typed links, every record, page and link keeps its source and the quote behind it, and `export_wiki` writes it all out as an Obsidian vault with aliases, `[[links]]` and the graph view. [How the two map](#personal-knowledge-base)
