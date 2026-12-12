@@ -25,8 +25,24 @@ logger = logging.getLogger(__name__)
 # Containment ≥ this and a good name match → accepted automatically.
 AUTO_ACCEPT_CONTAINMENT = 0.98
 AUTO_ACCEPT_NAME = 0.75
-# Below this the values do not support a join at all.
+# Below this the values do not support a join on their own.
 MIN_CONTAINMENT = 0.6
+# Below MIN_CONTAINMENT a candidate is still proposed when its names share a word and its values
+# match far more often than values that cannot refer to the key: sampled or archived data drops
+# parent rows, so parties.case_id may find only 5% of its values in collisions.case_id. Its share
+# has to be this many times the best share of the comparisons (ported from Auto Ontology #764).
+CHANCE_FACTOR = 3.0
+# Integer FK values shifted by these no longer refer to the rows they named, but land in a dense
+# key as often as the real ones would by chance.
+_VALUE_SHIFTS = (1, -1, 2, -2, 3, -3, 4, -4, 5, -5)
+# Text has no shift: it is compared with up to this many key columns of other tables whose names
+# share no word with the FK's and whose sampled values are about as long (within this many chars).
+_DECOY_COLUMNS = 3
+_DECOY_LENGTH_SLACK = 2
+# A match or two may be a typo or a shared sentinel (0, -1).
+_MIN_MATCHED_VALUES = 3
+# Words every key name may carry; sharing one says nothing about the entity.
+_GENERIC_NAME_WORDS = frozenset({"id", "ids", "key", "pk", "fk", "code", "no", "num", "number", "the", "of", "uuid", "guid"})
 
 _SELF_REFERENCE = {"parent", "manager", "reportsto", "supervisor", "boss", "lead", "mentor", "predecessor", "successor", "referrer", "referredby"}
 
@@ -130,6 +146,12 @@ class Candidate:
     extension_of: str | None = None
     # The values match only with surrounding whitespace trimmed ('C001 ' = 'C001').
     trimmed: bool = False
+    # Distinct sampled source values the target holds (the numerator of containment).
+    matched: int | None = None
+    # Best share reached by values that cannot refer to the target (shifted or decoy keys), and
+    # whether the real share beats it by CHANCE_FACTOR; set only for a low-containment candidate.
+    chance: float | None = None
+    beats_chance: bool = False
 
 
 def _type_family(data_type: str | None) -> str:
@@ -440,20 +462,22 @@ def _holds_pii(candidate: Candidate) -> bool:
 
 
 def containment_sql(
-    source: str, s_col: str, target: str, t_col: str, *, trim: bool = False, limit: int = 500
+    source: str, s_col: str, target: str, t_col: str, *, trim: bool = False, limit: int = 500, offset: int = 0
 ) -> str:
     """Count up to *limit* distinct source values, and those the target column holds.
 
     Membership is tested with ``IN`` rather than a ``LEFT JOIN``: ClickHouse fills an unmatched
     join row with the type's default instead of NULL (unless ``join_use_nulls``), so counting the
     joined column would report every value as held. With *trim*, both sides are compared as text
-    with surrounding whitespace removed (``'C001 '`` holds ``C001``).
+    with surrounding whitespace removed (``'C001 '`` holds ``C001``). A non-zero integer *offset*
+    shifts every source value before the lookup: the chance baseline of :func:`probe_chance`.
     """
     s_expr = f"TRIM(CAST({s_col} AS TEXT))" if trim else s_col
     t_expr = f"TRIM(CAST({t_col} AS TEXT))" if trim else t_col
+    probe = f"(s.v + {int(offset)})" if offset and not trim else "s.v"
     return (
         "SELECT COUNT(*) AS total, "
-        f"SUM(CASE WHEN s.v IN (SELECT {t_expr} FROM {target} WHERE {t_col} IS NOT NULL) THEN 1 ELSE 0 END) AS hits "
+        f"SUM(CASE WHEN {probe} IN (SELECT {t_expr} FROM {target} WHERE {t_col} IS NOT NULL) THEN 1 ELSE 0 END) AS hits "
         f"FROM (SELECT DISTINCT {s_expr} AS v FROM {source} WHERE {s_col} IS NOT NULL LIMIT {limit}) s"
     )
 
@@ -495,6 +519,7 @@ def probe_containment(
         if again and (again[0][1] or 0) > hits:
             total, hits, trimmed = again[0][0] or 0, again[0][1] or 0, True
     candidate.probe_size = int(total)
+    candidate.matched = int(hits)
     if total:
         candidate.containment = round(float(hits) / float(total), 4)
         candidate.reasons.append(f"{hits}/{total} sampled distinct values exist in the target")
@@ -513,11 +538,135 @@ def decide(candidate: Candidate) -> tuple[str, float] | None:
             return "proposed", round(candidate.name_score * 0.6, 3)
         return "proposed", round(candidate.name_score * 0.5, 3)
     if c < MIN_CONTAINMENT:
-        return None
+        if not candidate.beats_chance:
+            return None
+        # Far above chance, but most values miss: a reviewer confirms it, it never auto-accepts.
+        return "proposed", round(0.4 * candidate.name_score + 0.5 * c, 3)
     confidence = round(0.5 * candidate.name_score + 0.5 * c, 3)
     if c >= AUTO_ACCEPT_CONTAINMENT and candidate.name_score >= AUTO_ACCEPT_NAME:
         return "accepted", confidence
     return "proposed", confidence
+
+
+def _name_words(name: str) -> set[str]:
+    return {singular(w.lower()) for w in split_words(name)} - _GENERIC_NAME_WORDS
+
+
+def names_share_a_word(fk_name: str, key_name: str, table_name: str) -> bool:
+    """Whether the FK's name and the key's (or its table's) share a word that is not generic.
+
+    ``parties.case_id`` and ``collisions.case_id`` share ``case``; ``order_id`` and
+    ``customers.id`` share none, whatever the values say.
+    """
+    return bool(_name_words(fk_name) & (_name_words(key_name) | _name_words(table_name)))
+
+
+def key_columns(tables: list[dict[str, Any]], columns_by_table: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Each single-column primary key, as a column dict carrying its ``table``."""
+    keys = []
+    for table in tables:
+        pk = table.get("pk") or []
+        if len(pk) != 1:
+            continue
+        keys.extend({**col, "table": table} for col in columns_by_table.get(table["id"], []) if col["name"] == pk[0])
+    return keys
+
+
+def _median_length(values: Any) -> float | None:
+    lengths = sorted(len(str(v).strip()) for v in values or [] if v is not None) if isinstance(values, list) else []
+    return lengths[len(lengths) // 2] if lengths else None
+
+
+def decoy_keys(candidate: Candidate, keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Text key columns *candidate*'s source cannot refer to, about as long as its values.
+
+    On tables other than the source's and the target's, named with no word in common with the
+    source column, with sampled values within :data:`_DECOY_LENGTH_SLACK` characters of the source's
+    median length; closest first.
+    """
+    length = _median_length(candidate.source.get("sample_values"))
+    if length is None:
+        return []
+    own = {candidate.source["table"].get("id"), candidate.target["table"].get("id")}
+    fk_name = str(candidate.source["name"])
+    scored = []
+    for key in keys:
+        if key["table"].get("id") in own or _type_family(key.get("data_type")) != "text":
+            continue
+        if names_share_a_word(fk_name, key["name"], key["table"]["name"]):
+            continue
+        decoy_length = _median_length(key.get("sample_values"))
+        if decoy_length is None or abs(decoy_length - length) > _DECOY_LENGTH_SLACK:
+            continue
+        scored.append((abs(decoy_length - length), key["table"]["name"], key["name"], key))
+    scored.sort(key=lambda item: item[:3])
+    return [item[3] for item in scored[:_DECOY_COLUMNS]]
+
+
+def probe_chance(
+    candidate: Candidate,
+    run: Callable[[str], list[list[Any]]],
+    qualify: Callable[[dict[str, Any]], str],
+    quote: Callable[[str], str],
+    decoys: list[dict[str, Any]] | None = None,
+    limit: int = 500,
+) -> bool:
+    """Whether a low-containment candidate still matches far more often than chance.
+
+    Chance is measured, not assumed: the share of values that cannot refer to the target yet land
+    in it. For integers those are the source's own values shifted by :data:`_VALUE_SHIFTS`; for
+    text, the source's values looked up in unrelated key columns (*decoys*, see :func:`decoy_keys`).
+    The real share has to be :data:`CHANCE_FACTOR` times the best of them, the names have to share
+    a word, and at least :data:`_MIN_MATCHED_VALUES` values have to match. Without a comparison
+    that ran, the candidate is not taken. Sets ``chance`` and ``beats_chance`` on *candidate*.
+    """
+    share, matched = candidate.containment, candidate.matched or 0
+    if share is None or share >= MIN_CONTAINMENT or matched < _MIN_MATCHED_VALUES:
+        return False
+    s_tab, t_tab = candidate.source["table"], candidate.target["table"]
+    if not names_share_a_word(str(candidate.source["name"]), str(candidate.target["name"]), str(t_tab["name"])):
+        return False
+    source, s_col = qualify(s_tab), quote(candidate.source["name"])
+    integers = (
+        not candidate.trimmed
+        and _type_family(candidate.source.get("data_type")) == "int"
+        and _type_family(candidate.target.get("data_type")) == "int"
+    )
+    if integers:
+        kind = "shifted values"
+        target, t_col = qualify(t_tab), quote(candidate.target["name"])
+        queries = [containment_sql(source, s_col, target, t_col, limit=limit, offset=k) for k in _VALUE_SHIFTS]
+    else:
+        kind = "unrelated key columns"
+        queries = [
+            containment_sql(source, s_col, qualify(d["table"]), quote(d["name"]), trim=candidate.trimmed, limit=limit)
+            for d in decoys or []
+        ]
+    best: float | None = None
+    for sql in queries:
+        try:
+            rows = run(sql)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("chance probe failed for %s.%s: %s", s_tab["name"], candidate.source["name"], error_kind(exc))
+            continue
+        if not rows or not rows[0][0]:
+            continue
+        best = max(best or 0.0, float(rows[0][1] or 0) / float(rows[0][0]))
+        if share < CHANCE_FACTOR * best:
+            break
+    beats = best is not None and share >= CHANCE_FACTOR * best
+    candidate.chance, candidate.beats_chance = (round(best, 4) if best is not None else None), beats
+    logger.info(
+        "chance check: %s.%s -> %s.%s holds %d sampled values (%.1f%%; %s hold %s); %s",
+        s_tab["name"], candidate.source["name"], t_tab["name"], candidate.target["name"], matched, share * 100, kind,
+        "nothing measurable" if best is None else f"up to {best:.1%}", "proposed" if beats else "dropped",
+    )
+    if beats:
+        candidate.reasons.append(
+            f"only {share:.0%} of values match, but {kind} match at most {best:.0%}: "
+            f"far above chance (partial data?), review before accepting"
+        )
+    return beats
 
 
 def junction_verdict(table: dict[str, Any], columns: list[dict[str, Any]], fk_columns: set[str]) -> tuple[bool, str] | None:

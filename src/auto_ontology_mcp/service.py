@@ -931,6 +931,8 @@ class OntologyService:
         }
         if ev.get("trimmed"):
             view["trimmed"] = True  # keys match only with surrounding whitespace trimmed
+        if ev.get("chance") is not None:
+            view["chance"] = ev["chance"]  # best share values that cannot refer to the key reached
         return view
 
     def list_relationships(self, datasource: str | None = None, status: str = "proposed", table: str | None = None) -> dict[str, Any]:

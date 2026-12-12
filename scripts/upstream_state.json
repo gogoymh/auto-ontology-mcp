@@ -14,14 +14,14 @@
         "guidance.py",
         "inference.py"
       ],
-      "synced": "732cdb9f360fc9bccdd06414fd9f3d964d40fc9e"
+      "synced": "70706112b7b5fee7df449798a913c152c63307eb"
     },
     "auto_ontology/semantic/semantic_fk.py": {
       "local": [
         "guidance.py",
         "inference.py"
       ],
-      "synced": "fb496d406acfd34db0af3c5d188080097779021f"
+      "synced": "70706112b7b5fee7df449798a913c152c63307eb"
     },
     "auto_ontology/semantic/sql_attribute_suggester.py": {
       "local": [
@@ -91,7 +91,7 @@
         "inference.py",
         "service.py"
       ],
-      "synced": "cf26d76c1370243cc896fe012d3391282d2aa36a"
+      "synced": "70706112b7b5fee7df449798a913c152c63307eb"
     }
   }
 }
