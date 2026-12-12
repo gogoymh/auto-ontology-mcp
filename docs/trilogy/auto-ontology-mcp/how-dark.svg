@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 548" width="1200" height="548" role="img" aria-labelledby="title desc">
+<title id="title">auto-ontology-mcp: How your assistant asks and remembers</title>
+<desc id="desc">How auto-ontology-mcp works: you share receipts, papers, notes and screenshots, plus auto_ontology_mcp output from Ontology Anything and checked mappings from Meta Ontology Lean. The model in your MCP client (Claude Code, Codex, Cursor, VS Code, OpenClaw, Hermes, the Claude and ChatGPT apps) does every language step. The server scans, infers keys, checks answerability, validates SQL and runs it read-only, and keeps ontology.db, knowledge.sqlite with full-text search and an Obsidian vault on your machine. Connected databases are only read.</desc>
+<rect x="0.5" y="0.5" width="1199" height="547" rx="20" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<circle cx="44" cy="51" r="11" fill="#2DD4BF"/>
+<text x="44" y="54.6" font-family="Georgia, 'Times New Roman', serif" font-size="8.5" fill="#0D1117" font-weight="700" text-anchor="middle">III</text>
+<text x="64" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#2DD4BF" font-weight="700" letter-spacing="2">SERVE · AUTO-ONTOLOGY-MCP</text>
+<text x="1170" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#9198A1" font-weight="700" text-anchor="end" letter-spacing="2.2">THE ONTOLOGY TRILOGY</text>
+<text x="32" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="30" fill="#F0F6FC" font-weight="700">How your assistant asks and remembers</text>
+<rect x="30" y="128" width="252" height="320" rx="16" fill="#151B23" stroke="#3D444D" stroke-width="1.5"/>
+<text x="48" y="160" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#2DD4BF" font-weight="700" letter-spacing="2.2">BRING</text>
+<text x="48" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="19" fill="#F0F6FC" font-weight="700">What you share</text>
+<rect x="44" y="204" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="58" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">receipts · statements</text>
+<rect x="44" y="244" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="58" y="265" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">papers · book notes</text>
+<rect x="44" y="284" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="58" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">screenshots</text>
+<rect x="44" y="324" width="224" height="32" rx="8" fill="#2A201B" stroke="#9C6B44" stroke-width="1"/>
+<circle cx="63" cy="340" r="9" fill="#FB923C"/>
+<text x="63" y="343.6" font-family="Georgia, 'Times New Roman', serif" font-size="10" fill="#0D1117" font-weight="700" text-anchor="middle">I</text>
+<text x="80" y="345" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#F0F6FC">auto_ontology_mcp</text>
+<rect x="44" y="364" width="224" height="32" rx="8" fill="#1F2032" stroke="#7268A4" stroke-width="1"/>
+<circle cx="63" cy="380" r="9" fill="#A78BFA"/>
+<text x="63" y="383.6" font-family="Georgia, 'Times New Roman', serif" font-size="10" fill="#0D1117" font-weight="700" text-anchor="middle">II</text>
+<text x="80" y="385" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">checked mappings</text>
+<text x="48" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13.5" fill="#9198A1">Every fact keeps its source.</text>
+<path d="M292,288.0 H316" fill="none" stroke="#656C76" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M320,288 L309.5,295 L309.5,281 Z" fill="#656C76"/>
+<rect x="326" y="128" width="252" height="320" rx="16" fill="#151B23" stroke="#3D444D" stroke-width="1.5"/>
+<text x="344" y="160" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#2DD4BF" font-weight="700" letter-spacing="2.2">MODEL</text>
+<text x="344" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="19" fill="#F0F6FC" font-weight="700">Your client's model</text>
+<rect x="340" y="204" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="354" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">Claude Code · Codex</text>
+<rect x="340" y="244" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="354" y="265" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">Cursor · VS Code</text>
+<rect x="340" y="284" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="354" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">OpenClaw · Hermes</text>
+<rect x="340" y="324" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="354" y="345" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">Claude, ChatGPT apps</text>
+<text x="344" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13.5" fill="#9198A1">It does every language step.</text>
+<path d="M588,288.0 H612" fill="none" stroke="#656C76" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M616,288 L605.5,295 L605.5,281 Z" fill="#656C76"/>
+<path d="M584,288 L594.5,281 L594.5,295 Z" fill="#656C76"/>
+<rect x="622" y="128" width="252" height="320" rx="16" fill="#151B23" stroke="#3D444D" stroke-width="1.5"/>
+<text x="640" y="160" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#2DD4BF" font-weight="700" letter-spacing="2.2">SERVER</text>
+<text x="640" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="19" fill="#F0F6FC" font-weight="700">auto-ontology-mcp</text>
+<rect x="636" y="204" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="650" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">scan · profile · keys</text>
+<rect x="636" y="244" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="650" y="265" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#F0F6FC">check_answerable</text>
+<rect x="636" y="284" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="650" y="305" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#F0F6FC">validate_sql</text>
+<rect x="636" y="324" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="846" y="345" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#9198A1" text-anchor="end">read-only</text>
+<text x="650" y="345" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#F0F6FC">run_sql</text>
+<text x="640" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13.5" fill="#9198A1">No model or API key of its own.</text>
+<path d="M884,288.0 H908" fill="none" stroke="#656C76" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M912,288 L901.5,295 L901.5,281 Z" fill="#656C76"/>
+<path d="M880,288 L890.5,281 L890.5,295 Z" fill="#656C76"/>
+<rect x="918" y="128" width="252" height="320" rx="16" fill="#151B23" stroke="#3D444D" stroke-width="1.5"/>
+<text x="936" y="160" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#2DD4BF" font-weight="700" letter-spacing="2.2">STORE</text>
+<text x="936" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="19" fill="#F0F6FC" font-weight="700">Local and yours</text>
+<rect x="932" y="204" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="946" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">ontology.db</text>
+<rect x="932" y="244" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="946" y="265" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">knowledge.sqlite</text>
+<rect x="932" y="284" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="946" y="305" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">full-text search</text>
+<rect x="932" y="324" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="946" y="345" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">Obsidian vault</text>
+<rect x="932" y="364" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
+<text x="1142" y="385" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#9198A1" text-anchor="end">read-only</text>
+<text x="946" y="385" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">your databases</text>
+<text x="936" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13.5" fill="#9198A1">Connected data is only read.</text>
+<rect x="30" y="470" width="1140" height="56" rx="14" fill="#172A2F" stroke="#339A91" stroke-width="1.5"/>
+<rect x="46" y="486" width="141.359" height="24" rx="12" fill="#2DD4BF"/>
+<text x="116.68" y="502.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#0D1117" font-weight="700" text-anchor="middle" letter-spacing="1.8">CHECKED SQL</text>
+<text x="203.359" y="504" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15.5" fill="#F0F6FC">validate_sql catches what text-to-SQL gets quietly wrong: unknown joins, near-miss literals, fan-out.</text>
+</svg>
