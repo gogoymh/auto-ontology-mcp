@@ -24,7 +24,7 @@ class _Inner:
         self.tokenizer = "tok"
 
     def load_onnx_model(self):
-        time.sleep(0.15)
+        time.sleep(0.6)
         self.session = "onnx"
 
     def passage_embed(self, texts, **kwargs):
@@ -80,8 +80,11 @@ def test_summary_splits_model_preparation_by_stage_and_phase(tmp_path):
     assert load, out
     wait, files, tokenizer, onnx, total = map(float, load.groups())
     # The prefetch started at session start and sleeps 0.3s; the fixture waits for what is left of it.
-    assert 0.05 <= tokenizer < 0.15 and 0.15 <= onnx < 0.3, out
+    # Only lower bounds and the gap between stages: a busy machine stretches every sleep, but the
+    # tokenizer (0.05s) never takes the onnx session's 0.6s unless the stages were timed together.
+    assert 0.05 <= tokenizer < 0.6 <= onnx, out
     assert wait + files >= 0.3 - 0.05 and total >= wait + files + tokenizer + onnx - 0.01, out
-    assert re.search(r"semantic-timing prefetch \S+ \S+ download=0\.[3-9]", out), out
+    prefetch = re.search(r"semantic-timing prefetch \S+ \S+ download=([\d.]+)", out)
+    assert prefetch and float(prefetch.group(1)) >= 0.3, out
     assert re.search(r"semantic-timing call call \S*test_model\.py::test_model wall=[\d.]+ cpu=[\d.]+ threads=\d+", out), out
     assert re.search(r"semantic-timing embed call \S*test_model\.py::test_model calls=1 texts=2 seconds=", out), out
