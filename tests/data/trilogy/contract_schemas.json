@@ -1,0 +1,1114 @@
+{
+ "add_records": {
+  "additionalProperties": false,
+  "properties": {
+   "create_missing_refs": {
+    "default": true,
+    "description": "Set true to auto-create referenced entity rows (e.g. a new merchant or author) by name.",
+    "type": "boolean"
+   },
+   "entity": {
+    "description": "Existing knowledge entity (Term) name, e.g. 'Receipt'.",
+    "type": "string"
+   },
+   "on_conflict": {
+    "default": "update",
+    "description": "Conflict policy when a record matches an existing row by natural keys or identical values: 'update', 'skip', or 'error'.",
+    "enum": [
+     "update",
+     "skip",
+     "error"
+    ],
+    "type": "string"
+   },
+   "records": {
+    "description": "List of record objects mapping column names to values. Strings like '12,000원' or '2026/10/03' are normalized; ref columns accept an id, name (auto-created when create_missing_refs=true), or object. Optional per record: id (update row), _locator, _evidence, _note, _source.",
+    "items": {
+     "additionalProperties": true,
+     "type": "object"
+    },
+    "type": "array"
+   },
+   "source": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "properties": {
+       "author": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Author, organization, or speaker who created the source."
+       },
+       "content": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "A short excerpt; save longer parts as passages and keep the full text as the original."
+       },
+       "id": {
+        "anyOf": [
+         {
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Existing source id; omit to register a new source."
+       },
+       "kind": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Source format such as pdf, image, web, note, conversation, email, or book."
+       },
+       "original": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'."
+       },
+       "original_file": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one."
+       },
+       "original_text": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one."
+       },
+       "published_on": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Publication or capture date in YYYY-MM-DD format."
+       },
+       "summary": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "What the source is about, in a sentence or two."
+       },
+       "title": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "File name, page title or a short label, e.g. 'IMG_2041.jpg'."
+       },
+       "uri": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Path or URL of the original, when known."
+       }
+      },
+      "type": "object"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Where this came from: an existing source id, or a new source to register (deduplicated by uri or title)."
+   }
+  },
+  "required": [
+   "entity",
+   "records"
+  ],
+  "type": "object"
+ },
+ "define_entity": {
+  "additionalProperties": false,
+  "properties": {
+   "columns": {
+    "anyOf": [
+     {
+      "items": {
+       "properties": {
+        "description": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Meaning, unit or format."
+        },
+        "display_name": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Label in the user's words, e.g. 'Paid On'."
+        },
+        "name": {
+         "description": "snake_case English column name, e.g. 'paid_on', 'total_krw'. 'id' and '_*' are reserved.",
+         "type": "string"
+        },
+        "required": {
+         "default": false,
+         "description": "Reject records without this value.",
+         "type": "boolean"
+        },
+        "type": {
+         "default": "text",
+         "description": "text, integer, number, date, datetime, boolean, or ref:<Entity> (e.g. 'ref:Merchant').",
+         "type": "string"
+        }
+       },
+       "required": [
+        "name"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Columns to create or append; existing column types cannot be changed."
+   },
+   "delete": {
+    "default": false,
+    "description": "Set true to drop the entity (fails while rows exist unless force=true).",
+    "type": "boolean"
+   },
+   "description": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "One-sentence definition of what one record represents."
+   },
+   "force": {
+    "default": false,
+    "description": "Set true with delete=true to permanently delete the entity and all of its records.",
+    "type": "boolean"
+   },
+   "keys": {
+    "anyOf": [
+     {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Natural-key column names (e.g. ['isbn']) used to upsert matching rows in add_records."
+   },
+   "name": {
+    "description": "Singular entity (Term) name, e.g. 'Receipt', 'Book', or '운동 기록'.",
+    "type": "string"
+   },
+   "synonyms": {
+    "anyOf": [
+     {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Alternate names or translations for this entity."
+   },
+   "table": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "snake_case SQLite table name; required when name is not English."
+   }
+  },
+  "required": [
+   "name"
+  ],
+  "type": "object"
+ },
+ "save_concept": {
+  "additionalProperties": false,
+  "properties": {
+   "append_body": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Markdown section appended to the current body without replacing existing text."
+   },
+   "body": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Markdown wiki body replacing the current body: overview, mechanics, examples, open questions."
+   },
+   "datasource": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Target datasource; defaults to 'knowledge', or pass a database datasource to document its Terms."
+   },
+   "description": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "One-sentence business or conceptual definition."
+   },
+   "evidence": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Supporting quote from the source."
+   },
+   "locator": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Location in the source (page, chapter, heading, or timestamp)."
+   },
+   "name": {
+    "description": "Concept (Term) name in any language, e.g. 'Spaced Repetition'.",
+    "type": "string"
+   },
+   "relations": {
+    "anyOf": [
+     {
+      "items": {
+       "properties": {
+        "description": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Optional brief explanation of how the source Term relates to the target Term."
+        },
+        "evidence": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Quote that supports the link."
+        },
+        "relation": {
+         "description": "snake_case verb: is_a, part_of, has_part, instance_of, related_to, depends_on, causes, used_for, contrasts_with, same_as, example_of, ...",
+         "type": "string"
+        },
+        "target": {
+         "description": "Target Term name; created as an empty concept if it does not exist yet.",
+         "type": "string"
+        }
+       },
+       "required": [
+        "relation",
+        "target"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Typed directed links from this concept to other Terms."
+   },
+   "remove_relations": {
+    "anyOf": [
+     {
+      "items": {
+       "properties": {
+        "relation": {
+         "description": "Exact snake_case relation verb to remove, e.g. 'related_to'.",
+         "type": "string"
+        },
+        "target": {
+         "description": "Exact target Term name whose link should be removed.",
+         "type": "string"
+        }
+       },
+       "required": [
+        "relation",
+        "target"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Existing typed links to unlink from this concept."
+   },
+   "source": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "properties": {
+       "author": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Author, organization, or speaker who created the source."
+       },
+       "content": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "A short excerpt; save longer parts as passages and keep the full text as the original."
+       },
+       "id": {
+        "anyOf": [
+         {
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Existing source id; omit to register a new source."
+       },
+       "kind": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Source format such as pdf, image, web, note, conversation, email, or book."
+       },
+       "original": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'."
+       },
+       "original_file": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one."
+       },
+       "original_text": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one."
+       },
+       "published_on": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Publication or capture date in YYYY-MM-DD format."
+       },
+       "summary": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "What the source is about, in a sentence or two."
+       },
+       "title": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "File name, page title or a short label, e.g. 'IMG_2041.jpg'."
+       },
+       "uri": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Path or URL of the original, when known."
+       }
+      },
+      "type": "object"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Where this came from: an existing source id, or a new source to register (deduplicated by uri or title)."
+   },
+   "status": {
+    "anyOf": [
+     {
+      "enum": [
+       "draft",
+       "certified",
+       "deprecated"
+      ],
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Set 'certified' only when the user explicitly confirms."
+   },
+   "synonyms": {
+    "anyOf": [
+     {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Additional synonyms to append to this concept."
+   }
+  },
+  "required": [
+   "name"
+  ],
+  "type": "object"
+ },
+ "save_glossary": {
+  "additionalProperties": false,
+  "properties": {
+   "datasource": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Datasource name. Optional when only one datasource is registered."
+   },
+   "delete": {
+    "anyOf": [
+     {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Exact entry names to permanently delete from the selected scope."
+   },
+   "entries": {
+    "anyOf": [
+     {
+      "items": {
+       "properties": {
+        "definition": {
+         "description": "What it means, e.g. 'monthly recurring revenue'.",
+         "type": "string"
+        },
+        "name": {
+         "description": "Abbreviation or jargon, e.g. 'MRR'.",
+         "type": "string"
+        }
+       },
+       "required": [
+        "name",
+        "definition"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Glossary abbreviation/jargon entries to create or update."
+   },
+   "global_scope": {
+    "default": false,
+    "description": "Set true to store or delete entries across all datasources instead of one datasource.",
+    "type": "boolean"
+   }
+  },
+  "type": "object"
+ },
+ "save_passages": {
+  "additionalProperties": false,
+  "properties": {
+   "delete_ids": {
+    "anyOf": [
+     {
+      "items": {
+       "type": "integer"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Passage ids to permanently delete (confirm with the user first)."
+   },
+   "passages": {
+    "anyOf": [
+     {
+      "items": {
+       "properties": {
+        "heading": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Section heading in the original; links then open the original at that heading."
+        },
+        "id": {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Existing passage id to update in place."
+        },
+        "kind": {
+         "default": "quote",
+         "description": "quote (words as written), summary (a section in other words) or note (the user's own comment).",
+         "enum": [
+          "quote",
+          "summary",
+          "note"
+         ],
+         "type": "string"
+        },
+        "locator": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Page, timestamp or line, e.g. 'p. 12', '00:13:20', 'line 40'."
+        },
+        "note": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Optional caveat or personal comment attached to this passage."
+        },
+        "terms": {
+         "anyOf": [
+          {
+           "items": {
+            "type": "string"
+           },
+           "type": "array"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null,
+         "description": "Terms (concepts or entities) the passage is about; missing ones are created as empty concepts."
+        },
+        "text": {
+         "description": "One idea from the source: verbatim words (kind='quote') or section summary (kind='summary'). Split long text into separate passages.",
+         "type": "string"
+        }
+       },
+       "required": [
+        "text"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Excerpts or section summaries to insert or update (up to 200 per call)."
+   },
+   "replace": {
+    "default": false,
+    "description": "Set true when re-ingesting a revised source: passages becomes the complete set and unmentioned passages of that source are permanently deleted.",
+    "type": "boolean"
+   },
+   "source": {
+    "anyOf": [
+     {
+      "type": "integer"
+     },
+     {
+      "properties": {
+       "author": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Author, organization, or speaker who created the source."
+       },
+       "content": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "A short excerpt; save longer parts as passages and keep the full text as the original."
+       },
+       "id": {
+        "anyOf": [
+         {
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Existing source id; omit to register a new source."
+       },
+       "kind": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Source format such as pdf, image, web, note, conversation, email, or book."
+       },
+       "original": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'."
+       },
+       "original_file": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one."
+       },
+       "original_text": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one."
+       },
+       "published_on": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Publication or capture date in YYYY-MM-DD format."
+       },
+       "summary": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "What the source is about, in a sentence or two."
+       },
+       "title": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "File name, page title or a short label, e.g. 'IMG_2041.jpg'."
+       },
+       "uri": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "description": "Path or URL of the original, when known."
+       }
+      },
+      "type": "object"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Where this came from: an existing source id, or a new source to register (deduplicated by uri or title)."
+   }
+  },
+  "type": "object"
+ },
+ "set_relationship": {
+  "additionalProperties": false,
+  "properties": {
+   "action": {
+    "description": "Operation to perform: accept or reject a proposed join, add a missing one, update metadata/default flag, or delete permanently.",
+    "enum": [
+     "accept",
+     "reject",
+     "add",
+     "update",
+     "delete"
+    ],
+    "type": "string"
+   },
+   "datasource": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Datasource name. Optional when only one datasource is registered."
+   },
+   "description": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Business meaning of this join relationship."
+   },
+   "is_default": {
+    "anyOf": [
+     {
+      "type": "boolean"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Set true to mark this join as the default path between its two tables."
+   },
+   "relationship_id": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Relationship id from list_relationships (alternative to passing source and target)."
+   },
+   "role": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Business role when multiple columns reference the same table, e.g. 'billing'."
+   },
+   "source": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Foreign-key column formatted as 'table.column' (used with target when adding or without relationship_id)."
+   },
+   "target": {
+    "anyOf": [
+     {
+      "type": "string"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null,
+    "description": "Referenced key column formatted as 'table.column' (used with source)."
+   }
+  },
+  "required": [
+   "action"
+  ],
+  "type": "object"
+ }
+}
