@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Watch NVIDIA Auto Ontology, the upstream this project derives from.
+"""Watch NVIDIA Auto Ontology, the upstream this project derives from, or another repository.
 
 The scout bot runs this to turn new upstream work into ticket candidates:
 
     python3 scripts/upstream_scout.py --up-to-date    # exit 0 when nothing new (cheap: one ls-remote)
+    python3 scripts/upstream_scout.py --up-to-date --relevant  # exit 0 when no new PR touches ported
+                                                      # or related paths (fetches; prints them if any)
     python3 scripts/upstream_scout.py                 # markdown digest of upstream PRs since the last review
     python3 scripts/upstream_scout.py --json          # the same digest as JSON
     python3 scripts/upstream_scout.py --mark-reviewed # record the fetched upstream head as reviewed
@@ -13,6 +15,11 @@ The scout bot runs this to turn new upstream work into ticket candidates:
 The last reviewed upstream commit lives in scripts/upstream_state.json, so it moves only when a
 scout mission that filed the tickets is merged. Upstream history is kept in a blobless bare clone
 under the user cache folder (a few MB), never in the working tree.
+
+Another repository is watched with its own state file (--state), which may also carry "related"
+(upstream path or folder/ -> local files) and "labels" (heading per level) in place of the defaults
+below, and "matches" (upstream path -> regex a changed line there must match to count for --relevant): scripts/ontology_anything_state.json follows gogoymh/ontology-anything, whose
+auto_ontology_mcp output this server ingests.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -49,12 +57,13 @@ def ported_table(state: dict) -> list[tuple[str, list[str]]]:
     return [(path, entry["local"]) for path, entry in state.get("ported", {}).items()]
 
 
-PORTED: list[tuple[str, list[str]]] = (
+DEFAULT_PORTED: list[tuple[str, list[str]]] = (
     ported_table(json.loads(STATE_FILE.read_text())) if STATE_FILE.exists() else []
 )
+PORTED = DEFAULT_PORTED
 
 # Upstream areas with a counterpart here that was written independently: ideas may carry over.
-RELATED: list[tuple[str, list[str]]] = [
+DEFAULT_RELATED: list[tuple[str, list[str]]] = [
     ("auto_ontology/retrieval/text_to_sql/", ["sqlcheck.py", "validation.py", "structure.py"]),
     ("auto_ontology/retrieval/entity_coverage/", ["service.py"]),
     ("auto_ontology/semantic/", ["semantic.py", "inference.py", "service.py"]),
@@ -65,6 +74,17 @@ RELATED: list[tuple[str, list[str]]] = [
     ("mcp/", ["server.py"]),
     ("skills/", ["guidance.py"]),
 ]
+RELATED = DEFAULT_RELATED
+
+
+def apply_state(state: dict) -> None:
+    """Point the classifier at the tables of one state file."""
+    global PORTED, RELATED, LABEL, MATCHES
+    PORTED = ported_table(state) if "ported" in state else DEFAULT_PORTED
+    RELATED = [(path, list(local)) for path, local in state["related"].items()] if "related" in state \
+        else DEFAULT_RELATED
+    LABEL = {**DEFAULT_LABEL, **state.get("labels", {})}
+    MATCHES = dict(state.get("matches", {}))
 
 
 def classify(path: str) -> tuple[str, list[str]]:
@@ -154,11 +174,13 @@ def digest(mirror: Path, reviewed: str, head: str, web: str) -> dict:
     }
 
 
-LABEL = {
+DEFAULT_LABEL = {
     "ported": "Touches code adapted here (check whether to port)",
     "related": "Touches an area with a counterpart here (idea may carry over)",
     "other": "Upstream-only (web app, deployment, infrastructure)",
 }
+LABEL = DEFAULT_LABEL
+MATCHES: dict[str, str] = {}
 
 
 def render(d: dict) -> str:
@@ -215,6 +237,53 @@ def file_diff(mirror: Path, entries: dict[str, dict], head: str, web: str) -> st
     return "\n".join(lines)
 
 
+def followed_paths(mirror: Path, item: dict, matches: dict[str, str]) -> list[str]:
+    """The ported or related paths of one PR that count: a path with a pattern in `matches` (state
+    "matches") counts only when a line the PR added or removed there matches it, so a README edit
+    that never mentions this project wakes nobody."""
+    out = []
+    for path in item["files"]:
+        if classify(path)[0] == "other":
+            continue
+        pattern = next((rx for key, rx in matches.items()
+                        if path == key or (key.endswith("/") and path.startswith(key))), None)
+        if pattern:
+            patch = git("diff", f"{item['sha']}^1", item["sha"], "--", path, cwd=mirror)
+            changed = [ln[1:] for ln in patch.splitlines()
+                       if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+            if not any(re.search(pattern, ln, re.IGNORECASE) for ln in changed):
+                log.debug("%s %s: no changed line matches %r", item["sha"][:8], path, pattern)
+                continue
+        out.append(path)
+    return out
+
+
+def relevant_gate(remote: str, reviewed: str) -> int:
+    """Exit status for --up-to-date --relevant once upstream moved: 0 when only 'other' paths changed.
+
+    Prints the PRs that touch ported or related paths, so a bot that runs this as its probe hands
+    them to its workflow as the news.
+    """
+    try:
+        mirror, head = fetch(remote)
+        d = digest(mirror, reviewed, head, web_url(remote))
+    except Exception as exc:  # offline or a reviewed commit the remote lost: start no agent for it
+        log.warning("could not read %s, treating as up to date: %s", remote, exc)
+        return 0
+    hits = [i for i in d["items"] if followed_paths(mirror, i, MATCHES)]
+    log.info("%d new upstream PRs since %s, %d touch ported or related paths",
+             len(d["items"]), reviewed[:12], len(hits))
+    if not hits:
+        return 0
+    print(f"{len(hits)} of {len(d['items'])} new upstream PRs touch code this project follows "
+          f"({d['compare']}):")
+    for i in hits:
+        where = f" -> {', '.join(i['local'])}" if i["local"] else ""
+        paths = followed_paths(mirror, i, MATCHES)[:6]
+        print(f"- {i['date']} {i['sha'][:8]} {i['subject']}{where}: {', '.join(paths)}")
+    return 1
+
+
 def web_url(remote: str) -> str:
     return remote.removesuffix(".git") if remote.startswith("http") else remote
 
@@ -233,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="show upstream changes after the commit last ported into a local FILE")
     mode.add_argument("--mark-synced", metavar="FILE",
                       help="record the upstream head (or --at SHA) as ported into a local FILE")
+    ap.add_argument("--relevant", action="store_true",
+                    help="with --up-to-date: exit 0 too when no new PR touches a ported or related path")
     ap.add_argument("--at", metavar="SHA", help="upstream commit for --mark-synced (default: head)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
@@ -245,9 +316,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     log.debug("state file %s", args.state)
     state = load_state(args.state)
-    if "ported" in state:
-        global PORTED
-        PORTED = ported_table(state)
+    apply_state(state)
     target = args.diff or args.mark_synced
     entries = ported_entries(state, target) if target else {}
     if target and not entries:
@@ -266,7 +335,9 @@ def main(argv: list[str] | None = None) -> int:
             log.info("up to date at %s", head[:12])
             return 0
         log.info("new upstream work: %s -> %s", reviewed[:12], head[:12])
-        return 1
+        if not args.relevant:
+            return 1
+        return relevant_gate(remote, reviewed)
 
     mirror, head = fetch(remote)
     if args.mark_reviewed:

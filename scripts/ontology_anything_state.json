@@ -1,0 +1,31 @@
+{
+  "remote": "https://github.com/gogoymh/ontology-anything",
+  "reviewed": "0a515b4c2fe53b2ad76d1c3a0e6d53a58a92ab90",
+  "reviewed_at": "2026-12-12",
+  "ported": {},
+  "related": {
+    "src/serializer/auto_ontology_mcp.rs": ["knowledge.py", "server.py", "guidance.py", "README.md"],
+    "src/serializer/mod.rs": ["README.md"],
+    "src/ir/": ["knowledge.py"],
+    "src/preprocess/locator.rs": ["knowledge.py"],
+    "src/cli.rs": ["README.md"],
+    "src/api/": ["README.md"],
+    "skills/ontology-anything/": ["guidance.py", "README.md"],
+    "README.md": ["README.md"],
+    "CHANGELOG.md": ["README.md"]
+  },
+  "matches": {
+    "src/serializer/mod.rs": "auto_ontology_mcp|AutoOntologyMcp",
+    "src/ir/": "locator|provenance|evidence",
+    "src/cli.rs": "auto_ontology_mcp|extract|format",
+    "src/api/": "auto_ontology_mcp|output_format",
+    "skills/ontology-anything/": "auto.?ontology|mcp",
+    "README.md": "auto.?ontology|_locator|output.?format",
+    "CHANGELOG.md": "auto.?ontology|_locator|output.?format|serializ"
+  },
+  "labels": {
+    "ported": "Touches code adapted here (check whether to port)",
+    "related": "Touches the auto_ontology_mcp output or a command this project documents (check whether to follow)",
+    "other": "Engine internals, benchmarks and datasets (no counterpart here)"
+  }
+}
