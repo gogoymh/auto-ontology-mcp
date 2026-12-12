@@ -128,6 +128,15 @@ def test_relevant_offline_is_quiet(upstream, tmp_path):
                        "--relevant"]) == 0
 
 
+def test_relevant_wakes_the_reviewer_when_upstream_history_is_rewritten(upstream, capsys):
+    repo, state = upstream
+    saved = json.loads(state.read_text())
+    saved["reviewed"] = "3" * 40  # a commit upstream no longer has
+    state.write_text(json.dumps(saved))
+    assert scout.main(["--state", str(state), "--up-to-date", "--relevant"]) == 1
+    assert "no longer in" in capsys.readouterr().out
+
+
 def test_state_tables_do_not_leak_into_the_nvidia_scout(upstream):
     _, state = upstream
     scout.main(["--state", str(state), "--up-to-date", "--relevant"])

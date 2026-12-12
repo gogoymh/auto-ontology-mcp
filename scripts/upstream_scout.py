@@ -266,10 +266,16 @@ def relevant_gate(remote: str, reviewed: str) -> int:
     """
     try:
         mirror, head = fetch(remote)
-        d = digest(mirror, reviewed, head, web_url(remote))
-    except Exception as exc:  # offline or a reviewed commit the remote lost: start no agent for it
-        log.warning("could not read %s, treating as up to date: %s", remote, exc)
+    except Exception as exc:  # offline: start no agent for it
+        log.warning("could not fetch %s, treating as up to date: %s", remote, exc)
         return 0
+    try:
+        d = digest(mirror, reviewed, head, web_url(remote))
+    except RuntimeError as exc:  # history rewritten upstream: wake the reviewer instead of going quiet
+        log.warning("reviewed commit %s is not in %s: %s", reviewed[:12], remote, exc)
+        print(f"Reviewed commit {reviewed[:12]} is no longer in {web_url(remote)} (history rewritten). "
+              f"Review the upstream head {head[:12]} as a whole, then run --mark-reviewed.")
+        return 1
     hits = [i for i in d["items"] if followed_paths(mirror, i, MATCHES)]
     log.info("%d new upstream PRs since %s, %d touch ported or related paths",
              len(d["items"]), reviewed[:12], len(hits))
