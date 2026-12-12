@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 456" width="1200" height="456" role="img" aria-labelledby="title desc">
+<title id="title">The Ontology Trilogy</title>
+<desc id="desc">Three projects in one loop. I Ontology Anything extracts an ontology from any file. II Meta Ontology Lean checks the mappings between ontologies with Lean. III auto-ontology-mcp keeps them in a store an AI assistant queries. property_graph goes from I to II, checked mappings from II to III, records, concepts and passages from I to III, and schemas and known keys flow back from III to I. This is chapter III, auto-ontology-mcp.</desc>
+<rect x="0.5" y="0.5" width="1199" height="455" rx="20" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1"/>
+<circle cx="46" cy="51" r="5" fill="#C2410C"/>
+<circle cx="60" cy="51" r="5" fill="#6D28D9"/>
+<circle cx="74" cy="51" r="5" fill="#0F766E"/>
+<text x="90" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#59636E" font-weight="700" letter-spacing="2.5">THE ONTOLOGY TRILOGY</text>
+<text x="1156" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#0F766E" font-weight="700" text-anchor="end">Chapter III of III</text>
+<path d="M216.0,122 V102 Q216.0,92 226.0,92 H974.0 Q984.0,92 984.0,102 V115" fill="none" stroke="#8C959F" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M984,122 L977,111.5 L991,111.5 Z" fill="#8C959F"/>
+<rect x="481.182" y="81" width="237.637" height="22" rx="0" fill="#FFFFFF"/>
+<text x="600" y="97" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#59636E" text-anchor="middle">records, concepts and passages</text>
+<path d="M984.0,338 V406 Q984.0,416 974.0,416 H226.0 Q216.0,416 216.0,406 V345" fill="none" stroke="#8C959F" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M216,338 L223,348.5 L209,348.5 Z" fill="#8C959F"/>
+<rect x="470.059" y="405" width="259.882" height="22" rx="0" fill="#FFFFFF"/>
+<text x="600" y="421" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#59636E" text-anchor="middle">schemas and known keys flow back</text>
+<rect x="44" y="124" width="344" height="212" rx="16" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.5"/>
+<text x="72" y="186" font-family="Georgia, 'Times New Roman', serif" font-size="44" fill="#C2410C" font-weight="700">I</text>
+<text x="105.32" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#C2410C" font-weight="700" letter-spacing="2.2">EXTRACT</text>
+<rect x="314" y="152" width="16" height="20" rx="3" fill="#F6F8FA" stroke="#C2410C" stroke-width="1.5"/>
+<rect x="318" y="158" width="16" height="20" rx="3" fill="#F6F8FA" stroke="#C2410C" stroke-width="1.5"/>
+<rect x="322" y="164" width="16" height="20" rx="3" fill="#F6F8FA" stroke="#C2410C" stroke-width="1.5"/>
+<circle cx="348" cy="156" r="4.5" fill="#C2410C"/>
+<circle cx="356" cy="176" r="4.5" fill="#C2410C"/>
+<circle cx="342" cy="186" r="4.5" fill="#C2410C"/>
+<path d="M348,156 L356,176 L342,186 Z" fill="none" stroke="#C2410C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M336,170 L342,170" fill="none" stroke="#C2410C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="72" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="25" fill="#1F2328" font-weight="700">Ontology Anything</text>
+<text x="72" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16.5" fill="#59636E">Any file becomes an ontology,</text>
+<text x="72" y="281" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16.5" fill="#59636E">with the source of every fact.</text>
+<path d="M394,230.0 H418" fill="none" stroke="#8C959F" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M424,230 L413.5,237 L413.5,223 Z" fill="#8C959F"/>
+<path d="M408,244.0 V356" fill="none" stroke="#D0D7DE" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 4"/>
+<rect x="333.672" y="358" width="148.656" height="28" rx="14" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1"/>
+<text x="408" y="377" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#1F2328" text-anchor="middle">property_graph</text>
+<rect x="428" y="124" width="344" height="212" rx="16" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.5"/>
+<text x="456" y="186" font-family="Georgia, 'Times New Roman', serif" font-size="44" fill="#6D28D9" font-weight="700">II</text>
+<text x="512.64" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#6D28D9" font-weight="700" letter-spacing="2.2">VERIFY</text>
+<circle cx="706" cy="158" r="5" fill="#6D28D9"/>
+<circle cx="706" cy="182" r="5" fill="none" stroke="#6D28D9" stroke-width="2"/>
+<path d="M711,158 C722,158 722,182 711,182" fill="none" stroke="#6D28D9" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 3"/>
+<circle cx="732" cy="170" r="11" fill="#6D28D9"/>
+<path d="M727,170 L731,174 L738,166" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="456" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="25" fill="#1F2328" font-weight="700">Meta Ontology Lean</text>
+<text x="456" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16.5" fill="#59636E">Lean checks the mappings</text>
+<text x="456" y="281" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16.5" fill="#59636E">between groups' ontologies.</text>
+<path d="M778,230.0 H802" fill="none" stroke="#8C959F" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M808,230 L797.5,237 L797.5,223 Z" fill="#8C959F"/>
+<path d="M792,244.0 V356" fill="none" stroke="#D0D7DE" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 4"/>
+<rect x="718.139" y="358" width="147.721" height="28" rx="14" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1"/>
+<text x="792" y="377" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#1F2328" text-anchor="middle">checked mappings</text>
+<rect x="812" y="124" width="344" height="212" rx="16" fill="#E4EEEF" stroke="#0F766E" stroke-width="2.5"/>
+<text x="840" y="186" font-family="Georgia, 'Times New Roman', serif" font-size="44" fill="#0F766E" font-weight="700">III</text>
+<text x="919.96" y="181" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#0F766E" font-weight="700" letter-spacing="2.2">SERVE</text>
+<path d="M1086,158 V182 A14,5 0 0 0 1114,182 V158" fill="none" stroke="#0F766E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<ellipse cx="1100" cy="158" rx="14" ry="5" fill="#F6F8FA" stroke="#0F766E" stroke-width="2"/>
+<path d="M1086,170 A14,5 0 0 0 1114,170" fill="none" stroke="#0F766E" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1108" y="174" width="20" height="14" rx="4" fill="#0F766E"/>
+<path d="M1112,188 L1112,193 L1117,188" fill="#0F766E" stroke="#0F766E" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="840" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="25" fill="#1F2328" font-weight="700">auto-ontology-mcp</text>
+<text x="840" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16.5" fill="#59636E">Your AI assistant queries it</text>
+<text x="840" y="281" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16.5" fill="#59636E">with checked SQL and search.</text>
+<rect x="993.432" y="298" width="138.568" height="22" rx="11" fill="#0F766E"/>
+<text x="1062.72" y="313" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#FFFFFF" font-weight="700" text-anchor="middle" letter-spacing="1.5">YOU ARE HERE</text>
+</svg>
