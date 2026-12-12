@@ -71,6 +71,18 @@ A porting ticket ends with the file's commit:
 
 Upstream history is kept as a blobless clone in `~/.cache/auto-ontology-mcp/` (a few MB). Port ideas, not code that is not Apache-2.0. When you adapt a new upstream file, add it to NOTICE and as a `ported` entry in `scripts/upstream_state.json`, with `synced` set to the upstream commit you ported from.
 
+### Ontology Anything
+
+[Ontology Anything](https://github.com/gogoymh/ontology-anything) writes this server's input (`-f auto_ontology_mcp`), so its changes are followed the same way with their own state file, `scripts/ontology_anything_state.json`. Its `related` table names the upstream paths this project depends on (the `auto_ontology_mcp` serializer, the CLI, the HTTP API, the skill, README and CHANGELOG), and `matches` keeps busy files such as README quiet unless a changed line mentions this server:
+
+```bash
+python3 scripts/upstream_scout.py --state scripts/ontology_anything_state.json                         # digest
+python3 scripts/upstream_scout.py --state scripts/ontology_anything_state.json --up-to-date --relevant  # exit 0 when nothing here to follow
+python3 scripts/upstream_scout.py --state scripts/ontology_anything_state.json --mark-reviewed
+```
+
+Once a day `scripts/ontology_anything_probe.sh` runs that check. When something changed, a mission updates this repository and records the reviewed commit, and `scripts/ontology_anything_pr.sh` then opens a pull request against `main` holding only that mission's changes. A day that needs no change here opens no pull request.
+
 ## Safety rules for changes
 
 The server connects to other people's databases. A change must not:
