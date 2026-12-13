@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
   "tasks_version": "1",
-  "git_commit": "598a8f1",
-  "measured_at": "2026-11-28T08:07:40+00:00",
+  "git_commit": "6b34be5",
+  "measured_at": "2026-12-13T10:17:06+00:00",
   "python_version": "3.12.16",
   "warmup": 1,
   "iterations": 3,
@@ -350,8 +350,7 @@
           ],
           "actual_top3": [
             "Fulfilment Cutover",
-            "Lakeshore Logistics",
-            null
+            "Lakeshore Logistics"
           ]
         },
         {
@@ -973,232 +972,232 @@
     {
       "github_actions": true,
       "os": "Linux 7.0.0-1020-azure",
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu_count": 4,
+      "runner_image": "ubuntu26 20261129.15.1",
+      "runner_name": "GitHub Actions 1000002313",
+      "label": "runner-1",
+      "run_url": "https://github.com/gogoymh/auto-ontology-mcp/actions/runs/49097263739/attempts/1"
+    },
+    {
+      "github_actions": true,
+      "os": "Linux 7.0.0-1018-aws",
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
+      "cpu_count": 4,
+      "runner_image": "ubuntu26 20261129.15.1",
+      "runner_name": "GitHub Actions 1000002311",
+      "label": "runner-2",
+      "run_url": "https://github.com/gogoymh/auto-ontology-mcp/actions/runs/49097263739/attempts/1"
+    },
+    {
+      "github_actions": true,
+      "os": "Linux 7.0.0-1020-azure",
       "cpu": "AMD EPYC 7763 64-Core Processor",
       "cpu_count": 4,
-      "runner_image": "ubuntu26 20261122.9.1",
-      "runner_name": "GitHub Actions 1000000662",
-      "label": "runner-1",
-      "run_url": "https://github.com/gogoymh/auto-ontology-mcp/actions/runs/46124293641/attempts/1"
-    },
-    {
-      "github_actions": true,
-      "os": "Linux 7.0.0-1020-azure",
-      "cpu": "AMD EPYC 9V45 96-Core Processor",
-      "cpu_count": 4,
-      "runner_image": "ubuntu26 20261122.9.1",
-      "runner_name": "GitHub Actions 1000000664",
-      "label": "runner-2",
-      "run_url": "https://github.com/gogoymh/auto-ontology-mcp/actions/runs/46124293641/attempts/1"
-    },
-    {
-      "github_actions": true,
-      "os": "Linux 7.0.0-1020-azure",
-      "cpu": "AMD EPYC 9V74 80-Core Processor",
-      "cpu_count": 4,
-      "runner_image": "ubuntu26 20261122.9.1",
-      "runner_name": "GitHub Actions 1000000663",
+      "runner_image": "ubuntu26 20261129.15.1",
+      "runner_name": "GitHub Actions 1000002312",
       "label": "runner-3",
-      "run_url": "https://github.com/gogoymh/auto-ontology-mcp/actions/runs/46124293641/attempts/1"
+      "run_url": "https://github.com/gogoymh/auto-ontology-mcp/actions/runs/49097263739/attempts/1"
     }
   ],
   "latency_ms": {
     "scan_and_infer": {
-      "mean": 125.433,
-      "p50": 119.004,
-      "p95": 143.022,
+      "mean": 166.78,
+      "p50": 158.334,
+      "p95": 170.927,
       "count": 45,
       "p50_runs": [
-        146.729,
-        192.101,
-        142.942,
-        145.808,
-        133.806,
-        146.424,
-        101.964,
-        99.515,
-        93.923,
-        99.973,
-        121.978,
-        113.795,
-        112.691,
-        119.004,
-        146.431
+        189.707,
+        185.945,
+        165.542,
+        166.517,
+        1080.961,
+        104.693,
+        100.822,
+        99.198,
+        102.028,
+        100.287,
+        170.545,
+        159.103,
+        157.856,
+        158.334,
+        157.757
       ],
       "p50_machines": [
-        145.808,
-        99.973,
-        119.004
+        185.945,
+        100.822,
+        158.334
       ]
     },
     "ontology_search": {
-      "mean": 6.624,
-      "p50": 2.239,
-      "p95": 38.046,
+      "mean": 6.977,
+      "p50": 2.673,
+      "p95": 28.974,
       "count": 675,
       "p50_runs": [
-        2.76,
-        2.935,
-        2.845,
-        2.758,
-        2.745,
-        1.631,
-        1.747,
-        1.68,
-        1.645,
-        1.628,
-        2.228,
-        2.239,
-        2.279,
-        2.2,
-        2.26
+        2.673,
+        2.642,
+        2.673,
+        2.698,
+        2.775,
+        1.925,
+        1.949,
+        1.914,
+        1.929,
+        1.98,
+        2.939,
+        3.073,
+        2.975,
+        2.944,
+        2.98
       ],
       "p50_machines": [
-        2.76,
-        1.645,
-        2.239
+        2.673,
+        1.929,
+        2.975
       ]
     },
     "fulltext_search": {
-      "mean": 1.887,
-      "p50": 1.795,
-      "p95": 2.47,
+      "mean": 4.67,
+      "p50": 4.72,
+      "p95": 5.448,
       "count": 540,
       "p50_runs": [
-        2.223,
-        2.202,
-        2.24,
-        2.221,
-        2.211,
-        1.455,
-        1.507,
-        1.54,
-        1.412,
-        1.407,
-        1.782,
-        1.787,
-        1.815,
-        1.795,
-        1.938
+        4.72,
+        4.722,
+        4.645,
+        4.632,
+        4.724,
+        3.484,
+        3.469,
+        3.372,
+        3.417,
+        3.479,
+        5.037,
+        5.095,
+        5.08,
+        5.116,
+        5.053
       ],
       "p50_machines": [
-        2.221,
-        1.455,
-        1.795
+        4.72,
+        3.469,
+        5.08
       ]
     },
     "check_answerable": {
-      "mean": 12.436,
-      "p50": 5.244,
-      "p95": 40.067,
+      "mean": 8.899,
+      "p50": 6.726,
+      "p95": 23.769,
       "count": 540,
       "p50_runs": [
-        6.451,
-        6.805,
-        6.891,
-        6.508,
-        6.737,
-        4.059,
-        4.049,
-        4.024,
-        3.896,
-        4.293,
-        5.095,
-        5.104,
-        5.244,
-        5.328,
-        5.399
+        6.792,
+        6.719,
+        6.778,
+        6.624,
+        6.726,
+        4.96,
+        4.855,
+        4.939,
+        4.836,
+        4.807,
+        7.587,
+        7.698,
+        7.47,
+        7.546,
+        7.484
       ],
       "p50_machines": [
-        6.737,
-        4.049,
-        5.244
+        6.726,
+        4.855,
+        7.546
       ]
     },
     "validate_sql": {
-      "mean": 7.478,
-      "p50": 7.389,
-      "p95": 12.524,
+      "mean": 9.058,
+      "p50": 8.978,
+      "p95": 14.925,
       "count": 1170,
       "p50_runs": [
-        8.56,
-        8.609,
-        8.657,
-        8.484,
-        8.325,
-        5.319,
-        5.383,
-        5.302,
-        5.492,
-        5.354,
-        6.928,
-        6.739,
-        7.389,
-        8.529,
-        7.723
+        9.069,
+        8.892,
+        9.334,
+        9.046,
+        8.948,
+        6.419,
+        6.341,
+        6.407,
+        6.533,
+        6.366,
+        8.818,
+        8.978,
+        9.019,
+        9.059,
+        8.812
       ],
       "p50_machines": [
-        8.56,
-        5.354,
-        7.389
+        9.046,
+        6.407,
+        8.978
       ]
     },
     "vector_sync": {
-      "mean": 18.709,
-      "p50": 16.988,
-      "p95": 21.155,
+      "mean": 14.054,
+      "p50": 11.869,
+      "p95": 17.666,
       "count": 45,
       "p50_runs": [
-        24.302,
-        23.411,
-        21.146,
-        25.508,
-        19.497,
-        15.729,
-        15.289,
-        14.027,
-        25.196,
-        19.863,
-        51.622,
-        16.988,
-        19.241,
-        16.801,
-        16.275
+        13.164,
+        12.5,
+        12.296,
+        14.72,
+        12.375,
+        7.991,
+        7.713,
+        8.185,
+        8.03,
+        8.724,
+        11.869,
+        12.415,
+        12.397,
+        11.848,
+        11.601
       ],
       "p50_machines": [
-        23.411,
-        15.729,
-        16.988
+        12.5,
+        8.03,
+        11.869
       ]
     },
     "hybrid_search": {
-      "mean": 8.638,
-      "p50": 3.739,
-      "p95": 42.672,
+      "mean": 9.695,
+      "p50": 4.271,
+      "p95": 36.904,
       "count": 675,
       "p50_runs": [
-        4.823,
-        4.922,
-        4.828,
-        4.827,
-        4.873,
-        2.812,
-        2.815,
-        2.617,
-        2.797,
-        2.723,
-        3.739,
-        3.636,
-        3.741,
-        3.879,
-        3.738
+        4.282,
+        4.239,
+        4.353,
+        4.25,
+        4.271,
+        3.064,
+        3.084,
+        3.105,
+        3.124,
+        3.12,
+        5.012,
+        4.998,
+        5.089,
+        4.989,
+        5.002
       ],
       "p50_machines": [
-        4.828,
-        2.797,
-        3.739
+        4.271,
+        3.105,
+        5.002
       ]
     },
-    "total_suite_ms": 5860.789
+    "total_suite_ms": 6663.734
   },
   "semantic_search": {
     "tasks_total": 27,
@@ -1218,16 +1217,16 @@
         "negative_precision": 1.0,
         "passed": 12,
         "total": 27,
-        "cold_pass_ms": 116.071,
+        "cold_pass_ms": 165.836,
         "latency_ms": {
-          "mean": 4.081,
-          "p50": 2.353,
-          "p95": 3.498,
+          "mean": 4.626,
+          "p50": 2.862,
+          "p95": 7.001,
           "count": 810,
           "p50_runs": [
-            2.985,
-            1.805,
-            2.353
+            2.862,
+            2.121,
+            3.247
           ]
         },
         "tasks": [
@@ -1537,7 +1536,455 @@
             "passed": true,
             "actual_top3": []
           }
-        ]
+        ],
+        "check_answerable": {
+          "precision": 1.0,
+          "recall": 0.0357,
+          "true_positives": 1,
+          "false_positives": 0,
+          "positives": 28,
+          "negatives": 25,
+          "false_positive_phrases": [],
+          "english_score": 1.0,
+          "english_failed": [],
+          "elapsed_ms": 232.6,
+          "tasks": [
+            {
+              "phrase": "매출",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order Line › Revenue",
+                "Order Line › Net Revenue"
+              ]
+            },
+            {
+              "phrase": "매출액",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order Line › Revenue",
+                "Order Line › Net Revenue"
+              ]
+            },
+            {
+              "phrase": "주문 상태",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order › Order Status",
+                "Order"
+              ]
+            },
+            {
+              "phrase": "직원",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Employee"
+              ]
+            },
+            {
+              "phrase": "영업 사원",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Employee"
+              ]
+            },
+            {
+              "phrase": "도시",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "City"
+              ]
+            },
+            {
+              "phrase": "제품",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Product"
+              ]
+            },
+            {
+              "phrase": "상품",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Product"
+              ]
+            },
+            {
+              "phrase": "고객",
+              "passed": true,
+              "state": "covered",
+              "top": "Customer",
+              "expected": [
+                "Customer"
+              ]
+            },
+            {
+              "phrase": "제품 카테고리",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Product Category"
+              ]
+            },
+            {
+              "phrase": "지역",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Region"
+              ]
+            },
+            {
+              "phrase": "주문",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order"
+              ]
+            },
+            {
+              "phrase": "주문일",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order › Order Date",
+                "Order"
+              ]
+            },
+            {
+              "phrase": "주문 날짜",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order › Order Date",
+                "Order"
+              ]
+            },
+            {
+              "phrase": "수량",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order Line › Quantity"
+              ]
+            },
+            {
+              "phrase": "할인율",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order Line › Discount Fraction"
+              ]
+            },
+            {
+              "phrase": "태그",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Tag",
+                "Tag › Tag Name"
+              ]
+            },
+            {
+              "phrase": "이메일",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Customer › Email"
+              ]
+            },
+            {
+              "phrase": "입사일",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Employee › Hire Date"
+              ]
+            },
+            {
+              "phrase": "직함",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Employee › Job Title"
+              ]
+            },
+            {
+              "phrase": "인구",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "City › Population"
+              ]
+            },
+            {
+              "phrase": "판매 채널",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order › Sales Channel"
+              ]
+            },
+            {
+              "phrase": "배송 완료된 주문",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order › Delivered Orders"
+              ]
+            },
+            {
+              "phrase": "가입일",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Customer › Signup Date"
+              ]
+            },
+            {
+              "phrase": "관리자",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Employee › Manager ID"
+              ]
+            },
+            {
+              "phrase": "고객 세그먼트",
+              "passed": false,
+              "state": "weak",
+              "top": "Customer",
+              "expected": [
+                "Customer › Segment",
+                "Customer"
+              ]
+            },
+            {
+              "phrase": "정가",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Product › List Price"
+              ]
+            },
+            {
+              "phrase": "원가",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Product › Unit Cost"
+              ]
+            },
+            {
+              "phrase": "광고비",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "광고",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "클릭률",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "캠페인",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "환율",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "재고",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "배송비",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "순추천지수",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "이익",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "마진",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "급여",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "연봉",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "웹사이트 방문자 수",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "고객 만족도",
+              "passed": true,
+              "state": "weak",
+              "top": "Customer",
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "반품 사유",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "쿠폰",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "경쟁사",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "주가",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "리뷰 평점",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "배송 기간",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "창고",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "공급업체",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "세금",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "포인트",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "구독",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            }
+          ]
+        }
       },
       "hybrid": {
         "search_mode": "hybrid",
@@ -1551,16 +1998,16 @@
         "negative_precision": 1.0,
         "passed": 26,
         "total": 27,
-        "cold_pass_ms": 8915.298,
+        "cold_pass_ms": 4436.127,
         "latency_ms": {
-          "mean": 17.675,
-          "p50": 13.661,
-          "p95": 27.712,
+          "mean": 9.738,
+          "p50": 6.373,
+          "p95": 13.875,
           "count": 810,
           "p50_runs": [
-            14.528,
-            9.081,
-            13.661
+            6.373,
+            4.463,
+            8.543
           ]
         },
         "tasks": [
@@ -1922,9 +2369,458 @@
             "actual_top3": []
           }
         ],
+        "check_answerable": {
+          "precision": 1.0,
+          "recall": 0.3571,
+          "true_positives": 10,
+          "false_positives": 0,
+          "positives": 28,
+          "negatives": 25,
+          "false_positive_phrases": [],
+          "english_score": 1.0,
+          "english_failed": [],
+          "elapsed_ms": 811.8,
+          "tasks": [
+            {
+              "phrase": "매출",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order Line › Revenue",
+                "Order Line › Net Revenue"
+              ]
+            },
+            {
+              "phrase": "매출액",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order Line › Revenue",
+                "Order Line › Net Revenue"
+              ]
+            },
+            {
+              "phrase": "주문 상태",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order › Order Status",
+                "Order"
+              ]
+            },
+            {
+              "phrase": "직원",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Employee"
+              ]
+            },
+            {
+              "phrase": "영업 사원",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Employee"
+              ]
+            },
+            {
+              "phrase": "도시",
+              "passed": true,
+              "state": "covered",
+              "top": "City",
+              "expected": [
+                "City"
+              ]
+            },
+            {
+              "phrase": "제품",
+              "passed": true,
+              "state": "covered",
+              "top": "Product",
+              "expected": [
+                "Product"
+              ]
+            },
+            {
+              "phrase": "상품",
+              "passed": true,
+              "state": "covered",
+              "top": "Product",
+              "expected": [
+                "Product"
+              ]
+            },
+            {
+              "phrase": "고객",
+              "passed": true,
+              "state": "covered",
+              "top": "Customer",
+              "expected": [
+                "Customer"
+              ]
+            },
+            {
+              "phrase": "제품 카테고리",
+              "passed": true,
+              "state": "covered",
+              "top": "Product Category",
+              "expected": [
+                "Product Category"
+              ]
+            },
+            {
+              "phrase": "지역",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Region"
+              ]
+            },
+            {
+              "phrase": "주문",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order"
+              ]
+            },
+            {
+              "phrase": "주문일",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order › Order Date",
+                "Order"
+              ]
+            },
+            {
+              "phrase": "주문 날짜",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order › Order Date",
+                "Order"
+              ]
+            },
+            {
+              "phrase": "수량",
+              "passed": true,
+              "state": "covered",
+              "top": "Order Line › Quantity",
+              "expected": [
+                "Order Line › Quantity"
+              ]
+            },
+            {
+              "phrase": "할인율",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order Line › Discount Fraction"
+              ]
+            },
+            {
+              "phrase": "태그",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Tag",
+                "Tag › Tag Name"
+              ]
+            },
+            {
+              "phrase": "이메일",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Customer › Email"
+              ]
+            },
+            {
+              "phrase": "입사일",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Employee › Hire Date"
+              ]
+            },
+            {
+              "phrase": "직함",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Employee › Job Title"
+              ]
+            },
+            {
+              "phrase": "인구",
+              "passed": true,
+              "state": "covered",
+              "top": "City › Population",
+              "expected": [
+                "City › Population"
+              ]
+            },
+            {
+              "phrase": "판매 채널",
+              "passed": true,
+              "state": "covered",
+              "top": "Order › Sales Channel",
+              "expected": [
+                "Order › Sales Channel"
+              ]
+            },
+            {
+              "phrase": "배송 완료된 주문",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Order › Delivered Orders"
+              ]
+            },
+            {
+              "phrase": "가입일",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Customer › Signup Date"
+              ]
+            },
+            {
+              "phrase": "관리자",
+              "passed": true,
+              "state": "covered",
+              "top": "Employee › Manager ID",
+              "expected": [
+                "Employee › Manager ID"
+              ]
+            },
+            {
+              "phrase": "고객 세그먼트",
+              "passed": true,
+              "state": "covered",
+              "top": "Customer",
+              "expected": [
+                "Customer › Segment",
+                "Customer"
+              ]
+            },
+            {
+              "phrase": "정가",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Product › List Price"
+              ]
+            },
+            {
+              "phrase": "원가",
+              "passed": false,
+              "state": "not_covered",
+              "top": null,
+              "expected": [
+                "Product › Unit Cost"
+              ]
+            },
+            {
+              "phrase": "광고비",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "광고",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "클릭률",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "캠페인",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "환율",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "재고",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "배송비",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "순추천지수",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "이익",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "마진",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "급여",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "연봉",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "웹사이트 방문자 수",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "고객 만족도",
+              "passed": true,
+              "state": "weak",
+              "top": "Customer",
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "반품 사유",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "쿠폰",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "경쟁사",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "주가",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "리뷰 평점",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "배송 기간",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "창고",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "공급업체",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "세금",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "포인트",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            },
+            {
+              "phrase": "구독",
+              "passed": true,
+              "state": "not_covered",
+              "top": null,
+              "expected": "not_covered"
+            }
+          ]
+        },
         "model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
         "min_similarity": 0.5,
-        "model_load_ms": 1705.1,
+        "answerable_margin": 0.3,
+        "model_load_ms": 3902.0,
         "model_disk_mb": 252.1
       }
     },
@@ -1936,8 +2832,8 @@
         "paraphrase": 0.1667,
         "synonym": 0.2857
       },
-      "p50_ms": 11.308,
-      "p50_ratio": 5.806,
+      "p50_ms": 3.511,
+      "p50_ratio": 2.227,
       "gained": [
         "sem_ko_bestseller_tag",
         "sem_ko_chair_wobble",
