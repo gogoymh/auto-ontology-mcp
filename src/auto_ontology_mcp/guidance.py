@@ -200,6 +200,14 @@ parent. Such a path does not tell which row of one belongs to which row of the o
 - Respect value formats shown in the context (date strings, fractions vs percents, codes).
 - A column marked holds_lists stores several items in one value ('vegan, nut-free'). Match one item \
 (instr(',' || replace(col, ' ', '') || ',', ',vegan,') > 0), not the whole value with =.
+- A column marked PRIMARY KEY identifies the table's rows. When asked for general basic information \
+or details of an entity without naming attributes, project one identifying column (its PRIMARY KEY, \
+or the foreign-key column referencing it) beside requested metrics rather than every column.
+- Use COUNT(DISTINCT ...) when the question asks for distinct, different or unique items, or says \
+not to count repeats. When counting actions or events themselves in a table with one row per action \
+or event (orders, logins, payments), use COUNT(*) without DISTINCT so each row is counted even when \
+the same entity appears several times; when counting the entities behind those rows (such as \
+customers who placed orders), count the entity's key with COUNT(DISTINCT ...).
 - A filter on a single constant value does not need that column in SELECT.
 """
 

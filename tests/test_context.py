@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from fastmcp import Client
 
+from auto_ontology_mcp import guidance
 from auto_ontology_mcp.profiling import infer_list_separator
 from auto_ontology_mcp.server import TOOL_GROUPS, build_server
 from auto_ontology_mcp.service import OntologyService
@@ -96,3 +97,143 @@ async def test_toolsets_limit_tools_and_instructions(settings, svc):
     assert "Keeping personal knowledge" in full.instructions
     async with Client(full) as client:
         assert len(await client.list_tools()) > len(names)
+
+
+def test_single_primary_key_marked_and_composite_left_unmarked(settings, tmp_path):
+    path = tmp_path / "keys.sqlite"
+    con = sqlite3.connect(path)
+    con.executescript(
+        """
+        CREATE TABLE student (id INTEGER PRIMARY KEY, name TEXT, major TEXT);
+        CREATE TABLE enrollment (
+            student_id INTEGER,
+            course_id INTEGER,
+            grade TEXT,
+            PRIMARY KEY (student_id, course_id)
+        );
+        """
+    )
+    con.execute("INSERT INTO student VALUES (1, 'Ada', 'CS'), (2, 'Alan', 'Math')")
+    con.execute("INSERT INTO enrollment VALUES (1, 101, 'A'), (1, 102, 'B'), (2, 101, 'A')")
+    con.commit()
+    con.close()
+
+    svc = OntologyService(settings)
+    svc.add_datasource("school", f"sqlite:///{path}")
+    svc.save_table_terms(
+        "student",
+        [{"name": "Student", "description": "One row per student.", "columns": [
+            {"column": "id", "display_name": "Student ID"},
+            {"column": "name", "display_name": "Name"},
+            {"column": "major", "display_name": "Major"},
+        ]}],
+        datasource="school",
+    )
+    svc.save_table_terms(
+        "enrollment",
+        [{"name": "Enrollment", "description": "One row per student-course pair.", "columns": [
+            {"column": "student_id", "display_name": "Student ID"},
+            {"column": "course_id", "display_name": "Course ID"},
+            {"column": "grade", "display_name": "Grade"},
+        ]}],
+        datasource="school",
+    )
+
+    student_attrs = {a["column"]: a for a in svc.get_term("Student", datasource="school")["attributes"]}
+    assert student_attrs["id"].get("primary_key") is True
+    assert "primary_key" not in student_attrs["name"]
+    assert "primary_key" not in student_attrs["major"]
+
+    enrollment_attrs = {a["column"]: a for a in svc.get_term("Enrollment", datasource="school")["attributes"]}
+    assert all("primary_key" not in a for a in enrollment_attrs.values())
+
+    ctx = svc.get_query_context(["Student", "Enrollment"], datasource="school")
+    by_term = {t["name"]: t["columns"] for t in ctx["terms"]}
+    id_line = next(line for line in by_term["Student"] if line.startswith("id "))
+    name_line = next(line for line in by_term["Student"] if line.startswith("name "))
+    assert "PRIMARY KEY" in id_line
+    assert "PRIMARY KEY" not in name_line
+    assert all("PRIMARY KEY" not in line for line in by_term["Enrollment"])
+
+
+def test_sql_rules_include_count_distinct_and_primary_key(modeled):
+    rules = guidance.SQL_RULES
+    assert "COUNT(DISTINCT" in rules
+    assert "COUNT(*)" in rules
+    assert "PRIMARY KEY" in rules
+    ctx = modeled.get_query_context(["Order"])
+    assert "COUNT(DISTINCT" in ctx["sql_rules"]
+    assert "PRIMARY KEY" in ctx["sql_rules"]
+
+
+def test_similar_tables_warns_on_near_copies_only(settings, tmp_path):
+    path = tmp_path / "warehouse.sqlite"
+    con = sqlite3.connect(path)
+    con.executescript(
+        """
+        CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER, order_date TEXT, total_amount REAL, status TEXT);
+        CREATE TABLE orders_archive (id INTEGER PRIMARY KEY, customer_id INTEGER, order_date TEXT, total_amount REAL, archived_at TEXT);
+        CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT, city TEXT);
+        """
+    )
+    for i in range(1, 6):
+        con.execute("INSERT INTO orders VALUES (?, ?, '2026-01-01', 100.0, 'open')", (i, i))
+    for i in range(1, 13):
+        con.execute("INSERT INTO orders_archive VALUES (?, ?, '2025-01-01', 80.0, '2026-01-01')", (i, i))
+    for i in range(1, 4):
+        con.execute("INSERT INTO customers VALUES (?, 'C', 'c@example.com', 'Seoul')", (i,))
+    con.commit()
+    con.close()
+
+    svc = OntologyService(settings)
+    svc.add_datasource("wh", f"sqlite:///{path}")
+    svc.save_table_terms(
+        "orders",
+        [{"name": "Order", "description": "Active orders.", "columns": [
+            {"column": "id", "display_name": "Order ID"},
+            {"column": "customer_id", "display_name": "Customer ID"},
+            {"column": "order_date", "display_name": "Order Date"},
+            {"column": "total_amount", "display_name": "Total Amount"},
+            {"column": "status", "display_name": "Status"},
+        ]}],
+        datasource="wh",
+    )
+    svc.save_table_terms(
+        "orders_archive",
+        [{"name": "Archived Order", "description": "Archived orders.", "columns": [
+            {"column": "id", "display_name": "Order ID"},
+            {"column": "customer_id", "display_name": "Customer ID"},
+            {"column": "order_date", "display_name": "Order Date"},
+            {"column": "total_amount", "display_name": "Total Amount"},
+            {"column": "archived_at", "display_name": "Archived At"},
+        ]}],
+        datasource="wh",
+    )
+    svc.save_table_terms(
+        "customers",
+        [{"name": "Customer", "description": "Customers.", "columns": [
+            {"column": "id", "display_name": "Customer ID"},
+            {"column": "name", "display_name": "Name"},
+            {"column": "email", "display_name": "Email"},
+            {"column": "city", "display_name": "City"},
+        ]}],
+        datasource="wh",
+    )
+
+    order_ctx = svc.get_query_context(["Order"], datasource="wh")
+    similar = order_ctx["similar_tables"]
+    assert len(similar) == 1
+    assert "orders (5 rows)" in similar[0]
+    assert "orders_archive (12 rows)" in similar[0]
+    assert "4 columns" in similar[0]
+    assert "only orders has status" in similar[0]
+    assert "only orders_archive has archived_at" in similar[0]
+    assert "customers" not in similar[0]
+
+    # Unrelated tables get no similar_tables key.
+    customer_ctx = svc.get_query_context(["Customer"], datasource="wh")
+    assert "similar_tables" not in customer_ctx
+
+    # When both copies are requested together, the pair is reported once.
+    both_ctx = svc.get_query_context(["Order", "Archived Order"], datasource="wh")
+    assert len(both_ctx["similar_tables"]) == 1

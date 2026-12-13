@@ -1716,9 +1716,14 @@ class OntologyService:
         if brief:
             out["attributes"] = [a["display_name"] for a in attrs]
             return out
+        pk_col = _single_pk_column(self.store.table(t["primary_table_id"])) if t.get("primary_table_id") else None
         out["attributes"] = [
-            {"name": a["display_name"], **({"synonyms": a["synonyms"]} if a.get("synonyms") else {}),
-             **self._column_view({**a, "name": a["column_name"], "description": a.get("description")})}
+            {
+                "name": a["display_name"],
+                **({"synonyms": a["synonyms"]} if a.get("synonyms") else {}),
+                **self._column_view({**a, "name": a["column_name"], "description": a.get("description")}),
+                **({"primary_key": True} if pk_col and a["column_name"].casefold() == pk_col else {}),
+            }
             for a in attrs
         ]
         out["sql_attributes"] = [_sql_attr_view(s) for s in self.store.sql_attributes(t["id"])]
@@ -2341,9 +2346,27 @@ class OntologyService:
         same = _attributes_in_several_tables(term_views)
         if same:
             out["same_attribute_in_several_tables"] = same
+        similar = self._similar_tables(ds, table_ids)
+        if similar:
+            out["similar_tables"] = similar
         for view in term_views:  # one line per column: the same facts as get_term, a third shorter
             view["columns"] = [_column_line(a) for a in view.pop("attributes", [])]
         return out
+
+    def _similar_tables(self, ds: dict[str, Any], table_ids: list[str]) -> list[str]:
+        """Near-copy tables in the same datasource, so the model checks which copy fits."""
+        if not table_ids:
+            return []
+        all_tables = self.store.tables(ds["id"])
+        by_id = {t["id"]: t for t in all_tables}
+        cols_by_table: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for c in self.store.columns_for_datasource(ds["id"]):
+            cols_by_table[c["table_id"]].append(c)
+        return _similar_table_notes(
+            [by_id[tid] for tid in table_ids if tid in by_id],
+            all_tables,
+            cols_by_table,
+        )
 
     def lookup_values(self, column: str, contains: str | None = None, limit: int = 20, datasource: str | None = None) -> dict[str, Any]:
         ds = self.ds(datasource)
@@ -2737,12 +2760,24 @@ def _sql_value(v: Any) -> str:
     return "'" + v.replace("'", "''") + "'" if isinstance(v, str) else json.dumps(v, default=str)
 
 
+def _single_pk_column(table: dict[str, Any] | None) -> str | None:
+    """Casefolded name of a table's primary key when it is a single column, else None.
+
+    Composite primary keys stay unmarked: no single column identifies a row on its own, and marking
+    one invites COUNT(DISTINCT ...) when counting rows.
+    """
+    keys = [str(k) for k in (table.get("pk") or [])] if table else []
+    return keys[0].casefold() if len(keys) == 1 else None
+
+
 def _column_line(a: dict[str, Any]) -> str:
     """`column [Label] TYPE, flags: description. Values: ...` for one attribute view from _column_view."""
     head = a["column"]
     if a.get("name") and a["name"].casefold() != a["column"].casefold():
         head += f" [{a['name']}]"
     flags = [a.get("type") or "?"]
+    if a.get("primary_key"):
+        flags.append("PRIMARY KEY")
     if a.get("pii"):
         flags.append("PII, values withheld")
     if a.get("unique_in_sample"):
@@ -2797,6 +2832,83 @@ def _attributes_in_several_tables(term_views: list[dict[str, Any]]) -> list[str]
                     "use the one from the table (or records) the question names."
                 )
     return notes[:8]
+
+
+_MIN_SIMILAR_SHARED = 3
+_MIN_SIMILAR_JACCARD = 0.5
+_MIN_SIMILAR_CONTAINMENT = 0.8
+_MAX_SIMILAR_WIDTH_RATIO = 2.0
+_SIMILAR_PER_TABLE = 3
+_MAX_SIMILAR_DIFF_COLS = 6
+
+
+def _table_with_rows(table: dict[str, Any]) -> str:
+    name = _label(table.get("schema_name"), table["name"])
+    rows = table.get("row_count")
+    return f"{name} ({rows} rows)" if rows is not None else name
+
+
+def _only_columns_note(label: str, columns: list[str]) -> str:
+    if not columns:
+        return f"{label} has no columns of its own"
+    shown = ", ".join(columns[:_MAX_SIMILAR_DIFF_COLS])
+    if len(columns) > _MAX_SIMILAR_DIFF_COLS:
+        shown += f" and {len(columns) - _MAX_SIMILAR_DIFF_COLS} more"
+    return f"only {label} has {shown}"
+
+
+def _similar_table_notes(
+    targets: list[dict[str, Any]],
+    catalog: list[dict[str, Any]],
+    columns_by_table: dict[str, list[dict[str, Any]]],
+) -> list[str]:
+    """Warn when a queried table has near-copies in the same datasource (e.g. current vs archive).
+
+    Adapted from NVIDIA Auto Ontology's sibling-table check: compares tables by casefolded column
+    names and reports shared column count, row counts, and columns unique to each side.
+    """
+    col_maps = {
+        t["id"]: {c["name"].casefold(): c["name"] for c in columns_by_table.get(t["id"], [])}
+        for t in catalog
+    }
+    notes: list[str] = []
+    seen_pairs: set[frozenset[str]] = set()
+    for table in targets:
+        mine = col_maps.get(table["id"], {})
+        if not mine:
+            continue
+        matches: list[tuple[float, str, dict[str, Any], int, list[str], list[str]]] = []
+        for other in catalog:
+            if other["id"] == table["id"]:
+                continue
+            theirs = col_maps.get(other["id"], {})
+            shared = mine.keys() & theirs.keys()
+            if len(shared) < _MIN_SIMILAR_SHARED:
+                continue
+            jaccard = len(shared) / len(mine.keys() | theirs.keys())
+            narrow, wide = sorted((len(mine), len(theirs)))
+            contained = (
+                len(shared) / narrow >= _MIN_SIMILAR_CONTAINMENT
+                and wide <= _MAX_SIMILAR_WIDTH_RATIO * narrow
+            )
+            if jaccard < _MIN_SIMILAR_JACCARD and not contained:
+                continue
+            only_here = [mine[k] for k in mine if k not in shared]
+            only_there = [theirs[k] for k in theirs if k not in shared]
+            matches.append((jaccard, _label(other.get("schema_name"), other["name"]), other, len(shared), only_here, only_there))
+        matches.sort(key=lambda m: (-m[0], m[1]))
+        here_label = _label(table.get("schema_name"), table["name"])
+        for _, there_label, other, shared_n, only_here, only_there in matches[:_SIMILAR_PER_TABLE]:
+            pair = frozenset((table["id"], other["id"]))
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            notes.append(
+                f"{_table_with_rows(table)} and {_table_with_rows(other)} share {shared_n} columns; "
+                f"{_only_columns_note(here_label, only_here)}; "
+                f"{_only_columns_note(there_label, only_there)} — check which copy fits the question."
+            )
+    return notes
 
 
 def _nulled(tree: exp.Expression) -> exp.Expression:
