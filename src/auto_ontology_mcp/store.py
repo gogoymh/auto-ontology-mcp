@@ -138,6 +138,14 @@ CREATE TABLE IF NOT EXISTS term_relation (
     description TEXT,
     source_id INTEGER,
     evidence TEXT,
+    valid_from TEXT,
+    valid_until TEXT,
+    superseded_by TEXT,
+    retracted_reason TEXT,
+    value_history TEXT,
+    status TEXT NOT NULL DEFAULT 'unverified',
+    authorized_by TEXT,
+    authorized_at TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (source_term_id, relation, target_term_id)
 );
@@ -316,7 +324,7 @@ WHERE view_lineage IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'l
 INSERT OR IGNORE INTO meta (key, value) VALUES ('lineage_through', 1);
 """
 
-JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from"}
+JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from", "value_history"}
 
 # Columns added after the first release; ALTER TABLE brings older stores up to date.
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
@@ -342,6 +350,16 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("kind", "TEXT NOT NULL DEFAULT 'entity'"),
         ("body", "TEXT"),
         ("spec", "TEXT"),
+    ],
+    "term_relation": [
+        ("valid_from", "TEXT"),
+        ("valid_until", "TEXT"),
+        ("superseded_by", "TEXT"),
+        ("retracted_reason", "TEXT"),
+        ("value_history", "TEXT"),
+        ("status", "TEXT NOT NULL DEFAULT 'unverified'"),
+        ("authorized_by", "TEXT"),
+        ("authorized_at", "TEXT"),
     ],
 }
 
