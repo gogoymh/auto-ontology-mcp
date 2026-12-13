@@ -14,7 +14,7 @@ import difflib
 import logging
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from .datasources import error_kind
 from .naming import compact, compact_singular, id_base, singular, split_words
@@ -482,6 +482,102 @@ def containment_sql(
     )
 
 
+# How many containment probes share one statement. Each branch is a scalar subquery over one
+# source column, so a batch answers in one round trip what used to be one round trip per pair:
+# a 200-table catalog issues about 40,000 of them.
+PROBE_BATCH = 25
+
+
+def _probe_args(
+    candidate: Candidate, qualify: Callable[[dict[str, Any]], str], quote: Callable[[str], str]
+) -> tuple[str, str, str, str]:
+    return (
+        qualify(candidate.source["table"]),
+        quote(candidate.source["name"]),
+        qualify(candidate.target["table"]),
+        quote(candidate.target["name"]),
+    )
+
+
+def containment_batch_sql(probes: Sequence[tuple[str, str, str, str]], *, trim: bool = False, limit: int = 500) -> str:
+    """One statement answering many containment probes: one UNION ALL branch each.
+
+    The branch index is the first column and the statement orders by it, so the rows come back in
+    the caller's order whatever the engine does internally.
+    """
+    branches = [
+        f"SELECT {i} AS probe, total, hits FROM ({containment_sql(source, s_col, target, t_col, trim=trim, limit=limit)}) probe_{i}"
+        for i, (source, s_col, target, t_col) in enumerate(probes)
+    ]
+    # No ORDER BY: the caller maps rows back by their branch index, and positional ordering
+    # makes sqlglot warn on mysql, mariadb and mssql.
+    return " UNION ALL ".join(branches)
+
+
+def _apply_containment(candidate: Candidate, total: Any, hits: Any) -> bool:
+    """Record one probe's counts; True when the trimmed retry could still improve them."""
+    total, hits = int(total or 0), int(hits or 0)
+    candidate.probe_size = total
+    candidate.matched = hits
+    if total:
+        candidate.containment = round(float(hits) / float(total), 4)
+        candidate.reasons.append(f"{hits}/{total} sampled distinct values exist in the target")
+    else:
+        candidate.reasons.append("source column has no non-null values to probe")
+    return bool(
+        total
+        and hits < total
+        and (is_text_type(candidate.source.get("data_type")) or is_text_type(candidate.target.get("data_type")))
+    )
+
+
+def _apply_trimmed(candidate: Candidate, total: Any, hits: Any) -> None:
+    """Keep a trimmed retry when it matched more values than the plain probe did.
+
+    The count the plain probe wrote is replaced, not kept above the trimmed one: evidence has one
+    "N/M sampled distinct values exist in the target", the final one.
+    """
+    total, hits = int(total or 0), int(hits or 0)
+    if hits <= (candidate.matched or 0):
+        return
+    candidate.probe_size = total
+    candidate.matched = hits
+    candidate.containment = round(float(hits) / float(total), 4) if total else candidate.containment
+    candidate.trimmed = True
+    updated = f"{hits}/{total} sampled distinct values exist in the target"
+    for i, reason in enumerate(candidate.reasons):
+        if reason.endswith("sampled distinct values exist in the target"):
+            candidate.reasons[i] = updated
+            break
+    else:
+        candidate.reasons.append(updated)
+    candidate.reasons.append("values match only with surrounding whitespace trimmed: join on TRIM(...)")
+
+
+def _failed(candidate: Candidate, exc: Exception) -> None:
+    # The message can quote a key value, so a PII column leaves only the error's kind and code.
+    message = f"{error_kind(exc)}: [pii]" if _holds_pii(candidate) else str(exc).splitlines()[0][:160]
+    candidate.reasons.append(PROBE_FAILED + message)
+
+
+def _trim_retry(
+    candidate: Candidate,
+    run: Callable[[str], list[list[Any]]],
+    args: tuple[str, str, str, str],
+    limit: int,
+) -> None:
+    try:
+        again = run(containment_sql(*args, trim=True, limit=limit))
+    except Exception as exc:  # noqa: BLE001
+        logger.info(
+            "trimmed containment probe failed for %s.%s: %s",
+            candidate.source["table"]["name"], candidate.source["name"], error_kind(exc),
+        )
+        return
+    if again:
+        _apply_trimmed(candidate, again[0][0], again[0][1])
+
+
 def probe_containment(
     candidate: Candidate,
     run: Callable[[str], list[list[Any]]],
@@ -494,40 +590,63 @@ def probe_containment(
     When either side is text and some values miss, the probe is repeated with both sides trimmed:
     keys padded with spaces are the same keys, and a join on them only needs TRIM.
     """
-    s_tab, t_tab = candidate.source["table"], candidate.target["table"]
-    s_col, t_col = quote(candidate.source["name"]), quote(candidate.target["name"])
-    args = (qualify(s_tab), s_col, qualify(t_tab), t_col)
+    args = _probe_args(candidate, qualify, quote)
     try:
         rows = run(containment_sql(*args, limit=limit))
     except Exception as exc:  # noqa: BLE001
-        # The message can quote a key value, so a PII column leaves only the error's kind and code.
-        message = f"{error_kind(exc)}: [pii]" if _holds_pii(candidate) else str(exc).splitlines()[0][:160]
-        candidate.reasons.append(PROBE_FAILED + message)
+        _failed(candidate, exc)
         return
     if not rows:
         return
-    total, hits = rows[0][0] or 0, rows[0][1] or 0
-    trimmed = False
-    if total and hits < total and (is_text_type(candidate.source.get("data_type")) or is_text_type(candidate.target.get("data_type"))):
+    if _apply_containment(candidate, rows[0][0], rows[0][1]):
+        _trim_retry(candidate, run, args, limit)
+
+
+def probe_containments(
+    candidates: Sequence[Candidate],
+    run: Callable[[str], list[list[Any]]],
+    qualify: Callable[[dict[str, Any]], str],
+    quote: Callable[[str], str],
+    limit: int = 500,
+    batch: int | None = None,
+) -> None:
+    """Probe many candidates in a few statements, with the single probe as the fallback.
+
+    A batch that the database refuses is retried one candidate at a time, so a dialect that cannot
+    fold the subqueries answers exactly as :func:`probe_containment` does, failures included.
+    """
+    size = PROBE_BATCH if batch is None else max(1, batch)
+    pending = list(candidates)
+    trims: list[tuple[Candidate, tuple[str, str, str, str]]] = []
+    while pending:
+        chunk, pending = pending[:size], pending[size:]
+        probes = [_probe_args(candidate, qualify, quote) for candidate in chunk]
         try:
-            again = run(containment_sql(*args, trim=True, limit=limit))
-        except Exception as exc:  # noqa: BLE001
-            logger.info(
-                "trimmed containment probe failed for %s.%s: %s", s_tab["name"], candidate.source["name"], error_kind(exc)
-            )
-            again = []
-        if again and (again[0][1] or 0) > hits:
-            total, hits, trimmed = again[0][0] or 0, again[0][1] or 0, True
-    candidate.probe_size = int(total)
-    candidate.matched = int(hits)
-    if total:
-        candidate.containment = round(float(hits) / float(total), 4)
-        candidate.reasons.append(f"{hits}/{total} sampled distinct values exist in the target")
-        if trimmed:
-            candidate.trimmed = True
-            candidate.reasons.append("values match only with surrounding whitespace trimmed: join on TRIM(...)")
-    else:
-        candidate.reasons.append("source column has no non-null values to probe")
+            rows = run(containment_batch_sql(probes, limit=limit))
+        except Exception:  # noqa: BLE001
+            for candidate in chunk:
+                probe_containment(candidate, run=run, qualify=qualify, quote=quote, limit=limit)
+            continue
+        by_index = {int(row[0]): row for row in rows}
+        for i, candidate in enumerate(chunk):
+            row = by_index.get(i)
+            if row is None:
+                continue  # the same as a single probe that returned no rows
+            if _apply_containment(candidate, row[1], row[2]):
+                trims.append((candidate, probes[i]))
+    while trims:
+        chunk, trims = trims[:size], trims[size:]
+        try:
+            rows = run(containment_batch_sql([args for _, args in chunk], trim=True, limit=limit))
+        except Exception:  # noqa: BLE001
+            for candidate, args in chunk:
+                _trim_retry(candidate, run, args, limit)
+            continue
+        by_index = {int(row[0]): row for row in rows}
+        for i, (candidate, _args) in enumerate(chunk):
+            row = by_index.get(i)
+            if row is not None:
+                _apply_trimmed(candidate, row[1], row[2])
 
 
 def decide(candidate: Candidate) -> tuple[str, float] | None:

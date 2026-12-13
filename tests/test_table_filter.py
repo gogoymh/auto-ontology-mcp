@@ -217,13 +217,13 @@ def test_filtered_scan_probes_only_joins_touching_what_it_read(svc, monkeypatch)
     before = pairs()
     cities = next(t["id"] for t in svc.store.tables(svc.ds()["id"]) if t["name"] == "cities")
     probed = []
-    real = inference.probe_containment
+    real = inference.probe_containments
 
-    def spy(cand, **kw):
-        probed.append((cand.source["table_id"], cand.target["table_id"]))
-        return real(cand, **kw)
+    def spy(candidates, **kw):
+        probed.extend((cand.source["table_id"], cand.target["table_id"]) for cand in candidates)
+        return real(candidates, **kw)
 
-    monkeypatch.setattr(inference, "probe_containment", spy)
+    monkeypatch.setattr(inference, "probe_containments", spy)
     svc.scan_datasource(tables=["cities"])
     assert len(probed) == 3  # cities.state_id, customers.delivery_city_id, customers.billing_city_id
     assert all(cities in pair for pair in probed)

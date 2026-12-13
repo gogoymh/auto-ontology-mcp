@@ -1271,8 +1271,15 @@ class Scanner:
         counts = {"accepted": 0, "proposed": 0}
         with_probe = probe
         keys: list[dict[str, Any]] | None = None  # single-column keys, built for the first chance check
+
+        def key_of(cand: inference.Candidate) -> tuple[str, str]:
+            return (cand.source["id"], cand.target["id"])
+
+        # Everything the name rules kept is probed first, in batched statements; the decisions below
+        # then run in candidate order, so the outcome does not depend on how the probes were folded.
+        pending: list[inference.Candidate] = []
         for cand in candidates:
-            key = (cand.source["id"], cand.target["id"])
+            key = key_of(cand)
             if key in locked:
                 kept.add(key)
                 continue
@@ -1280,13 +1287,21 @@ class Scanner:
                 if key in existing:
                     kept.add(key)  # the evidence from the scan that read these tables stands
                 continue
+            pending.append(cand)
+        if with_probe and pending:
+            inference.probe_containments(
+                pending,
+                run=lambda sql: self._run(ds, sql),
+                qualify=self._qualify,
+                quote=quote_ident,
+            )
+        # Writes are collected and committed once: a transaction per inferred relationship meant a
+        # fresh SQLite connection (and its close) per row, which cost more than reading the values.
+        writes: list[tuple[dict[str, Any] | None, tuple[str, str], dict[str, Any]]] = []
+        drops: list[tuple[str, str]] = []
+        for cand in pending:
+            key = key_of(cand)
             if with_probe:
-                inference.probe_containment(
-                    cand,
-                    run=lambda sql: self._run(ds, sql),
-                    qualify=self._qualify,
-                    quote=quote_ident,
-                )
                 if cand.containment is not None and cand.containment < inference.MIN_CONTAINMENT:
                     if keys is None:
                         keys = inference.key_columns(tables, columns_by_table)
@@ -1315,12 +1330,14 @@ class Scanner:
                 evidence["trimmed"] = True
             if cand.chance is not None:
                 evidence["chance"] = cand.chance
-            with self.store.tx() as con:
-                row = existing.get(key)
-                values = {
-                    "origin": "inferred", "status": status, "confidence": confidence, "evidence": evidence,
-                    "role": cand.role, "updated_at": now(),
-                }
+            writes.append((existing.get(key), key, {
+                "origin": "inferred", "status": status, "confidence": confidence, "evidence": evidence,
+                "role": cand.role, "updated_at": now(),
+            }))
+            if status == "accepted" and cand.extension_of:
+                drops.append((key[0], f"key of an extension of {cand.extension_of}"))
+        with self.store.tx() as con:
+            for row, key, values in writes:
                 if row:
                     self.store.update("relationship", row["id"], values, con)
                 else:
@@ -1329,13 +1346,12 @@ class Scanner:
                         {"id": new_id("rel"), "datasource_id": ds["id"], "source_column_id": key[0], "target_column_id": key[1], "is_default": 1, **values},
                         con,
                     )
-            if status == "accepted" and cand.extension_of:
-                self.store.drop_key_attributes(key[0], f"key of an extension of {cand.extension_of}")
-        # Inferred rows no longer supported by evidence disappear (reviewed ones stay).
-        with self.store.tx() as con:
+            # Inferred rows no longer supported by evidence disappear (reviewed ones stay).
             for key, row in existing.items():
                 if row["origin"] == "inferred" and key not in kept and key not in locked:
                     con.execute("DELETE FROM relationship WHERE id = ?", (row["id"],))
+        for column_id, reason in drops:
+            self.store.drop_key_attributes(column_id, reason)
 
         self._refresh_cardinality_and_defaults(ds)
         junctions = self._refresh_junctions(ds, tables, columns_by_table)
