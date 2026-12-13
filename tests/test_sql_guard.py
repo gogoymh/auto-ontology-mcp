@@ -115,6 +115,20 @@ def test_ctes_subqueries_and_values_are_allowed():
     guard_sources(guard_readonly("SELECT * FROM (VALUES (1), (2)) AS v(x)", "postgres"), [])
 
 
+@pytest.mark.parametrize(
+    "dialect,sql,catalog",
+    [
+        ("tsql", "SELECT * FROM otherdb.dbo.orders", [("dbo", "orders")]),
+        ("duckdb", "SELECT * FROM cat.sch.tbl", [("sch", "tbl")]),
+    ],
+)
+def test_catalog_qualified_tables_are_refused(dialect, sql, catalog):
+    # The catalog part named another database (SQL Server) or an attached catalog
+    # (DuckDB), so matching schema and table names do not make it a cataloged source.
+    with pytest.raises(SqlGuardError, match="not in the catalog"):
+        guard_sources(guard_readonly(sql, dialect), catalog)
+
+
 def test_run_sql_refuses_uncataloged_sources(svc):
     with pytest.raises(OntologyError) as exc:
         svc.run_sql("SELECT name, sql FROM sqlite_master")
