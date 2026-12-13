@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -322,3 +323,93 @@ def test_pr_without_a_commit_fails(repos, tmp_path):
     bindir, _ = _fake_gh(tmp_path)
     r = _run_pr(work, bindir, "")
     assert r.returncode == 1 and "no mission commit" in r.stdout
+
+
+def test_pr_step_wrapper_runs_under_zsh(repos, tmp_path):
+    if not shutil.which("zsh"):
+        pytest.skip("zsh not installed")
+    _, work = repos
+    merge = _mission(
+        work,
+        {
+            "scripts/ontology_anything_pr.sh": PR.read_text(encoding="utf-8"),
+            "README.md": "# auto-ontology-mcp\nUpdated via zsh step.\n",
+        },
+        "[AOM-304] docs: verify zsh step wrapper",
+    )
+    bindir, log = _fake_gh(tmp_path)
+    cmd = (
+        'f=$(mktemp) && git show "${PRECONQUER_BOT_COMMIT}:scripts/ontology_anything_pr.sh" > "$f" '
+        '&& sh "$f"; r=$?; rm -f "$f"; exit $r'
+    )
+    env = _env(PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", PRECONQUER_BOT_COMMIT=merge)
+    r = subprocess.run(["zsh", "-c", cmd], cwd=work, env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "opened pull request https://github.com/o/r/pull/9" in r.stdout
+    assert "pr create --base main --head ontology-anything/" in log.read_text()
+
+
+def test_check_oa_workflow_catches_zsh_bad_substitution(tmp_path):
+    if not shutil.which("zsh"):
+        pytest.skip("zsh not installed")
+    workflows = tmp_path / "workflows"
+    workflows.mkdir()
+    bot_file = tmp_path / "ontology-anything.json"
+    bot_file.write_text(
+        json.dumps(
+            {
+                "name": "ontology-anything",
+                "watch": {
+                    "sources": ["probe"],
+                    "probe": (
+                        'f=$(mktemp) && git show preconquer-gogoymh:scripts/ontology_anything_probe.sh > "$f" '
+                        '2>/dev/null || { rm -f "$f"; exit 0; }; sh "$f"; r=$?; rm -f "$f"; exit $r'
+                    ),
+                    "probe_every": 86400,
+                    "action": "workflow",
+                    "workflow": 7,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    wf_path = workflows / "7.json"
+
+    def write_wf(step2_cmd: str) -> None:
+        wf_path.write_text(
+            json.dumps(
+                {
+                    "id": 7,
+                    "name": "ontology-anything 추적",
+                    "routine": {"kind": "none"},
+                    "steps": [
+                        {
+                            "kind": "bot",
+                            "bot": "ontology-anything",
+                            "wait": True,
+                            "prompt": "scripts/ontology_anything_state.json --mark-reviewed auto_ontology_mcp",
+                        },
+                        {"kind": "shell", "command": step2_cmd},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    checker = ROOT / "scripts" / "check_oa_workflow.py"
+    env = {**os.environ, "PQ_WORKFLOWS": str(workflows), "PQ_BOT": str(bot_file)}
+
+    write_wf(
+        'f=$(mktemp) && git show "$PRECONQUER_BOT_COMMIT:scripts/ontology_anything_pr.sh" > "$f" '
+        '&& sh "$f"; r=$?; rm -f "$f"; exit $r'
+    )
+    bad = subprocess.run([sys.executable, str(checker)], env=env, capture_output=True, text=True, timeout=60)
+    assert bad.returncode == 1
+    assert "bad substitution" in bad.stdout
+
+    write_wf(
+        'f=$(mktemp) && git show "${PRECONQUER_BOT_COMMIT}:scripts/ontology_anything_pr.sh" > "$f" '
+        '&& sh "$f"; r=$?; rm -f "$f"; exit $r'
+    )
+    good = subprocess.run([sys.executable, str(checker)], env=env, capture_output=True, text=True, timeout=60)
+    assert good.returncode == 0, good.stdout + good.stderr

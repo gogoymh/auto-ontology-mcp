@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,8 +49,12 @@ def git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **GIT_ENV}, check=True, capture_output=True)
 
 
-def run(cmd: str, cwd: Path, **env: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["sh", "-c", cmd], cwd=cwd, env={**os.environ, **GIT_ENV, **env},
+def shells() -> list[str]:
+    return [shell for shell in ("sh", "zsh") if shutil.which(shell)]
+
+
+def run(cmd: str, cwd: Path, shell: str = "sh", **env: str) -> subprocess.CompletedProcess:
+    return subprocess.run([shell, "-c", cmd], cwd=cwd, env={**os.environ, **GIT_ENV, **env},
                           capture_output=True, text=True, timeout=60)
 
 
@@ -103,18 +108,23 @@ def check() -> list[str]:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         bare, _ = stub_repo(root, None)
-        r = run(probe, bare)
-        assert r.returncode == 0, f"probe before the scripts land exits {r.returncode}: {r.stderr}"
         full, _ = stub_repo(root, "ontology_anything_probe.sh")
-        r = run(probe, full)
-        assert r.returncode == 3 and "stub ran in with" in r.stdout, \
-            f"probe does not run the branch's script and pass its status: {r.returncode} {r.stdout}{r.stderr}"
         pr_repo = root / "pr"
         pr_repo.mkdir()
         _, head = stub_repo(pr_repo, "ontology_anything_pr.sh")
-        r = run(pr["command"], pr_repo / "with", PRECONQUER_BOT_COMMIT=head)
-        assert r.returncode == 3 and "stub ran in with" in r.stdout, \
-            f"step 2 does not run the merged mission's script: {r.returncode} {r.stdout}{r.stderr}"
+        for shell in shells():
+            r = run(probe, bare, shell=shell)
+            assert r.returncode == 0, f"probe ({shell}) before the scripts land exits {r.returncode}: {r.stderr}"
+            r = run(probe, full, shell=shell)
+            assert r.returncode == 3 and "stub ran in with" in r.stdout, (
+                f"probe ({shell}) does not run the branch's script and pass its status: "
+                f"{r.returncode} {r.stdout}{r.stderr}"
+            )
+            r = run(pr["command"], pr_repo / "with", shell=shell, PRECONQUER_BOT_COMMIT=head)
+            assert r.returncode == 3 and "stub ran in with" in r.stdout, (
+                f"step 2 ({shell}) does not run the merged mission's script: "
+                f"{r.returncode} {r.stdout}{r.stderr}"
+            )
     return [f"workflow {wf['id']} {NAME!r}: bot @{BOT} reviews, waits for its merge, then opens the PR",
             f"bot @{BOT} probes every {int(watch['probe_every']) // 3600} h and runs workflow {wf['id']} on news"]
 
