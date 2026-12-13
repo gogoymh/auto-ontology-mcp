@@ -3,10 +3,12 @@
 
     python3 scripts/check_oa_workflow.py    # exit 0 when it is registered as below, 1 with the reason
 
-- Workflow "ontology-anything 추적": step 1 hands the review to @ontology-anything and waits for its
-  mission to merge; step 2 runs scripts/ontology_anything_pr.sh from that merge to open the pull request.
-- Bot @ontology-anything runs scripts/ontology_anything_probe.sh (read from preconquer-gogoymh) once a
-  day and starts that workflow only when the probe finds a change to follow.
+- Workflow "ontology-anything 추적": step 1 hands the review to @scout (or @ontology-anything) and
+  waits for its mission to merge; step 2 runs scripts/ontology_anything_pr.sh from that merge to open
+  the pull request.
+- Workflow trigger (or legacy @ontology-anything bot watch) runs scripts/ontology_anything_probe.sh
+  (read from preconquer-gogoymh) once a day and starts that workflow only when the probe finds a
+  change to follow.
 Both commands are also run against throwaway repositories to show they execute the branch's script,
 pass its status on, and stay quiet before the scripts reach that branch.
 
@@ -25,6 +27,7 @@ from pathlib import Path
 
 NAME = "ontology-anything 추적"
 BOT = "ontology-anything"
+BOTS = ("scout", "ontology-anything")
 HOME = Path(os.environ.get("PRECONQUER_HOME") or Path.home() / ".preconquer")
 PROJECT = "auto-ontology-mcp-6805a3ce"
 WORKFLOWS = Path(os.environ.get("PQ_WORKFLOWS") or HOME / "workflows" / PROJECT)
@@ -84,8 +87,9 @@ def check() -> list[str]:
     steps = wf.get("steps", [])
     assert len(steps) == 2, f"workflow {wf['id']} has {len(steps)} steps, expected 2"
     review, pr = steps
-    assert review.get("kind") == "bot" and review.get("bot") == BOT, f"step 1 is {review.get('kind')} " \
-        f"{review.get('bot')!r}, expected bot {BOT!r}"
+    step_bot = review.get("bot")
+    assert review.get("kind") == "bot" and step_bot in BOTS, f"step 1 is {review.get('kind')} " \
+        f"{step_bot!r}, expected bot in {BOTS!r}"
     assert review.get("wait") is True, "step 1 must wait for the mission to merge before the PR step"
     for needle in ("scripts/ontology_anything_state.json", "--mark-reviewed", "auto_ontology_mcp"):
         assert needle in review.get("prompt", ""), f"step 1 prompt lacks {needle!r}"
@@ -93,15 +97,22 @@ def check() -> list[str]:
     for needle in ("scripts/ontology_anything_pr.sh", "PRECONQUER_BOT_COMMIT"):
         assert needle in pr.get("command", ""), f"step 2 command lacks {needle!r}"
 
-    assert BOT_FILE.exists(), f"no bot file {BOT_FILE}"
-    bot = json.loads(BOT_FILE.read_text(encoding="utf-8"))
-    watch = bot.get("watch", {})
-    assert "probe" in watch.get("sources", []), "bot does not watch its probe"
-    assert watch.get("action") == "workflow" and watch.get("workflow") == wf["id"], \
-        f"bot runs {watch.get('action')} {watch.get('workflow')}, expected workflow {wf['id']}"
-    assert 0 < int(watch.get("probe_every", 300)) <= DAY, "bot must look at least once a day"
+    trigger = wf.get("trigger")
+    if isinstance(trigger, dict) and trigger:
+        watch = trigger
+        source_desc = f"workflow {wf['id']} trigger"
+    else:
+        assert BOT_FILE.exists(), f"no bot file {BOT_FILE}"
+        bot = json.loads(BOT_FILE.read_text(encoding="utf-8"))
+        watch = bot.get("watch", {})
+        assert watch.get("action") == "workflow" and watch.get("workflow") == wf["id"], \
+            f"bot runs {watch.get('action')} {watch.get('workflow')}, expected workflow {wf['id']}"
+        source_desc = f"bot @{BOT}"
+    assert "probe" in watch.get("sources", []), f"{source_desc} does not watch its probe"
+    probe_every = int(watch.get("probe_every", 300))
+    assert 0 < probe_every <= DAY, f"{source_desc} must look at least once a day"
     probe = watch.get("probe", "")
-    assert "scripts/ontology_anything_probe.sh" in probe, "bot probe does not run ontology_anything_probe.sh"
+    assert "scripts/ontology_anything_probe.sh" in probe, f"{source_desc} probe does not run ontology_anything_probe.sh"
     assert wf.get("routine", {}).get("kind") in (None, "none"), \
         "the workflow keeps its own routine too, so a quiet day would still start a mission"
 
@@ -125,8 +136,8 @@ def check() -> list[str]:
                 f"step 2 ({shell}) does not run the merged mission's script: "
                 f"{r.returncode} {r.stdout}{r.stderr}"
             )
-    return [f"workflow {wf['id']} {NAME!r}: bot @{BOT} reviews, waits for its merge, then opens the PR",
-            f"bot @{BOT} probes every {int(watch['probe_every']) // 3600} h and runs workflow {wf['id']} on news"]
+    return [f"workflow {wf['id']} {NAME!r}: bot @{step_bot} reviews, waits for its merge, then opens the PR",
+            f"{source_desc} probes every {probe_every // 3600} h and runs workflow {wf['id']} on news"]
 
 
 def main() -> int:

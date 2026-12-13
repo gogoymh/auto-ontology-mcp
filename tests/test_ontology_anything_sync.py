@@ -20,6 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "scripts" / "ontology_anything_state.json"
 PROBE = ROOT / "scripts" / "ontology_anything_probe.sh"
 PR = ROOT / "scripts" / "ontology_anything_pr.sh"
+MOL_STATE = ROOT / "scripts" / "meta_ontology_lean_state.json"
+MOL_PROBE = ROOT / "scripts" / "meta_ontology_lean_probe.sh"
+MOL_PR = ROOT / "scripts" / "meta_ontology_lean_pr.sh"
 
 _spec = importlib.util.spec_from_file_location("upstream_scout_oa", ROOT / "scripts" / "upstream_scout.py")
 scout = importlib.util.module_from_spec(_spec)
@@ -413,3 +416,92 @@ def test_check_oa_workflow_catches_zsh_bad_substitution(tmp_path):
     )
     good = subprocess.run([sys.executable, str(checker)], env=env, capture_output=True, text=True, timeout=60)
     assert good.returncode == 0, good.stdout + good.stderr
+
+
+def test_check_oa_workflow_accepts_workflow_trigger_and_scout_bot(tmp_path):
+    workflows = tmp_path / "workflows"
+    workflows.mkdir()
+    (workflows / "7.json").write_text(
+        json.dumps(
+            {
+                "id": 7,
+                "name": "ontology-anything 추적",
+                "routine": {"kind": "none"},
+                "trigger": {
+                    "sources": ["probe"],
+                    "probe": (
+                        'f=$(mktemp) && git show preconquer-gogoymh:scripts/ontology_anything_probe.sh > "$f" '
+                        '2>/dev/null || { rm -f "$f"; exit 0; }; sh "$f"; r=$?; rm -f "$f"; exit $r'
+                    ),
+                    "probe_every": 86400,
+                },
+                "steps": [
+                    {
+                        "kind": "bot",
+                        "bot": "scout",
+                        "wait": True,
+                        "prompt": "scripts/ontology_anything_state.json --mark-reviewed auto_ontology_mcp",
+                    },
+                    {
+                        "kind": "shell",
+                        "command": (
+                            'f=$(mktemp) && git show "${PRECONQUER_BOT_COMMIT}:scripts/ontology_anything_pr.sh" > "$f" '
+                            '&& sh "$f"; r=$?; rm -f "$f"; exit $r'
+                        ),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    checker = ROOT / "scripts" / "check_oa_workflow.py"
+    env = {**os.environ, "PQ_WORKFLOWS": str(workflows), "PQ_BOT": str(tmp_path / "missing-bot.json")}
+    r = subprocess.run([sys.executable, str(checker)], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "bot @scout" in r.stdout and "workflow 7 trigger" in r.stdout
+
+
+def test_meta_ontology_lean_state_and_scripts():
+    assert MOL_STATE.exists()
+    state = json.loads(MOL_STATE.read_text(encoding="utf-8"))
+    assert state["remote"] == "https://github.com/gogoymh/meta-ontology-lean"
+    assert len(state["reviewed"]) == 40 and int(state["reviewed"], 16) >= 0
+    assert state["ported"] == {}
+    for expected in (
+        "MetaOntology/Engine/Export.lean",
+        "contracts/auto-ontology-mcp/",
+        "contracts/README.md",
+        "scripts/trilogy_store.py",
+        "scripts/trilogy.sh",
+        "scripts/contracts.sh",
+        "docs/trilogy/",
+        "skills/meta-ontology/",
+        "Main.lean",
+        "README.md",
+    ):
+        assert expected in state["related"], expected
+    for local in {f for files in state["related"].values() for f in files}:
+        assert (ROOT / local).exists() or (ROOT / "src" / "auto_ontology_mcp" / local).exists(), local
+    for path in state["matches"]:
+        assert path in state["related"], path
+    assert {"ported", "related", "other"} <= set(state["labels"])
+
+    for script in (MOL_PROBE, MOL_PR):
+        assert script.exists(), script
+        assert os.access(script, os.X_OK), f"{script} is not executable"
+        for shell in ("sh", "zsh"):
+            if not shutil.which(shell):
+                continue
+            r = subprocess.run([shell, "-n", str(script)], capture_output=True, text=True, timeout=30)
+            assert r.returncode == 0, f"{shell} -n {script}: {r.stderr}"
+
+    probe_text = MOL_PROBE.read_text(encoding="utf-8")
+    assert "MOL_STATE_REF" in probe_text
+    assert "scripts/meta_ontology_lean_state.json" in probe_text
+    assert "--up-to-date --relevant" in probe_text
+
+    pr_text = MOL_PR.read_text(encoding="utf-8")
+    assert "MOL_PR_BASE" in pr_text and "MOL_PR_REMOTE" in pr_text
+    assert "scripts/meta_ontology_lean_state.json" in pr_text
+    assert "https://github.com/gogoymh/meta-ontology-lean" in pr_text
+    assert 'branch="meta-ontology-lean/$tag"' in pr_text

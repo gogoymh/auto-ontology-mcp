@@ -172,6 +172,8 @@ class Staging:
         tables = k.fact_tables(ds)
         with k._write() as con:
             for table, status_col in tables.items():
+                if table == "term_relations":
+                    continue  # mirrors ontology.db's term_relation, already counted above
                 try:
                     n += con.execute(f"SELECT COUNT(*) FROM {q(table)} WHERE {q(status_col)} = 'disputed'").fetchone()[0]
                 except sqlite3.OperationalError:

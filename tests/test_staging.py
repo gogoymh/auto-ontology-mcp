@@ -196,3 +196,24 @@ async def test_tools_run_the_whole_loop(settings):
         assert (await client.call_tool("stage_changes", {"action": "status"})).structured_content["open"] is False
         with pytest.raises(ToolError, match="No staging is open"):
             await client.call_tool("stage_changes", {"action": "verify"})
+
+
+def test_disputed_term_relation_not_double_counted(settings):
+    """Adding 1 disputed term_relation must increase disputed count by 1, not 2."""
+    svc = OntologyService(settings)
+    svc.knowledge.define_entity("Company", [{"name": "name"}], table="companies", keys=["name"])
+    assert svc.staging.disputed() == 0
+
+    svc.staging.begin("add one disputed relation")
+    svc.knowledge.save_concept(
+        "Revenue",
+        "Gross income.",
+        relations=[{"relation": "same_as", "target": "Sales", "status": "disputed"}],
+    )
+
+    report = svc.staging.verify(max_disputed_increase=1)
+    assert report["disputed"]["at_begin"] == 0
+    assert report["disputed"]["now"] == 1
+    assert report["disputed"]["rise"] == 1
+    assert report["passed"] is True
+    svc.staging.rollback()
