@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 456" width="1200" height="456" role="img" aria-labelledby="title desc">
 <title id="title">The Ontology Trilogy</title>
-<desc id="desc">Three projects in one loop. I Ontology Anything extracts an ontology from any file. II Meta Ontology Lean checks the mappings between ontologies with Lean. III auto-ontology-mcp keeps them in a store an AI assistant queries. property_graph goes from I to II, checked mappings from II to III, records, concepts and passages from I to III, and schemas and known keys flow back from III to I. This is chapter III, auto-ontology-mcp.</desc>
+<desc id="desc">Three projects in one loop. I Ontology Anything extracts an ontology from any file. II Meta Ontology Lean checks the mappings between ontologies with Lean. III Auto Ontology MCP keeps them in a store an AI assistant queries. property_graph goes from I to II, checked mappings from II to III, records, concepts and passages from I to III, and schemas and known keys flow back from III to I. This is chapter III, Auto Ontology MCP.</desc>
 <rect x="0.5" y="0.5" width="1199" height="455" rx="20" fill="#FFFFFF" stroke="#D0D7DE" stroke-width="1"/>
 <circle cx="46" cy="51" r="5" fill="#C2410C"/>
 <circle cx="60" cy="51" r="5" fill="#6D28D9"/>
@@ -58,7 +58,7 @@
 <path d="M1086,170 A14,5 0 0 0 1114,170" fill="none" stroke="#0F766E" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
 <rect x="1108" y="174" width="20" height="14" rx="4" fill="#0F766E"/>
 <path d="M1112,188 L1112,193 L1117,188" fill="#0F766E" stroke="#0F766E" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="840" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="25" fill="#1F2328" font-weight="700">auto-ontology-mcp</text>
+<text x="840" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="25" fill="#1F2328" font-weight="700">Auto Ontology MCP</text>
 <text x="840" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16.5" fill="#59636E">Your AI assistant queries it</text>
 <text x="840" y="281" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16.5" fill="#59636E">with checked SQL and search.</text>
 <rect x="993.432" y="298" width="138.568" height="22" rx="11" fill="#0F766E"/>

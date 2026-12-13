@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 548" width="1200" height="548" role="img" aria-labelledby="title desc">
-<title id="title">auto-ontology-mcp: How your assistant asks and remembers</title>
-<desc id="desc">How auto-ontology-mcp works: you share receipts, papers, notes and screenshots, plus auto_ontology_mcp output from Ontology Anything and checked mappings from Meta Ontology Lean. The model in your MCP client (Claude Code, Codex, Cursor, VS Code, OpenClaw, Hermes, the Claude and ChatGPT apps) does every language step. The server scans, infers keys, checks answerability, validates SQL and runs it read-only, and keeps ontology.db, knowledge.sqlite with full-text search and an Obsidian vault on your machine. Connected databases are only read.</desc>
+<title id="title">Auto Ontology MCP: How your assistant asks and remembers</title>
+<desc id="desc">How Auto Ontology MCP works: you share receipts, papers, notes and screenshots, plus auto_ontology_mcp output from Ontology Anything and checked mappings from Meta Ontology Lean. The model in your MCP client (Claude Code, Codex, Cursor, VS Code, OpenClaw, Hermes, the Claude and ChatGPT apps) does every language step. The server scans, infers keys, checks answerability, validates SQL and runs it read-only, and keeps ontology.db, knowledge.sqlite with full-text search and an Obsidian vault on your machine. Connected databases are only read.</desc>
 <rect x="0.5" y="0.5" width="1199" height="547" rx="20" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
 <circle cx="44" cy="51" r="11" fill="#2DD4BF"/>
 <text x="44" y="54.6" font-family="Georgia, 'Times New Roman', serif" font-size="8.5" fill="#0D1117" font-weight="700" text-anchor="middle">III</text>
-<text x="64" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#2DD4BF" font-weight="700" letter-spacing="2">SERVE · AUTO-ONTOLOGY-MCP</text>
+<text x="64" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#2DD4BF" font-weight="700" letter-spacing="2">SERVE · AUTO ONTOLOGY MCP</text>
 <text x="1170" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#9198A1" font-weight="700" text-anchor="end" letter-spacing="2.2">THE ONTOLOGY TRILOGY</text>
 <text x="32" y="98" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="30" fill="#F0F6FC" font-weight="700">How your assistant asks and remembers</text>
 <rect x="30" y="128" width="252" height="320" rx="16" fill="#151B23" stroke="#3D444D" stroke-width="1.5"/>
@@ -44,7 +44,7 @@
 <path d="M584,288 L594.5,281 L594.5,295 Z" fill="#656C76"/>
 <rect x="622" y="128" width="252" height="320" rx="16" fill="#151B23" stroke="#3D444D" stroke-width="1.5"/>
 <text x="640" y="160" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#2DD4BF" font-weight="700" letter-spacing="2.2">SERVER</text>
-<text x="640" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="19" fill="#F0F6FC" font-weight="700">auto-ontology-mcp</text>
+<text x="640" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="19" fill="#F0F6FC" font-weight="700">Auto Ontology MCP</text>
 <rect x="636" y="204" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
 <text x="650" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="15" fill="#F0F6FC">scan · profile · keys</text>
 <rect x="636" y="244" width="224" height="32" rx="8" fill="#0D1117" stroke="#3D444D" stroke-width="1"/>
