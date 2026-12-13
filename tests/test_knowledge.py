@@ -376,3 +376,181 @@ def test_export_wiki_disambiguates_colliding_page_names_and_links(settings, tmp_
     assert "- [[A- B (2)]], p. 4" in source_page
     assert "- [[A- B]]," not in source_page
 
+
+@pytest.mark.asyncio
+async def test_ontology_anything_readme_example_ingests_via_mcp_tools(settings):
+    """The auto_ontology_mcp JSON example in Ontology Anything's README loads cleanly into the MCP tools."""
+    payload = {
+        "meta": {"contract": "auto-ontology-mcp", "contract_version": "1.2"},
+        "source": {
+            "title": "Architecture Review Note",
+            "kind": "text",
+            "author": "Alex Chen",
+        },
+        "entities": [
+            {
+                "name": "Person",
+                "table": "persons",
+                "description": "Team member or stakeholder mentioned in the source",
+                "keys": ["name"],
+                "columns": [
+                    {"name": "name", "type": "text", "display_name": "Name", "required": True},
+                    {"name": "role", "type": "text", "display_name": "Role", "required": False},
+                ],
+            }
+        ],
+        "records": [
+            {
+                "entity": "Person",
+                "on_conflict": "update",
+                "create_missing_refs": True,
+                "records": [
+                    {
+                        "name": "Alex Chen",
+                        "role": "CTO",
+                        "_locator": "chars 0-165",
+                        "_evidence": "Alex Chen (CTO) architected the Rust-based Ontology Engine v1.",
+                    }
+                ],
+            }
+        ],
+        "concepts": [
+            {
+                "name": "Alex Chen",
+                "description": "Alex Chen (Person)",
+                "locator": "chars 0-165",
+                "evidence": "Alex Chen (CTO) architected the Rust-based Ontology Engine v1.",
+                "relations": [
+                    {
+                        "relation": "designs",
+                        "target": "Ontology Engine",
+                        "description": "designs -> Ontology Engine",
+                    }
+                ],
+            }
+        ],
+        "passages": [],
+        "glossary": [],
+        "held": [],
+    }
+    svc = OntologyService(settings)
+    mcp = build_server(settings, svc)
+    async with Client(mcp) as client:
+        for ent in payload["entities"]:
+            await client.call_tool("define_entity", ent)
+        for batch in payload["records"]:
+            await client.call_tool("add_records", {**batch, "source": payload["source"]})
+        for concept in payload["concepts"]:
+            await client.call_tool("save_concept", {**concept, "source": payload["source"]})
+        if payload["passages"]:
+            await client.call_tool("save_passages", {"passages": payload["passages"], "source": payload["source"]})
+        if payload["glossary"]:
+            await client.call_tool("save_glossary", {"entries": payload["glossary"], "datasource": "knowledge"})
+
+    rows = svc.run_sql("SELECT name, role, _source_locator, _evidence FROM persons", datasource="knowledge")["rows"]
+    assert rows == [[
+        "Alex Chen",
+        "CTO",
+        "chars 0-165",
+        "Alex Chen (CTO) architected the Rust-based Ontology Engine v1.",
+    ]]
+    alex = svc.get_term("Alex Chen", datasource="knowledge")
+    assert any(r["relation"] == "designs" and r["term"] == "Ontology Engine" for r in alex["relations"])
+
+
+@pytest.mark.asyncio
+async def test_ontology_anything_temporal_unit_and_disjoint_fields(settings):
+    """Accept Ontology Anything's temporal valid_from/valid_until (YYYY, YYYY-MM, YYYY-MM-DD),
+    extra relation properties, column units, and disjoint_with type relations."""
+    source = {"title": "Leadership memo", "kind": "note"}
+    svc = OntologyService(settings)
+    mcp = build_server(settings, svc)
+    async with Client(mcp) as client:
+        await client.call_tool(
+            "define_entity",
+            {
+                "name": "Person",
+                "table": "persons",
+                "keys": ["name"],
+                "columns": [
+                    {"name": "name", "type": "text", "required": True},
+                    {"name": "salary", "type": "number", "unit": "USD"},
+                ],
+            },
+        )
+        await client.call_tool(
+            "define_entity",
+            {
+                "name": "Company",
+                "table": "companies",
+                "keys": ["name"],
+                "columns": [{"name": "name", "type": "text", "required": True}],
+            },
+        )
+        await client.call_tool(
+            "add_records",
+            {
+                "entity": "Person",
+                "source": source,
+                "records": [
+                    {"name": "Alice Park", "salary": 250000, "_valid_from": "2020", "_valid_until": "2024-6"},
+                ],
+            },
+        )
+        await client.call_tool(
+            "save_concept",
+            {
+                "name": "Person",
+                "description": "Person entity",
+                "relations": [
+                    {"relation": "disjoint_with", "target": "Company", "description": "No Person is also a Company"}
+                ],
+                "source": source,
+            },
+        )
+        await client.call_tool(
+            "save_concept",
+            {
+                "name": "Alice Park",
+                "description": "Alice Park (Person)",
+                "relations": [
+                    {
+                        "relation": "ceo_of",
+                        "target": "Acme Corp",
+                        "evidence": "Alice Park led Acme Corp from 2020 to 2024-12-31.",
+                        "valid_from": 2020,
+                        "valid_until": "2024-12-31",
+                        "properties": {"valid_from": "2020", "valid_until": "2024-12-31"},
+                    },
+                    {
+                        "relation": "advisor_to",
+                        "target": "Beta Labs",
+                        "valid_from": "2025-3",
+                    },
+                ],
+                "source": source,
+            },
+        )
+
+    person_term = svc.get_term("Person", datasource="knowledge")
+    assert any(r["relation"] == "disjoint_with" and r["term"] == "Company" for r in person_term["relations"])
+    salary_col = next(c for c in person_term["knowledge"]["columns"] if c["name"] == "salary")
+    assert salary_col["unit"] == "USD"
+
+    rows = svc.run_sql("SELECT name, _valid_from, _valid_until FROM persons", datasource="knowledge")["rows"]
+    assert rows == [["Alice Park", "2020", "2024-06"]]
+
+    alice = svc.get_term("Alice Park", datasource="knowledge")
+    by_rel = {r["relation"]: r for r in alice["relations"]}
+    assert by_rel["ceo_of"]["valid_from"] == "2020"
+    assert by_rel["ceo_of"]["valid_until"] == "2024-12-31"
+    assert by_rel["advisor_to"]["valid_from"] == "2025-03"
+
+    for bad in ("2020-13", "2020-00", True, "not-a-date"):
+        with pytest.raises(KnowledgeError):
+            svc.knowledge.save_concept(
+                "Alice Park",
+                relations=[{"relation": "ceo_of", "target": "Acme Corp", "valid_from": bad}],
+            )
+
+

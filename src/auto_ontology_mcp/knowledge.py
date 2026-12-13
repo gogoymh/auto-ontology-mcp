@@ -368,11 +368,21 @@ def _authority_score(authority: str | None) -> float | None:
 def _coerce_temporal(value: Any, field: str) -> str | None:
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
+    if isinstance(value, bool):
+        raise KnowledgeError(f"{field}: expected an ISO year, date or datetime, got a boolean")
     if isinstance(value, datetime):
         return value.isoformat(timespec="seconds")
     if isinstance(value, date):
         return value.isoformat()
     text = normalize_digits(str(value).strip())
+    if re.match(r"^\d{4}$", text):
+        return text
+    m_ym = re.match(r"^(\d{4})[-/.](\d{1,2})$", text)
+    if m_ym:
+        month = int(m_ym[2])
+        if not 1 <= month <= 12:
+            raise KnowledgeError(f"{field}: {text!r} is not a valid year-month")
+        return f"{m_ym[1]}-{month:02d}"
     if re.match(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$", text):
         return coerce(text, "date")
     try:
