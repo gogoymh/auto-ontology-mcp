@@ -39,6 +39,7 @@ def test_guard_rejects_writes(sql):
         "WITH x AS (SELECT * FROM orders) SELECT COUNT(*) FROM x",
         "SELECT 1 UNION ALL SELECT 2",
         "SELECT 1; /* done */",
+        "SELECT \"upper\"('x')",
     ],
 )
 def test_guard_accepts_reads(sql):
@@ -57,6 +58,10 @@ def test_guard_accepts_reads(sql):
         ("postgres", "EXPLAIN ANALYZE DELETE FROM orders"),
         ("sqlite", "SELECT zeroblob(5000000000) FROM orders"),
         ("sqlite", "SELECT randomblob(2000000000) FROM orders"),
+        ("postgres", "SELECT \"pg_read_file\"('/etc/passwd')"),
+        ("postgres", "SELECT pg_catalog.\"pg_read_file\"('/etc/passwd')"),
+        ("mysql", "SELECT `load_file`('/etc/passwd')"),
+        ("sqlite", "SELECT \"readfile\"('/etc/passwd') FROM orders"),
     ],
 )
 def test_guard_rejects_dangerous_functions(dialect, sql):

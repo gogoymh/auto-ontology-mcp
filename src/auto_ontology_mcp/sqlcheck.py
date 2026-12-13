@@ -129,7 +129,7 @@ _FORBIDDEN_EXACT = frozenset({"query", "query_table", "glob", "sniff_csv", "copy
 
 
 def _forbidden_function(name: str) -> bool:
-    n = name.lower().rsplit(".", 1)[-1]
+    n = name.lower().rsplit(".", 1)[-1].strip('"`[]')
     return (
         n in _FORBIDDEN_FUNCTIONS
         or n in _FORBIDDEN_EXACT
