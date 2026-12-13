@@ -81,6 +81,35 @@ class EntityColumn(BaseModel):
     enum_values: list[str] | None = Field(
         default=None, description="Allowed values as the source lists them, e.g. ['Rust', 'Go']; kept in the schema and exported, not enforced on records."
     )
+    subclass_of: str | list[str] | None = Field(default=None, description="Parent property (rdfs:subPropertyOf) of this column or relation, kept and exported.")
+    disjoint_with: str | list[str] | None = Field(default=None, description="Properties this column or relation can never share a value with, kept and exported.")
+    cardinality: dict[str, int | None] | None = Field(default=None, description="How many values one record may hold, {'min': 0, 'max': 1}; max null means unbounded. Kept and exported.")
+    enum: list[str | int | float] | None = Field(default=None, description="Closed list of allowed values from the source ontology; kept and exported, not enforced.")
+    key: bool | None = Field(default=None, description="True when this column identifies a record in the source ontology; kept and exported.")
+    unit: str | None = Field(default=None, description="Unit of measure of the values, e.g. 'kg', 'KRW', 'ms'; kept and exported.")
+    constraints: list[Any] | dict[str, Any] | str | None = Field(default=None, description="Further rules as the source states them (text or objects such as {'pattern': '^[A-Z]{3}$'}); kept and exported as given.")
+    iri: str | None = Field(default=None, description="Global identifier (IRI) of this property, e.g. 'https://schema.org/birthDate'.")
+    same_as: str | list[str] | None = Field(default=None, description="IRIs or names of equivalent properties in other vocabularies (owl:equivalentProperty).")
+
+
+class OntologyRules(BaseModel):
+    """Constraints a source ontology declares on a type; stored as given and exported by export_ontology."""
+
+    subclass_of: str | list[str] | None = Field(default=None, description="Parent type name(s) (rdfs:subClassOf), e.g. 'Person'.")
+    disjoint_with: str | list[str] | None = Field(default=None, description="Types no instance of this one can also be (owl:disjointWith).")
+    cardinality: dict[str, int | None] | None = Field(default=None, description="How many instances or values are allowed, {'min': 0, 'max': null}.")
+    enum: list[str | int | float] | None = Field(default=None, description="Closed list of the allowed instances or values of this type.")
+    key: bool | str | list[str] | None = Field(default=None, description="Identifying property name(s) of this type in the source ontology.")
+    unit: str | None = Field(default=None, description="Unit of measure this type is expressed in, e.g. 'USD'.")
+    constraints: list[Any] | dict[str, Any] | str | None = Field(default=None, description="Further rules as the source states them (text or objects), kept and exported as given.")
+    iri: str | None = Field(default=None, description="Global identifier (IRI) of this type, e.g. 'https://schema.org/Person'.")
+    same_as: str | list[str] | None = Field(default=None, description="IRIs or names of equivalent types in other vocabularies (owl:equivalentClass).")
+
+
+OntologyArg = Annotated[
+    OntologyRules | None,
+    Field(description="Ontology constraints of this type (subclass_of, disjoint_with, cardinality, enum, key, unit, constraints, iri, same_as); an empty value removes one."),
+]
 
 
 class SourceInput(BaseModel):
@@ -194,6 +223,7 @@ TOOL_GROUPS: dict[str, str] = {
         "knowledge",
     ),
     **dict.fromkeys(["export_ontology", "import_ontology"], "share"),
+    **dict.fromkeys(["save_golden_query", "stage_changes"], "model"),
 }
 
 
@@ -386,9 +416,11 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         synonyms: Annotated[list[str] | None, Field(description="Alternate names or translations for this entity.")] = None,
         delete: Annotated[bool, Field(description="Set true to drop the entity (fails while rows exist unless force=true).")] = False,
         force: Annotated[bool, Field(description="Set true with delete=true to permanently delete the entity and all of its records.")] = False,
+        ontology: OntologyArg = None,
     ) -> dict[str, Any]:
         cols = [c.model_dump() for c in columns] if columns else None
-        return svc.knowledge.define_entity(name, cols, description, table, keys, synonyms, delete, force)
+        rules = ontology.model_dump(exclude_unset=True) if ontology else None
+        return svc.knowledge.define_entity(name, cols, description, table, keys, synonyms, delete, force, rules)
 
     @tool(WRITE, title="Insert or upsert knowledge records")
     def add_records(
@@ -468,12 +500,14 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         evidence: Annotated[str | None, Field(description="Supporting quote from the source.")] = None,
         status: Annotated[Literal["draft", "certified", "deprecated"] | None, Field(description="Set 'certified' only when the user explicitly confirms.")] = None,
         datasource: Annotated[str | None, Field(description="Target datasource; defaults to 'knowledge', or pass a database datasource to document its Terms.")] = None,
+        ontology: OntologyArg = None,
     ) -> dict[str, Any]:
         """Create or update a concept Term with a one-sentence definition, markdown wiki body, typed relations, and source provenance. Use for ideas, frameworks, or documenting existing entity Terms; use define_entity and add_records for countable facts, save_passages for document excerpts, and update_term(delete=true) to delete a Term. body replaces existing prose while append_body adds to it; missing relation targets are created as empty stub concepts. Editing a certified concept resets its status to draft. Values that code in the text compares with PII columns are stored as ? and listed in pii_masked."""
         src = source.model_dump(exclude_none=True) if isinstance(source, SourceInput) else source
         rels = [r.model_dump() for r in relations] if relations else None
         removes = [r.model_dump() for r in remove_relations] if remove_relations else None
-        return svc.knowledge.save_concept(name, description, body, append_body, synonyms, rels, removes, src, locator, evidence, status, datasource)
+        rules = ontology.model_dump(exclude_unset=True) if ontology else None
+        return svc.knowledge.save_concept(name, description, body, append_body, synonyms, rels, removes, src, locator, evidence, status, datasource, rules)
 
     @tool(WRITE_DESTRUCTIVE, title="Save or replace source passages")
     def save_passages(
@@ -670,6 +704,47 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
     ) -> dict[str, Any]:
         """Import a YAML or JSON semantic layer document produced by export_ontology into an already scanned datasource, matching tables and columns by name. Prerequisite: register and scan the target datasource first with add_datasource or scan_datasource; use save_table_terms or update_term for incremental single-table edits. Upserts same-named items and replaces each imported table's Terms as in save_table_terms; items with missing tables, columns, or invalid SQL are skipped and listed (partial apply). Recreates missing knowledge entities empty without importing record rows."""
         return svc.import_ontology(document, datasource)
+
+    # ------------------------------------------------- staging and rollback
+    @tool(WRITE_DESTRUCTIVE, title="Save or delete a golden regression query")
+    def save_golden_query(
+        name: Annotated[str, Field(description="Short unique label of the regression question, e.g. 'active customers'.")],
+        sql: Annotated[str | None, Field(description="Read-only SELECT whose result must keep holding after every staged change.")] = None,
+        expect_rows: Annotated[int | None, Field(ge=0, description="Exact number of rows the query must return.")] = None,
+        min_rows: Annotated[int | None, Field(ge=0, description="Fewest rows the query may return, e.g. 1 for 'must not come back empty'.")] = None,
+        max_rows: Annotated[int | None, Field(ge=0, description="Most rows the query may return, e.g. to catch a join that fans out.")] = None,
+        datasource: DatasourceArg = None,
+        delete: Annotated[bool, Field(description="Set true to permanently remove the golden query with this name.")] = False,
+    ) -> dict[str, Any]:
+        """Save, update or delete a golden query: a representative read-only SQL question with its expected row count that stage_changes runs on every verify. Register a few before letting an AI write mappings, records or schema on its own; use save_example_query for confirmed answers that guide get_query_context instead. The SQL is checked to be read-only when saved; the same name updates in place."""
+        return svc.staging.save_golden_query(name, sql, expect_rows, min_rows, max_rows, datasource, delete)
+
+    @tool(WRITE_DESTRUCTIVE, title="Stage, verify, commit or roll back changes")
+    def stage_changes(
+        action: Annotated[
+            Literal["begin", "verify", "commit", "rollback", "finish", "status"],
+            Field(description="begin (snapshot the stores), verify (run golden queries and the disputed check), commit, rollback, "
+                  "finish (verify, then commit on pass or roll back on failure), or status."),
+        ],
+        label: Annotated[str | None, Field(description="With begin: what the staged batch of changes is, e.g. 'import minutes.pdf'.")] = None,
+        max_disputed_increase: Annotated[
+            int | None, Field(ge=0, description="With verify or finish: how many new disputed facts are tolerated (default: 5 or half the count at begin, whichever is larger).")
+        ] = None,
+        force: Annotated[bool, Field(description="With commit: keep the changes without a passing verify.")] = False,
+    ) -> dict[str, Any]:
+        """Run autonomous writes as a transaction: begin snapshots the ontology and knowledge stores, then write with define_entity, add_records or save_table_terms; verify runs every save_golden_query check for SQL errors and row-count violations and flags a surge of disputed facts; commit keeps the changes and rollback restores the snapshot exactly. finish does verify and then commit or rollback in one call. One staging is open at a time."""
+        st = svc.staging
+        if action == "begin":
+            return st.begin(label)
+        if action == "verify":
+            return st.verify(max_disputed_increase)
+        if action == "commit":
+            return st.commit(force)
+        if action == "rollback":
+            return st.rollback()
+        if action == "finish":
+            return st.finish(max_disputed_increase)
+        return st.status()
 
     # ------------------------------------------- ChatGPT connectors / research
     @tool(READ, title="Search ontology documents for connectors")

@@ -34,7 +34,7 @@ from .datasources import (
 from .errors import KnowledgeError, OntologyError  # noqa: F401 (re-exported)
 from .graph import JoinGraph, shared_parents
 from .inference import join_pair, names_own_table
-from .knowledge import KNOWLEDGE_DS, SOURCES_TABLE, Knowledge, is_builtin
+from .knowledge import KNOWLEDGE_DS, ONTOLOGY_KEYS, SOURCES_TABLE, Knowledge, is_builtin, ontology_meta
 from .naming import clean_label, compact, find_term, id_base, to_label
 from .profiling import is_numeric_type
 from .search import KINDS as SEARCH_DOC_KINDS, NAME_SUFFIX, Doc, build_docs, doc_text, name_text, search
@@ -55,6 +55,7 @@ from .sqlcheck import (
     mask_text,
     normalize_sql,
 )
+from .staging import Staging
 from .store import Store, new_id, now
 from .validation import Validator, limited, qtable
 
@@ -144,6 +145,7 @@ class OntologyService:
         # Per datasource: (vector sync cache key, noise level per document) for check_answerable.
         self._noise: dict[str, tuple[tuple[str, str], dict[tuple[str, str], float]]] = {}
         self.knowledge = Knowledge(self)
+        self.staging = Staging(self)
         # Documents are rebuilt per search today; one entry per datasource, keyed on the store's
         # revision, removes the rebuild without ever serving a stale set.
         self._docs_cache: dict[str, tuple[int, list[Any]]] = {}
@@ -2666,6 +2668,7 @@ class OntologyService:
                     **({"kind": t["kind"]} if (t.get("kind") or "entity") != "entity" else {}),
                     **({"body": t["body"]} if t.get("body") else {}),
                     **({"spec": {k: v for k, v in t["spec"].items() if k != "defined_as"}} if t.get("spec") else {}),
+                    **({"ontology": t["ontology"]} if t.get("ontology") else {}),
                 }
             )
         doc["term_relations"] = [
@@ -2712,12 +2715,13 @@ class OntologyService:
             retry = []
             for t in pending:
                 cols = [
-                    {**{k: c.get(k) for k in ("name", "display_name", "description", "required", "enum_values")},
+                    {**{k: c.get(k) for k in ("name", "display_name", "description", "required", "enum_values", *ONTOLOGY_KEYS)},
                      "type": f"ref:{c['ref']}" if c["type"] == "ref" else c["type"]}
                     for c in t["spec"]["columns"]
                 ]
                 try:
-                    self.knowledge.define_entity(t["name"], cols, t.get("description"), t["spec"]["table"], t["spec"].get("keys"), t.get("synonyms"))
+                    self.knowledge.define_entity(t["name"], cols, t.get("description"), t["spec"]["table"], t["spec"].get("keys"), t.get("synonyms"),
+                                                 ontology=t.get("ontology"))
                     report["terms"].append(t["name"])
                 except KnowledgeError:
                     retry.append(t)
@@ -2749,6 +2753,7 @@ class OntologyService:
                     self.knowledge.save_concept(
                         t["name"], t.get("description"), body=t.get("body"), synonyms=t.get("synonyms"),
                         status=t.get("status") if t.get("status") != "draft" else None, datasource=ds["name"],
+                        ontology=t.get("ontology"),
                     )
                     report["terms"].append(t["name"])
                 except OntologyError as exc:
@@ -2785,6 +2790,15 @@ class OntologyService:
                 report.setdefault("term_relations", []).extend(f"{name} {r['relation']} {r['target']}" for r in rels)
             except OntologyError as exc:
                 report["skipped"].append(f"relations of {name}: {exc}")
+        # Constraints of Terms imported by a path that does not take them (save_table_terms).
+        by_name = {t["name"]: t for t in self.store.terms(ds["id"])}
+        for t in doc.get("terms") or []:
+            have = by_name.get(t.get("name"))
+            if t.get("ontology") and have and have.get("ontology") != t["ontology"]:
+                try:
+                    self.store.update("term", have["id"], {"ontology": ontology_meta(t["ontology"])})
+                except OntologyError as exc:
+                    report["skipped"].append(f"constraints of {t['name']}: {exc}")
         if doc.get("glossary"):
             self.save_glossary(doc["glossary"], datasource=ds["name"])
         for e in doc.get("example_queries") or []:

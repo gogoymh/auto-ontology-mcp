@@ -124,6 +124,9 @@ CREATE TABLE IF NOT EXISTS term (
     kind TEXT NOT NULL DEFAULT 'entity',
     body TEXT,
     spec TEXT,
+    -- Ontology constraints (subclass_of, disjoint_with, cardinality, enum, key, unit, constraints,
+    -- iri, same_as) as JSON, kept for export_ontology.
+    ontology TEXT,
     UNIQUE (datasource_id, name)
 );
 
@@ -203,6 +206,19 @@ CREATE TABLE IF NOT EXISTS example_query (
     sql TEXT NOT NULL,
     note TEXT,
     created_at TEXT NOT NULL
+);
+
+-- Representative questions whose results must hold after every staged change (stage_changes verify).
+CREATE TABLE IF NOT EXISTS golden_query (
+    id TEXT PRIMARY KEY,
+    datasource_id TEXT NOT NULL REFERENCES datasource(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    sql TEXT NOT NULL,
+    expect_rows INTEGER,
+    min_rows INTEGER,
+    max_rows INTEGER,
+    created_at TEXT NOT NULL,
+    UNIQUE (datasource_id, name)
 );
 
 CREATE TABLE IF NOT EXISTS query_log (
@@ -324,7 +340,7 @@ WHERE view_lineage IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'l
 INSERT OR IGNORE INTO meta (key, value) VALUES ('lineage_through', 1);
 """
 
-JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from", "value_history"}
+JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from", "value_history", "ontology"}
 
 # Columns added after the first release; ALTER TABLE brings older stores up to date.
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
@@ -350,6 +366,7 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("kind", "TEXT NOT NULL DEFAULT 'entity'"),
         ("body", "TEXT"),
         ("spec", "TEXT"),
+        ("ontology", "TEXT"),
     ],
     "term_relation": [
         ("valid_from", "TEXT"),
