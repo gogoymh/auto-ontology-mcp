@@ -381,6 +381,69 @@ def _coerce_temporal(value: Any, field: str) -> str | None:
         raise KnowledgeError(f"{field}: {exc}") from exc
 
 
+
+# Ontology constraint metadata kept on entity types, their columns (ref columns are the relation
+# types) and concepts, so export_ontology hands Ontology Anything's --schema the rules it extracted.
+# Stored as given and exported unchanged; none of it is enforced on records.
+ONTOLOGY_KEYS = ("subclass_of", "disjoint_with", "cardinality", "enum", "key", "unit", "constraints", "iri", "same_as")
+_NAMES_OR_NAME = ("subclass_of", "disjoint_with", "same_as")
+
+
+def _names(value: Any, key: str) -> str | list[str]:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value):
+        return list(dict.fromkeys(v.strip() for v in value))
+    raise KnowledgeError(f"{key} must be a name or a list of names, e.g. ['Person']")
+
+
+def ontology_meta(raw: dict[str, Any] | None, old: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate the ONTOLOGY_KEYS in raw and merge them over old.
+
+    A key left out or None keeps the old value; an empty value ('', [], {}) removes it.
+    """
+    out = dict(old or {})
+    for key in ONTOLOGY_KEYS:
+        value = (raw or {}).get(key)
+        if value is None:
+            continue
+        if value in ("", [], {}):
+            out.pop(key, None)
+            continue
+        if key in _NAMES_OR_NAME:
+            value = _names(value, key)
+        elif key == "cardinality":
+            if not isinstance(value, dict) or set(value) - {"min", "max"}:
+                raise KnowledgeError("cardinality must be {'min': int, 'max': int or null}")
+            lo, hi = value.get("min"), value.get("max")
+            for bound in (lo, hi):
+                if bound is not None and (not isinstance(bound, int) or isinstance(bound, bool) or bound < 0):
+                    raise KnowledgeError("cardinality min and max must be whole numbers of 0 or more")
+            if lo is not None and hi is not None and lo > hi:
+                raise KnowledgeError(f"cardinality min {lo} is above max {hi}")
+            value = {k: v for k, v in (("min", lo), ("max", hi)) if k in value}
+        elif key == "enum":
+            if not isinstance(value, list) or not all(isinstance(v, (str, int, float)) and not isinstance(v, bool) for v in value):
+                raise KnowledgeError("enum must be a list of values, e.g. ['open', 'closed']")
+            value = list(dict.fromkeys(value))
+        elif key == "key":
+            if not (isinstance(value, bool) or isinstance(value, str) or (isinstance(value, list) and all(isinstance(v, str) for v in value))):
+                raise KnowledgeError("key must be true/false, a column name or a list of column names")
+        elif key in ("unit", "iri"):
+            if not isinstance(value, str):
+                raise KnowledgeError(f"{key} must be text, e.g. {'kg' if key == 'unit' else 'https://schema.org/Person'!r}")
+            value = value.strip()
+        elif key == "constraints":
+            if not isinstance(value, (list, dict, str)):
+                raise KnowledgeError("constraints must be a list of rules (text or objects), an object or text")
+            try:
+                value = json.loads(json.dumps(value))
+            except (TypeError, ValueError) as exc:
+                raise KnowledgeError(f"constraints must be plain JSON: {exc}") from exc
+        out[key] = value
+    return out
+
+
 def _validate_fact_status(value: Any) -> str:
     s = str(value).strip().lower()
     if s not in FACT_STATUSES:
@@ -672,6 +735,7 @@ class Knowledge:
         synonyms: list[str] | None = None,
         delete: bool = False,
         force: bool = False,
+        ontology: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         ds = self.ds()
         label = clean_label(name)
@@ -682,6 +746,7 @@ class Knowledge:
             return self._delete_entity(ds, existing, label, force)
         if is_builtin(existing):
             raise KnowledgeError(_builtin_message(existing))
+        term_meta = ontology_meta(ontology, (existing or {}).get("ontology"))
 
         spec = dict(existing["spec"]) if existing and existing.get("spec") else None
         if spec:
@@ -756,9 +821,16 @@ class Knowledge:
                         for k in ("display_name", "description", "required", "enum_values"):
                             if c.get(k) is not None:
                                 m[k] = c[k]
+                        meta = ontology_meta(c.get("_ontology"), {k: m[k] for k in ONTOLOGY_KEYS if k in m})
+                        for k in ONTOLOGY_KEYS:
+                            m.pop(k, None)
+                        m.update(meta)
             else:
+                c.update(ontology_meta(c.get("_ontology")))
                 merged.append(c)
                 added.append(c)
+        for m in merged:
+            m.pop("_ontology", None)
         if problems:
             raise KnowledgeError("Nothing was changed:\n- " + "\n- ".join(problems))
 
@@ -804,13 +876,14 @@ class Knowledge:
                     "id": tid, "datasource_id": ds["id"], "name": label, "description": description or "",
                     "synonyms": [s.strip() for s in synonyms or [] if s.strip()], "status": "draft",
                     "primary_table_id": table_row["id"], "kind": "entity", "spec": new_spec,
-                    "created_at": stamp, "updated_at": stamp,
+                    "ontology": term_meta or None, "created_at": stamp, "updated_at": stamp,
                 },
             )
         else:
             tid = existing["id"]
             table_row = next(t for t in self.store.tables(ds["id"]) if t["name"] == table_name)
-            values: dict[str, Any] = {"spec": new_spec, "kind": "entity", "primary_table_id": table_row["id"], "updated_at": stamp}
+            values: dict[str, Any] = {"spec": new_spec, "kind": "entity", "primary_table_id": table_row["id"], "updated_at": stamp,
+                                      "ontology": term_meta or None}
             if description is not None and description != (existing.get("description") or ""):
                 values["description"] = description
                 if existing["status"] == "certified":
@@ -833,6 +906,7 @@ class Knowledge:
             "columns": [self._column_view(c) for c in merged],
             "keys": new_keys,
             "label_column": new_spec["label"],
+            **({"ontology": term_meta} if term_meta else {}),
             "records": self._count(table_name),
             "next_step": "Add rows with add_records(entity, records=[{column: value, ...}], source={...}).",
         }
@@ -877,6 +951,10 @@ class Knowledge:
             "description": raw.get("description"),
             "required": bool(raw.get("required")),
         }
+        meta_in = {k: raw.get(k) for k in ONTOLOGY_KEYS if raw.get(k) is not None}
+        if meta_in:
+            ontology_meta(meta_in)  # fail fast on a bad value; define_entity merges it
+            spec["_ontology"] = meta_in
         # Allowed values as the extractor declared them; kept for export_ontology, not enforced on records.
         enum_values = raw.get("enum_values")
         if enum_values is not None:
@@ -943,6 +1021,7 @@ class Knowledge:
                 out[k] = c[k]
         if c.get("required"):
             out["required"] = True
+        out.update({k: c[k] for k in ONTOLOGY_KEYS if k in c})
         return out
 
     def _count(self, table: str) -> int:
@@ -1911,11 +1990,13 @@ class Knowledge:
         evidence: str | None = None,
         status: str | None = None,
         datasource: str | None = None,
+        ontology: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         ds = self.svc.ds(datasource) if datasource else self.ds()
         label = clean_label(name)
         if not label:
             raise KnowledgeError("Give the concept a name.")
+        ontology_meta(ontology)  # fail before anything is written
         if status and status not in ("draft", "certified", "deprecated"):
             raise KnowledgeError("status must be draft, certified or deprecated.")
         rels = []
@@ -1962,7 +2043,7 @@ class Knowledge:
                     "id": tid, "datasource_id": ds["id"], "name": label, "description": description or "",
                     "synonyms": [s.strip() for s in synonyms or [] if s.strip()], "status": status or "draft",
                     "kind": "concept", "body": (new_body or None), "created_at": stamp, "updated_at": stamp,
-                    "certified_at": stamp if status == "certified" else None,
+                    "certified_at": stamp if status == "certified" else None, "ontology": ontology_meta(ontology) or None,
                 },
             )
         else:
@@ -1981,6 +2062,10 @@ class Knowledge:
                     if s.strip() and s.strip().casefold() not in {x.casefold() for x in merged}:
                         merged.append(s.strip())
                 values["synonyms"] = merged
+            if ontology:
+                meta = ontology_meta(ontology, term.get("ontology"))
+                if meta != (term.get("ontology") or {}):
+                    values["ontology"] = meta or None
             if status:
                 values["status"] = status
                 values["certified_at"] = stamp if status == "certified" else None

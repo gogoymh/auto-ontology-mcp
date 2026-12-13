@@ -45,6 +45,8 @@
 > ontology-anything extract minutes.pdf --schema store.json --known-entities store.json -f auto_ontology_mcp
 > ```
 >
+> The export keeps every rule the extractor declared, so the round trip does not lose them: `subclass_of`, `disjoint_with`, `cardinality` (`min`/`max`), `enum`, `key`, `unit`, `constraints`, `iri` and `same_as`, passed as `ontology` on `define_entity` and `save_concept`, or on a `define_entity` column (a `ref:` column is a relation type).
+>
 > **Connect groups with [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean).** It checks the mappings between several groups' ontologies in Lean and exports the checked ones as this server's tool arguments: term relations (`same_as`, `is_a`, `overlaps`, `disjoint_with`) go in through `save_concept` `relations`, and joins go in through `set_relationship` with `action: "add"` and `table.column` endpoints.
 
 > [!TIP]
@@ -619,7 +621,10 @@ Reading the photo is up to the agent's model, so use one that accepts images. Th
 | Answer | `check_answerable`, `get_query_context`, `validate_sql`, `run_sql`, `save_example_query` |
 | Knowledge store | `define_entity`, `add_records`, `edit_records`, `save_concept`, `save_passages`, `search_text`, `get_source`, `list_terms`, `recent_changes`, `export_wiki` |
 | Share | `export_ontology`, `import_ontology` |
+| Stage and roll back | `save_golden_query`, `stage_changes` |
 | ChatGPT connectors | `search`, `fetch` |
+
+**Let an agent write on its own, and undo a bad batch.** Register a few golden queries (a read-only SQL question with the row count it must return), then wrap the batch in `stage_changes`: `begin` snapshots the ontology and knowledge stores, the agent writes mappings, records and schema with the usual tools, and `finish` runs every golden query. It commits when they all hold and the number of disputed facts has not jumped, and otherwise restores the snapshot exactly. `verify`, `commit` and `rollback` are there for doing the steps one at a time.
 
 Prompts: `build_ontology`, `answer_question`, `remember`, `review_ontology`. Resource: `ontology://guide`. The server also sends its workflow as MCP instructions at handshake, so the model knows to check answerability and validate before it runs anything.
 
