@@ -1,0 +1,62 @@
+{
+  "remote": "https://github.com/gogoymh/meta-ontology-lean",
+  "reviewed": "2a2b1ac41d449c99ba285a80fb9b03daba342067",
+  "reviewed_at": "2026-12-13",
+  "ported": {},
+  "related": {
+    "MetaOntology/Engine/Export.lean": [
+      "knowledge.py",
+      "server.py",
+      "guidance.py",
+      "tests/test_meta_ontology_lean.py"
+    ],
+    "contracts/auto-ontology-mcp/": [
+      "knowledge.py",
+      "server.py",
+      "tests/test_meta_ontology_lean.py"
+    ],
+    "contracts/README.md": [
+      "README.md",
+      "tests/test_meta_ontology_lean.py"
+    ],
+    "scripts/trilogy_store.py": [
+      "knowledge.py",
+      "server.py",
+      "tests/test_meta_ontology_lean.py"
+    ],
+    "scripts/trilogy.sh": [
+      "README.md",
+      "guidance.py"
+    ],
+    "scripts/contracts.sh": [
+      "tests/test_meta_ontology_lean.py"
+    ],
+    "docs/trilogy/": [
+      "README.md",
+      "guidance.py"
+    ],
+    "skills/meta-ontology/": [
+      "guidance.py",
+      "README.md"
+    ],
+    "Main.lean": [
+      "README.md",
+      "guidance.py",
+      "tests/test_meta_ontology_lean.py"
+    ],
+    "README.md": [
+      "README.md"
+    ]
+  },
+  "matches": {
+    "Main.lean": "auto.?ontology|save_concept|set_relationship|export|trilogy",
+    "skills/meta-ontology/": "auto.?ontology|save_concept|set_relationship|mcp|trilogy",
+    "README.md": "auto.?ontology|save_concept|set_relationship|trilogy|mcp",
+    "contracts/README.md": "auto.?ontology|save_concept|set_relationship|tool_schemas"
+  },
+  "labels": {
+    "ported": "Touches code adapted here (check whether to port)",
+    "related": "Touches the auto-ontology-mcp export, contracts or Trilogy docs this project follows (check whether to follow)",
+    "other": "Lean proofs, readers, benchmarks and experiments (no counterpart here)"
+  }
+}

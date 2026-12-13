@@ -83,6 +83,18 @@ python3 scripts/upstream_scout.py --state scripts/ontology_anything_state.json -
 
 Once a day `scripts/ontology_anything_probe.sh` runs that check. When something changed, a mission updates this repository and records the reviewed commit, and `scripts/ontology_anything_pr.sh` then opens a pull request against `main` holding only that mission's changes. A day that needs no change here opens no pull request.
 
+### Meta Ontology Lean
+
+[Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean) checks mappings between ontologies in Lean and exports them as this server's `save_concept` and `set_relationship` tool arguments, so its changes are followed with `scripts/meta_ontology_lean_state.json`. Its `related` table names the upstream paths this project follows (`MetaOntology/Engine/Export.lean`, `contracts/auto-ontology-mcp/`, `contracts/README.md`, `scripts/trilogy_store.py`, `scripts/trilogy.sh`, `scripts/contracts.sh`, `docs/trilogy/`, `skills/meta-ontology/`, `Main.lean` and `README.md`), and `matches` keeps shared files quiet unless a changed line touches this server's contract:
+
+```bash
+python3 scripts/upstream_scout.py --state scripts/meta_ontology_lean_state.json                         # digest
+python3 scripts/upstream_scout.py --state scripts/meta_ontology_lean_state.json --up-to-date --relevant  # exit 0 when nothing here to follow
+python3 scripts/upstream_scout.py --state scripts/meta_ontology_lean_state.json --mark-reviewed
+```
+
+Once a day `scripts/meta_ontology_lean_probe.sh` runs that check. When something changed, a mission updates this repository and records the reviewed commit, and `scripts/meta_ontology_lean_pr.sh` opens a pull request against `main` on `meta-ontology-lean/<sha>` holding only that mission's changes. A day that only records the reviewed commit opens no pull request.
+
 ## Safety rules for changes
 
 The server connects to other people's databases. A change must not:
