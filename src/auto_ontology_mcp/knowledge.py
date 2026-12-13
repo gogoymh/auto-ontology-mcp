@@ -48,9 +48,64 @@ if TYPE_CHECKING:  # pragma: no cover
 
 KNOWLEDGE_DS = "knowledge"
 SOURCES_TABLE = "sources"
+CONFLICTS_TABLE = "conflicts"
 MAX_RECORDS = 500
-SYSTEM_COLUMNS = ("id", "_source_id", "_source_locator", "_evidence", "_note", "_created_at", "_updated_at")
-RECORD_META_KEYS = {"id", "_locator", "_evidence", "_note", "_source"}
+FACT_STATUSES = ("unverified", "disputed", "authorized", "superseded", "retracted")
+AUTHORITY_RANKS: dict[str, float] = {
+    "official": 5.0,
+    "authoritative": 5.0,
+    "primary": 4.0,
+    "verified": 4.0,
+    "high": 4.0,
+    "secondary": 3.0,
+    "internal": 3.0,
+    "medium": 3.0,
+    "tertiary": 2.0,
+    "low": 2.0,
+    "unverified": 1.0,
+    "rumor": 0.0,
+}
+ENTITY_EXTRA_SYSTEM_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("_status", "TEXT NOT NULL DEFAULT 'unverified'"),
+    ("_authorized_by", "TEXT"),
+    ("_authorized_at", "TEXT"),
+    ("_valid_from", "TEXT"),
+    ("_valid_until", "TEXT"),
+    ("_superseded_by", "INTEGER"),
+    ("_retracted_reason", "TEXT"),
+    ("_value_history", "TEXT"),
+)
+SYSTEM_COLUMNS = (
+    "id",
+    "_source_id",
+    "_source_locator",
+    "_evidence",
+    "_note",
+    "_status",
+    "_authorized_by",
+    "_authorized_at",
+    "_valid_from",
+    "_valid_until",
+    "_superseded_by",
+    "_retracted_reason",
+    "_value_history",
+    "_created_at",
+    "_updated_at",
+)
+RECORD_META_KEYS = {
+    "id",
+    "_locator",
+    "_evidence",
+    "_note",
+    "_source",
+    "_status",
+    "_authorized_by",
+    "_authorized_at",
+    "_valid_from",
+    "_valid_until",
+    "_superseded_by",
+    "_retracted_reason",
+}
 TYPES = {"text": "TEXT", "integer": "INTEGER", "number": "REAL", "date": "TEXT", "datetime": "TEXT", "boolean": "INTEGER"}
 SUGGESTED_RELATIONS = (
     "is_a", "part_of", "has_part", "instance_of", "related_to", "depends_on", "causes", "used_for",
@@ -157,10 +212,36 @@ CREATE TABLE IF NOT EXISTS {SOURCES_TABLE} (
     captured_at TEXT NOT NULL,
     summary TEXT,
     content TEXT,
-    original TEXT
+    original TEXT,
+    tags TEXT,
+    authority TEXT
 )
 """
-SOURCE_FIELDS = ("title", "kind", "uri", "author", "published_on", "summary", "content", "original")
+CONFLICTS_DDL = f"""
+CREATE TABLE IF NOT EXISTS {CONFLICTS_TABLE} (
+    id INTEGER PRIMARY KEY,
+    entity TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    record_id INTEGER NOT NULL,
+    field_name TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    existing_values TEXT NOT NULL,
+    incoming_values TEXT NOT NULL,
+    existing_source_id INTEGER REFERENCES {SOURCES_TABLE}(id),
+    incoming_source_id INTEGER REFERENCES {SOURCES_TABLE}(id),
+    existing_locator TEXT,
+    incoming_locator TEXT,
+    existing_evidence TEXT,
+    incoming_evidence TEXT,
+    resolution TEXT,
+    resolution_policy TEXT,
+    resolved_by TEXT,
+    resolved_at TEXT,
+    note TEXT,
+    created_at TEXT NOT NULL
+)
+"""
+SOURCE_FIELDS = ("title", "kind", "uri", "author", "published_on", "summary", "content", "original", "tags", "authority")
 SOURCE_SPEC = {
     "table": SOURCES_TABLE,
     "columns": [
@@ -174,13 +255,165 @@ SOURCE_SPEC = {
         {"name": "content", "type": "text", "display_name": "Content", "description": "Transcribed text or excerpt"},
         {"name": "original", "type": "text", "display_name": "Original in Obsidian",
          "description": "Vault-relative path of the full original in the Obsidian vault; link it as [[path]]"},
+        {"name": "tags", "type": "text", "display_name": "Tags",
+         "description": "JSON array of source classification tags used for conflict resolution priority"},
+        {"name": "authority", "type": "text", "display_name": "Authority",
+         "description": "Authority grade of the source (e.g. official, primary, secondary, unverified, or numeric rank)"},
     ],
     "keys": [],
     "label": "title",
     "builtin": True,
 }
 SOURCE_DESCRIPTION = "A document, image, web page, note or conversation that knowledge was taken from."
-RESERVED_TABLES = frozenset({SOURCES_TABLE, *INDEX_TABLES})
+RESERVED_TABLES = frozenset({SOURCES_TABLE, CONFLICTS_TABLE, *INDEX_TABLES})
+
+
+def _normalize_tags(raw: Any) -> str | None:
+    """Normalize source tags (list of strings or key-value dict) into compact JSON."""
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        cleaned_dict = {str(k).strip(): v for k, v in raw.items() if str(k).strip()}
+        return json.dumps(cleaned_dict, ensure_ascii=False, default=str)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        if stripped.startswith(("[", "{")):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError as exc:
+                raise KnowledgeError(f"source tags JSON is invalid: {exc}") from exc
+            if isinstance(parsed, dict):
+                return json.dumps(parsed, ensure_ascii=False, default=str)
+            if not isinstance(parsed, list):
+                raise KnowledgeError("source tags must be a list of strings or a JSON object")
+            items = parsed
+        else:
+            items = [p.strip() for p in stripped.split(",") if p.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        raise KnowledgeError("source tags must be a list of strings or an object")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        s = str(item).strip()
+        if s and s.casefold() not in seen:
+            seen.add(s.casefold())
+            cleaned.append(s)
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
+def _parse_tags(raw: Any) -> list[str] | dict[str, Any]:
+    if not raw:
+        return []
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except ValueError:
+            pass
+        return [p.strip() for p in raw.split(",") if p.strip()]
+    return []
+
+
+def _tag_tokens(tags: Any) -> set[str]:
+    if isinstance(tags, dict):
+        tokens: set[str] = set()
+        for k, v in tags.items():
+            ks = str(k).strip().casefold()
+            if ks:
+                tokens.add(ks)
+            if v is not None and str(v).strip():
+                vs = str(v).strip().casefold()
+                tokens.add(vs)
+                if ks:
+                    tokens.add(f"{ks}:{vs}")
+        return tokens
+    if isinstance(tags, list):
+        return {str(t).strip().casefold() for t in tags if str(t).strip()}
+    return set()
+
+
+def _normalize_authority(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise KnowledgeError("source authority cannot be a boolean")
+    s = str(raw).strip()
+    return s or None
+
+
+def _authority_score(authority: str | None) -> float | None:
+    if not authority:
+        return None
+    s = str(authority).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    return AUTHORITY_RANKS.get(s.casefold())
+
+
+def _coerce_temporal(value: Any, field: str) -> str | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat(timespec="seconds")
+    if isinstance(value, date):
+        return value.isoformat()
+    text = normalize_digits(str(value).strip())
+    if re.match(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$", text):
+        return coerce(text, "date")
+    try:
+        return coerce(text, "datetime")
+    except KnowledgeError as exc:
+        raise KnowledgeError(f"{field}: {exc}") from exc
+
+
+def _validate_fact_status(value: Any) -> str:
+    s = str(value).strip().lower()
+    if s not in FACT_STATUSES:
+        raise KnowledgeError(f"status must be one of {', '.join(FACT_STATUSES)} (got {value!r}).")
+    return s
+
+
+def _append_history(current_json: Any, entry: dict[str, Any]) -> str:
+    items: list[dict[str, Any]] = []
+    if isinstance(current_json, list):
+        items = list(current_json)
+    elif isinstance(current_json, str) and current_json.strip():
+        try:
+            parsed = json.loads(current_json)
+            if isinstance(parsed, list):
+                items = parsed
+        except ValueError:
+            pass
+    items.append(entry)
+    return json.dumps(items, ensure_ascii=False, default=str)
+
+
+def _parse_history(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return parsed
+        except ValueError:
+            pass
+    return []
 
 
 def is_builtin(term: dict[str, Any] | None) -> bool:
@@ -329,6 +562,7 @@ class Knowledge:
             return ds
         with self._write() as con:
             con.execute(SOURCES_DDL)
+            con.execute(CONFLICTS_DDL)
         ds = {
             "id": new_id("ds"),
             "name": KNOWLEDGE_DS,
@@ -342,6 +576,18 @@ class Knowledge:
         self._ensure_source_term(ds)
         self.index.ensure_schema(ds)
         return self.store.datasource_by_name(KNOWLEDGE_DS)
+
+    def _ensure_entity_columns(self, con: sqlite3.Connection, table: str) -> bool:
+        """Add governance/lineage system columns to an existing entity table if missing."""
+        existing = {r[1] for r in con.execute(f"PRAGMA table_info({q(table)})")}
+        if not existing:
+            return False
+        added = False
+        for col_name, col_ddl in ENTITY_EXTRA_SYSTEM_COLUMNS:
+            if col_name not in existing:
+                con.execute(f"ALTER TABLE {q(table)} ADD COLUMN {q(col_name)} {col_ddl}")
+                added = True
+        return added
 
     def _ensure_source_term(self, ds: dict[str, Any]) -> dict[str, Any]:
         return self._ensure_term(ds, "Source", SOURCE_DESCRIPTION, SOURCE_SPEC)
@@ -532,10 +778,12 @@ class Knowledge:
                 cols_sql = ["id INTEGER PRIMARY KEY"] + [self._column_ddl(c) for c in merged] + [
                     f"_source_id INTEGER REFERENCES {SOURCES_TABLE}(id)",
                     "_source_locator TEXT", "_evidence TEXT", "_note TEXT",
+                    *(f"{q(col_name)} {col_ddl}" for col_name, col_ddl in ENTITY_EXTRA_SYSTEM_COLUMNS),
                     "_created_at TEXT NOT NULL", "_updated_at TEXT NOT NULL",
                 ]
                 con.execute(f"CREATE TABLE {q(table_name)} ({', '.join(cols_sql)})")
             else:
+                self._ensure_entity_columns(con, table_name)
                 for c in added:
                     con.execute(f"ALTER TABLE {q(table_name)} ADD COLUMN {self._column_ddl(c)}")
 
@@ -746,9 +994,16 @@ class Knowledge:
             raise KnowledgeError("source must be an id or an object with a title")
         if source.get("id") is not None:
             sid = self._source_id(con, source["id"])
+            updates: dict[str, Any] = {}
             if source.get("original"):
-                path = vault.link_existing(self.vault_root, str(source["original"]))
-                con.execute(f"UPDATE {SOURCES_TABLE} SET original = ? WHERE id = ?", (path, sid))
+                updates["original"] = vault.link_existing(self.vault_root, str(source["original"]))
+            if source.get("tags") is not None:
+                updates["tags"] = _normalize_tags(source["tags"])
+            if source.get("authority") is not None:
+                updates["authority"] = _normalize_authority(source["authority"])
+            if updates:
+                sets = ", ".join(f"{k} = ?" for k in updates)
+                con.execute(f"UPDATE {SOURCES_TABLE} SET {sets} WHERE id = ?", (*updates.values(), sid))
             self._store_original(con, sid, source, replaced)
             return sid
         title = (source.get("title") or "").strip()
@@ -759,6 +1014,10 @@ class Knowledge:
             values["published_on"] = coerce(values["published_on"], "date")
         if "original" in values:
             values["original"] = vault.link_existing(self.vault_root, str(values["original"]))
+        if "tags" in values:
+            values["tags"] = _normalize_tags(values["tags"])
+        if "authority" in values:
+            values["authority"] = _normalize_authority(values["authority"])
         sid = self._upsert_source(con, title, values)
         self._store_original(con, sid, source, replaced)
         return sid
@@ -895,19 +1154,51 @@ class Knowledge:
             raise KnowledgeError(f"keys {keys} match several {term['name']} records")
         return int(rows[0]["id"]) if rows else None
 
-    def _insert(self, con, table, values, source_id, locator, evidence, note) -> int:
+    @staticmethod
+    def _extract_record_meta(rec: dict[str, Any]) -> dict[str, Any]:
+        meta: dict[str, Any] = {}
+        if rec.get("_status") is not None:
+            meta["_status"] = _validate_fact_status(rec["_status"])
+        if rec.get("_authorized_by") is not None:
+            meta["_authorized_by"] = str(rec["_authorized_by"]).strip() or None
+        if rec.get("_authorized_at") is not None:
+            meta["_authorized_at"] = _coerce_temporal(rec["_authorized_at"], "_authorized_at")
+        if meta.get("_status") == "authorized" and not meta.get("_authorized_at"):
+            meta["_authorized_at"] = now()
+        if rec.get("_valid_from") is not None:
+            meta["_valid_from"] = _coerce_temporal(rec["_valid_from"], "_valid_from")
+        if rec.get("_valid_until") is not None:
+            meta["_valid_until"] = _coerce_temporal(rec["_valid_until"], "_valid_until")
+        if rec.get("_superseded_by") is not None:
+            meta["_superseded_by"] = int(rec["_superseded_by"])
+        if rec.get("_retracted_reason") is not None:
+            meta["_retracted_reason"] = str(rec["_retracted_reason"]).strip() or None
+        return meta
+
+    def _insert(self, con, table, values, source_id, locator, evidence, note, extra: dict[str, Any] | None = None) -> int:
         stamp = now()
-        row = {**values, "_source_id": source_id, "_source_locator": locator, "_evidence": evidence, "_note": note,
-               "_created_at": stamp, "_updated_at": stamp}
+        row = {
+            **values,
+            "_source_id": source_id,
+            "_source_locator": locator,
+            "_evidence": evidence,
+            "_note": note,
+            "_status": "unverified",
+            **(extra or {}),
+            "_created_at": stamp,
+            "_updated_at": stamp,
+        }
         cols = ", ".join(q(k) for k in row)
         cur = con.execute(f"INSERT INTO {q(table)} ({cols}) VALUES ({', '.join('?' for _ in row)})", tuple(row.values()))
         return int(cur.lastrowid)
 
-    def _update(self, con, table, rid, values, source_id, locator, evidence, note) -> None:
+    def _update(self, con, table, rid, values, source_id, locator, evidence, note, extra: dict[str, Any] | None = None) -> None:
         row = dict(values)
         for k, v in (("_source_id", source_id), ("_source_locator", locator), ("_evidence", evidence), ("_note", note)):
             if v is not None:
                 row[k] = v
+        if extra:
+            row.update(extra)
         row["_updated_at"] = now()
         sets = ", ".join(f"{q(k)} = ?" for k in row)
         con.execute(f"UPDATE {q(table)} SET {sets} WHERE id = ?", (*row.values(), rid))
@@ -927,8 +1218,8 @@ class Knowledge:
             raise KnowledgeError("records is empty.")
         if len(records) > MAX_RECORDS:
             raise KnowledgeError(f"At most {MAX_RECORDS} records per call.")
-        if on_conflict not in ("update", "skip", "error"):
-            raise KnowledgeError("on_conflict must be update, skip or error.")
+        if on_conflict not in ("update", "skip", "error", "flag"):
+            raise KnowledgeError("on_conflict must be update, skip, error or flag.")
         cols, aliases = _column_lookup(spec["columns"])
 
         # Validate everything first so a bad row writes nothing.
@@ -938,6 +1229,11 @@ class Knowledge:
                 problems.append(f"record {i}: expected an object")
                 continue
             values, refs = {}, {}
+            try:
+                rec_meta = self._extract_record_meta(rec)
+            except (KnowledgeError, ValueError) as exc:
+                problems.append(f"record {i}: {exc}")
+                continue
             for key, value in rec.items():
                 if key in RECORD_META_KEYS:
                     continue
@@ -953,19 +1249,23 @@ class Knowledge:
                     values[name] = coerce(value, col["type"])
                 except KnowledgeError as exc:
                     problems.append(f"record {i}: {key}: {exc}")
-            prepared.append((i, rec, values, refs))
+            prepared.append((i, rec, values, refs, rec_meta))
         if problems:
             raise KnowledgeError("Nothing was saved. Fix these and call add_records again:\n- " + "\n- ".join(problems[:40]))
 
-        result = {"inserted": [], "updated": [], "unchanged": [], "skipped": []}
+        result: dict[str, list[int]] = {"inserted": [], "updated": [], "unchanged": [], "skipped": []}
+        flagged: list[int] = []
+        conflict_ids: list[int] = []
         created_refs: dict[str, list[str]] = {}
         touched = {table}
         replaced: list[dict[str, Any]] = []
         with self._write() as con:
+            self._ensure_entity_columns(con, table)
+            con.execute(CONFLICTS_DDL)
             batch_source = self._source_id(con, source, replaced)
             if batch_source is not None:
                 touched.add(SOURCES_TABLE)
-            for i, rec, values, refs in prepared:
+            for i, rec, values, refs, rec_meta in prepared:
                 try:
                     sid = self._source_id(con, rec["_source"], replaced) if rec.get("_source") is not None else batch_source
                     for name, value in refs.items():
@@ -981,7 +1281,7 @@ class Knowledge:
                         missing = [c for c, s in cols.items() if s.get("required") and values.get(c) is None]
                         if missing:
                             raise KnowledgeError(f"required {missing} missing")
-                        rid = self._insert(con, table, values, sid, rec.get("_locator"), rec.get("_evidence"), rec.get("_note"))
+                        rid = self._insert(con, table, values, sid, rec.get("_locator"), rec.get("_evidence"), rec.get("_note"), extra=rec_meta)
                         result["inserted"].append(rid)
                         continue
                     if rec.get("id") is None and on_conflict == "error":
@@ -991,20 +1291,82 @@ class Knowledge:
                         continue
                     current = dict(con.execute(f"SELECT * FROM {q(table)} WHERE id = ?", (rid,)).fetchone())
                     changes = {k: v for k, v in values.items() if current.get(k) != v}
-                    meta_changed = any(rec.get(k) is not None for k in ("_locator", "_evidence", "_note")) or (
-                        sid is not None and current.get("_source_id") != sid
+                    meta_updates = {k: v for k, v in rec_meta.items() if current.get(k) != v}
+                    meta_changed = (
+                        any(rec.get(k) is not None for k in ("_locator", "_evidence", "_note"))
+                        or (sid is not None and current.get("_source_id") != sid)
+                        or bool(meta_updates)
                     )
+                    if rec.get("id") is None and on_conflict == "flag":
+                        if not changes:
+                            result["unchanged"].append(rid)
+                            continue
+                        existing_vals = {k: current.get(k) for k in changes}
+                        cur = con.execute(
+                            f"""
+                            INSERT INTO {CONFLICTS_TABLE} (
+                                entity, table_name, record_id, field_name, status,
+                                existing_values, incoming_values,
+                                existing_source_id, incoming_source_id,
+                                existing_locator, incoming_locator,
+                                existing_evidence, incoming_evidence,
+                                note, created_at
+                            ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                term["name"],
+                                table,
+                                rid,
+                                ",".join(sorted(changes)),
+                                json.dumps(existing_vals, ensure_ascii=False, default=str),
+                                json.dumps(changes, ensure_ascii=False, default=str),
+                                current.get("_source_id"),
+                                sid,
+                                current.get("_source_locator"),
+                                rec.get("_locator"),
+                                current.get("_evidence"),
+                                rec.get("_evidence"),
+                                rec.get("_note"),
+                                now(),
+                            ),
+                        )
+                        cid = int(cur.lastrowid)
+                        con.execute(
+                            f"UPDATE {q(table)} SET _status = 'disputed', _updated_at = ? WHERE id = ?",
+                            (now(), rid),
+                        )
+                        flagged.append(rid)
+                        conflict_ids.append(cid)
+                        touched.add(CONFLICTS_TABLE)
+                        continue
                     if not changes and not meta_changed:
                         result["unchanged"].append(rid)
                         continue
-                    self._update(con, table, rid, changes, sid, rec.get("_locator"), rec.get("_evidence"), rec.get("_note"))
+                    extra_update = dict(meta_updates)
+                    if changes:
+                        prev_vals = {k: current.get(k) for k in changes}
+                        extra_update["_value_history"] = _append_history(
+                            current.get("_value_history"),
+                            {
+                                "at": now(),
+                                "action": "update",
+                                "previous_values": prev_vals,
+                                "source_id": current.get("_source_id"),
+                                "locator": current.get("_source_locator"),
+                                "evidence": current.get("_evidence"),
+                            },
+                        )
+                    self._update(con, table, rid, changes, sid, rec.get("_locator"), rec.get("_evidence"), rec.get("_note"), extra=extra_update)
                     result["updated"].append(rid)
                 except (KnowledgeError, sqlite3.Error) as exc:
                     raise KnowledgeError(f"Nothing was saved. record {i}: {exc}") from exc
         self._refresh(ds, tuple(touched))
-        self.store.log("knowledge_records", term["id"], "add", {k: len(v) for k, v in result.items()})
+        log_counts = {k: len(v) for k, v in result.items()}
+        if flagged:
+            log_counts["flagged"] = len(flagged)
+        self.store.log("knowledge_records", term["id"], "add", log_counts)
         self.index.sync()
-        return {
+        out: dict[str, Any] = {
             "entity": term["name"],
             "table": table,
             **{k: v for k, v in result.items()},
@@ -1013,6 +1375,10 @@ class Knowledge:
             **({"originals_replaced": replaced} if replaced else {}),
             "total_records": self._count(table),
         }
+        if flagged or on_conflict == "flag":
+            out["flagged"] = flagged
+            out["conflict_ids"] = conflict_ids
+        return out
 
     def edit_records(self, entity: str, action: str, ids: list[int], values: dict[str, Any] | None = None, source: Any = None) -> dict[str, Any]:
         ds = self.ds()
@@ -1024,6 +1390,7 @@ class Knowledge:
         marks = ",".join("?" for _ in ids)
         replaced: list[dict[str, Any]] = []
         with self._write() as con:
+            self._ensure_entity_columns(con, table)
             found = {r[0] for r in con.execute(f"SELECT id FROM {q(table)} WHERE id IN ({marks})", ids)}
             missing = [i for i in ids if i not in found]
             if missing:
@@ -1041,7 +1408,7 @@ class Knowledge:
                     raise KnowledgeError("Not deleted; still referenced by " + ", ".join(blockers) + ". Update or delete those first.")
                 con.execute(f"DELETE FROM {q(table)} WHERE id IN ({marks})", ids)
                 touched = {table}
-                result = {"deleted": ids}
+                result: dict[str, Any] = {"deleted": ids}
             elif action == "update":
                 if not values:
                     raise KnowledgeError("update needs values.")
@@ -1050,8 +1417,9 @@ class Knowledge:
                 created: dict[str, list[str]] = {}
                 clean: dict[str, Any] = {}
                 touched = {table}
+                meta_updates = self._extract_record_meta(values)
                 for key, value in values.items():
-                    if key in ("_locator", "_evidence", "_note"):
+                    if key in RECORD_META_KEYS:
                         continue
                     name = _resolve_col_key(key, cols, aliases)
                     col = cols.get(name) if name else None
@@ -1063,16 +1431,470 @@ class Knowledge:
                     else:
                         clean[name] = coerce(value, col["type"])
                 for rid in ids:
-                    self._update(con, table, rid, clean, sid, values.get("_locator"), values.get("_evidence"), values.get("_note"))
+                    current = dict(con.execute(f"SELECT * FROM {q(table)} WHERE id = ?", (rid,)).fetchone())
+                    extra = dict(meta_updates)
+                    changed_cols = {k: current.get(k) for k, v in clean.items() if current.get(k) != v}
+                    if changed_cols:
+                        extra["_value_history"] = _append_history(
+                            current.get("_value_history"),
+                            {
+                                "at": now(),
+                                "action": "update",
+                                "previous_values": changed_cols,
+                                "source_id": current.get("_source_id"),
+                                "locator": current.get("_source_locator"),
+                                "evidence": current.get("_evidence"),
+                            },
+                        )
+                    self._update(con, table, rid, clean, sid, values.get("_locator"), values.get("_evidence"), values.get("_note"), extra=extra)
                 result = {"updated": ids, "created_references": created}
+            elif action == "authorize":
+                vals = values or {}
+                by = str(vals.get("_authorized_by") or vals.get("authorized_by") or "user").strip()
+                at = _coerce_temporal(vals.get("_authorized_at") or vals.get("authorized_at"), "_authorized_at") or now()
+                touched = {table}
+                for rid in ids:
+                    current = dict(con.execute(f"SELECT * FROM {q(table)} WHERE id = ?", (rid,)).fetchone())
+                    hist = _append_history(
+                        current.get("_value_history"),
+                        {"at": at, "action": "authorize", "previous_status": current.get("_status"), "by": by},
+                    )
+                    con.execute(
+                        f"UPDATE {q(table)} SET _status = 'authorized', _authorized_by = ?, _authorized_at = ?, _value_history = ?, _updated_at = ? WHERE id = ?",
+                        (by, at, hist, now(), rid),
+                    )
+                result = {"authorized": ids, "authorized_by": by, "authorized_at": at}
+            elif action == "retract":
+                vals = values or {}
+                reason = str(vals.get("_retracted_reason") or vals.get("retracted_reason") or vals.get("reason") or "").strip()
+                if not reason:
+                    raise KnowledgeError("retract requires a retracted_reason (or reason) in values.")
+                valid_until = _coerce_temporal(vals.get("_valid_until") or vals.get("valid_until"), "_valid_until")
+                touched = {table}
+                user_cols = [c["name"] for c in spec["columns"]]
+                for rid in ids:
+                    current = dict(con.execute(f"SELECT * FROM {q(table)} WHERE id = ?", (rid,)).fetchone())
+                    hist = _append_history(
+                        current.get("_value_history"),
+                        {
+                            "at": now(),
+                            "action": "retract",
+                            "previous_status": current.get("_status"),
+                            "previous_values": {c: current.get(c) for c in user_cols},
+                            "reason": reason,
+                        },
+                    )
+                    upd = {
+                        "_status": "retracted",
+                        "_retracted_reason": reason,
+                        "_value_history": hist,
+                        "_updated_at": now(),
+                    }
+                    if valid_until is not None:
+                        upd["_valid_until"] = valid_until
+                    sets = ", ".join(f"{q(k)} = ?" for k in upd)
+                    con.execute(f"UPDATE {q(table)} SET {sets} WHERE id = ?", (*upd.values(), rid))
+                result = {"retracted": ids, "retracted_reason": reason}
+            elif action == "supersede":
+                vals = values or {}
+                cols, aliases = _column_lookup(spec["columns"])
+                user_cols = [c["name"] for c in spec["columns"]]
+                touched = {table}
+                explicit_target = vals.get("_superseded_by") if vals.get("_superseded_by") is not None else vals.get("superseded_by")
+                if explicit_target is not None:
+                    target_id = int(explicit_target)
+                    if not con.execute(f"SELECT 1 FROM {q(table)} WHERE id = ?", (target_id,)).fetchone():
+                        raise KnowledgeError(f"No {term['name']} record with id {target_id} to supersede with.")
+                    valid_until = _coerce_temporal(vals.get("_valid_until") or vals.get("valid_until"), "_valid_until")
+                    for rid in ids:
+                        current = dict(con.execute(f"SELECT * FROM {q(table)} WHERE id = ?", (rid,)).fetchone())
+                        hist = _append_history(
+                            current.get("_value_history"),
+                            {
+                                "at": now(),
+                                "action": "supersede",
+                                "superseded_by": target_id,
+                                "previous_status": current.get("_status"),
+                                "previous_values": {c: current.get(c) for c in user_cols},
+                            },
+                        )
+                        upd: dict[str, Any] = {
+                            "_status": "superseded",
+                            "_superseded_by": target_id,
+                            "_value_history": hist,
+                            "_updated_at": now(),
+                        }
+                        if valid_until is not None:
+                            upd["_valid_until"] = valid_until
+                        sets = ", ".join(f"{q(k)} = ?" for k in upd)
+                        con.execute(f"UPDATE {q(table)} SET {sets} WHERE id = ?", (*upd.values(), rid))
+                    result = {"superseded": ids, "superseded_by": target_id}
+                else:
+                    if not vals:
+                        raise KnowledgeError("supersede needs either superseded_by or new field values in values.")
+                    sid = self._source_id(con, source, replaced)
+                    if sid is not None:
+                        touched.add(SOURCES_TABLE)
+                    created = {}
+                    new_fields: dict[str, Any] = {}
+                    new_meta = self._extract_record_meta(vals)
+                    for key, value in vals.items():
+                        if key in RECORD_META_KEYS or key in ("valid_from", "valid_until", "superseded_by", "retracted_reason"):
+                            continue
+                        name = _resolve_col_key(key, cols, aliases)
+                        col = cols.get(name) if name else None
+                        if col is None:
+                            raise KnowledgeError(f"{term['name']} has no column {key!r}.")
+                        if col["type"] == "ref":
+                            new_fields[name] = self._resolve_ref(con, ds, col, value, True, sid, created)
+                            touched.add(col["ref_table"])
+                        else:
+                            new_fields[name] = coerce(value, col["type"])
+                    if "valid_from" in vals and "_valid_from" not in new_meta:
+                        new_meta["_valid_from"] = _coerce_temporal(vals["valid_from"], "valid_from")
+                    if "valid_until" in vals and "_valid_until" not in new_meta:
+                        new_meta["_valid_until"] = _coerce_temporal(vals["valid_until"], "valid_until")
+                    new_ids: list[int] = []
+                    for rid in ids:
+                        current = dict(con.execute(f"SELECT * FROM {q(table)} WHERE id = ?", (rid,)).fetchone())
+                        merged_vals = {c: current.get(c) for c in user_cols}
+                        merged_vals.update(new_fields)
+                        new_sid = sid if sid is not None else current.get("_source_id")
+                        new_rid = self._insert(
+                            con,
+                            table,
+                            merged_vals,
+                            new_sid,
+                            vals.get("_locator"),
+                            vals.get("_evidence"),
+                            vals.get("_note"),
+                            extra=new_meta,
+                        )
+                        new_ids.append(new_rid)
+                        old_valid_until = new_meta.get("_valid_from") or now()
+                        hist = _append_history(
+                            current.get("_value_history"),
+                            {
+                                "at": now(),
+                                "action": "supersede",
+                                "superseded_by": new_rid,
+                                "previous_status": current.get("_status"),
+                                "previous_values": {c: current.get(c) for c in user_cols},
+                            },
+                        )
+                        con.execute(
+                            f"UPDATE {q(table)} SET _status = 'superseded', _superseded_by = ?, _valid_until = COALESCE(_valid_until, ?), _value_history = ?, _updated_at = ? WHERE id = ?",
+                            (new_rid, old_valid_until, hist, now(), rid),
+                        )
+                    result = {"superseded": ids, "created_ids": new_ids, "created_references": created}
             else:
-                raise KnowledgeError("action must be update or delete.")
+                raise KnowledgeError("action must be update, delete, authorize, supersede or retract.")
         self._refresh(ds, tuple(touched))
         self.store.log("knowledge_records", term["id"], action, {"ids": ids})
         self.index.sync()
         if replaced:
             result["originals_replaced"] = replaced
         return {"entity": term["name"], **result, "total_records": self._count(table)}
+
+    # ------------------------------------------------------------ conflicts
+    def _source_meta(self, con: sqlite3.Connection, source_id: int | None) -> dict[str, Any]:
+        if source_id is None:
+            return {"source_id": None, "source_title": None, "source_tags": [], "source_authority": None}
+        row = con.execute(
+            f"SELECT id, title, tags, authority FROM {SOURCES_TABLE} WHERE id = ?",
+            (source_id,),
+        ).fetchone()
+        if not row:
+            return {"source_id": source_id, "source_title": None, "source_tags": [], "source_authority": None}
+        return {
+            "source_id": row["id"],
+            "source_title": row["title"],
+            "source_tags": _parse_tags(row["tags"]),
+            "source_authority": row["authority"],
+        }
+
+    def _format_conflict(self, con: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        r = dict(row)
+        existing_src = self._source_meta(con, r.get("existing_source_id"))
+        incoming_src = self._source_meta(con, r.get("incoming_source_id"))
+        try:
+            existing_vals = json.loads(r["existing_values"])
+        except (TypeError, ValueError):
+            existing_vals = r["existing_values"]
+        try:
+            incoming_vals = json.loads(r["incoming_values"])
+        except (TypeError, ValueError):
+            incoming_vals = r["incoming_values"]
+        fields = [f for f in (r.get("field_name") or "").split(",") if f]
+        return {
+            "id": r["id"],
+            "entity": r["entity"],
+            "table_name": r["table_name"],
+            "record_id": r["record_id"],
+            "fields": fields,
+            "status": r["status"],
+            "existing": {
+                "values": existing_vals,
+                **existing_src,
+                "locator": r.get("existing_locator"),
+                "evidence": r.get("existing_evidence"),
+            },
+            "incoming": {
+                "values": incoming_vals,
+                **incoming_src,
+                "locator": r.get("incoming_locator"),
+                "evidence": r.get("incoming_evidence"),
+            },
+            "resolution": r.get("resolution"),
+            "resolution_policy": r.get("resolution_policy"),
+            "resolved_by": r.get("resolved_by"),
+            "resolved_at": r.get("resolved_at"),
+            "note": r.get("note"),
+            "created_at": r["created_at"],
+        }
+
+    def list_conflicts(
+        self,
+        entity: str | None = None,
+        status: str = "open",
+        record_id: int | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        ds = self.ds(create=False)
+        if ds is None or not self.path.exists():
+            return {"conflicts": [], "total": 0, "open_count": 0}
+        if status not in ("open", "resolved", "dismissed", "all"):
+            raise KnowledgeError("status must be open, resolved, dismissed or all.")
+        limit = max(1, min(int(limit or 50), 500))
+        where, params = [], []
+        if entity:
+            t = self._find_term(ds, entity)
+            ent_name = t["name"] if t else entity
+            where.append("lower(entity) = lower(?)")
+            params.append(ent_name)
+        if status != "all":
+            where.append("status = ?")
+            params.append(status)
+        if record_id is not None:
+            where.append("record_id = ?")
+            params.append(int(record_id))
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        with self._write() as con:
+            con.execute(CONFLICTS_DDL)
+            rows = con.execute(
+                f"SELECT * FROM {CONFLICTS_TABLE}{clause} ORDER BY id ASC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+            total = con.execute(f"SELECT COUNT(*) FROM {CONFLICTS_TABLE}{clause}", params).fetchone()[0]
+            open_count = con.execute(f"SELECT COUNT(*) FROM {CONFLICTS_TABLE} WHERE status = 'open'").fetchone()[0]
+            items = [self._format_conflict(con, r) for r in rows]
+        return {"conflicts": items, "total": total, "open_count": open_count}
+
+    def _rank_source_side(
+        self,
+        src: dict[str, Any],
+        tag_priority: list[str] | None,
+        use_authority: bool,
+    ) -> tuple[int, float]:
+        """Higher tuple wins: (tag_rank, authority_score)."""
+        tag_rank = -1
+        if tag_priority:
+            src_tags = _tag_tokens(src.get("source_tags"))
+            n = len(tag_priority)
+            for idx, ptag in enumerate(tag_priority):
+                if ptag.strip().casefold() in src_tags:
+                    tag_rank = n - idx
+                    break
+        auth_score = -1.0
+        if use_authority:
+            sc = _authority_score(src.get("source_authority"))
+            if sc is not None:
+                auth_score = sc
+        return (tag_rank, auth_score)
+
+    def resolve_conflict(
+        self,
+        conflict_id: int | None = None,
+        decision: str = "policy",
+        tag_priority: list[str] | None = None,
+        use_authority: bool = True,
+        custom_values: dict[str, Any] | None = None,
+        resolved_by: str | None = None,
+        authorize: bool = False,
+        note: str | None = None,
+        entity: str | None = None,
+    ) -> dict[str, Any]:
+        ds = self.ds(create=False)
+        if ds is None or not self.path.exists():
+            raise KnowledgeError("The knowledge store is empty.")
+        if decision not in ("policy", "keep_existing", "accept_incoming", "custom", "dismiss"):
+            raise KnowledgeError("decision must be policy, keep_existing, accept_incoming, custom or dismiss.")
+        if decision == "custom" and not custom_values:
+            raise KnowledgeError("decision='custom' requires custom_values.")
+        if conflict_id is None and decision != "policy":
+            raise KnowledgeError("Pass conflict_id for manual decisions (keep_existing, accept_incoming, custom, dismiss).")
+
+        touched: set[str] = {CONFLICTS_TABLE}
+        resolved_items: list[dict[str, Any]] = []
+        unresolved_ties: list[dict[str, Any]] = []
+        stamp = now()
+        actor = (resolved_by or ("policy" if decision == "policy" else "reviewer")).strip()
+
+        with self._write() as con:
+            con.execute(CONFLICTS_DDL)
+            if conflict_id is not None:
+                row = con.execute(f"SELECT * FROM {CONFLICTS_TABLE} WHERE id = ?", (int(conflict_id),)).fetchone()
+                if row is None:
+                    raise KnowledgeError(f"No conflict with id {conflict_id}.")
+                targets = [row]
+            else:
+                where = ["status = 'open'"]
+                params: list[Any] = []
+                if entity:
+                    t = self._find_term(ds, entity)
+                    where.append("lower(entity) = lower(?)")
+                    params.append(t["name"] if t else entity)
+                targets = con.execute(
+                    f"SELECT * FROM {CONFLICTS_TABLE} WHERE {' AND '.join(where)} ORDER BY id ASC",
+                    params,
+                ).fetchall()
+
+            for row in targets:
+                cid = int(row["id"])
+                table = row["table_name"]
+                rid = int(row["record_id"])
+                self._ensure_entity_columns(con, table)
+                touched.add(table)
+                current_row = con.execute(f"SELECT * FROM {q(table)} WHERE id = ?", (rid,)).fetchone()
+                if current_row is None:
+                    raise KnowledgeError(f"Record {row['entity']} id {rid} no longer exists.")
+                current = dict(current_row)
+                incoming_vals = json.loads(row["incoming_values"])
+
+                chosen = decision
+                policy_desc = None
+                if decision == "policy":
+                    ex_meta = self._source_meta(con, row["existing_source_id"])
+                    in_meta = self._source_meta(con, row["incoming_source_id"])
+                    ex_rank = self._rank_source_side(ex_meta, tag_priority, use_authority)
+                    in_rank = self._rank_source_side(in_meta, tag_priority, use_authority)
+                    policy_desc = json.dumps(
+                        {"tag_priority": tag_priority or [], "use_authority": use_authority, "existing_rank": ex_rank, "incoming_rank": in_rank},
+                        ensure_ascii=False,
+                    )
+                    if in_rank > ex_rank:
+                        chosen = "accept_incoming"
+                    elif ex_rank > in_rank:
+                        chosen = "keep_existing"
+                    else:
+                        unresolved_ties.append({
+                            "conflict_id": cid,
+                            "entity": row["entity"],
+                            "record_id": rid,
+                            "reason": "Tie between existing and incoming source priority; manual review required.",
+                        })
+                        continue
+
+                new_status_val = "dismissed" if chosen == "dismiss" else "resolved"
+                if chosen == "accept_incoming":
+                    prev_vals = {k: current.get(k) for k in incoming_vals}
+                    hist = _append_history(
+                        current.get("_value_history"),
+                        {
+                            "at": stamp,
+                            "action": "resolve_conflict",
+                            "conflict_id": cid,
+                            "resolution": chosen,
+                            "previous_values": prev_vals,
+                            "source_id": current.get("_source_id"),
+                            "locator": current.get("_source_locator"),
+                            "evidence": current.get("_evidence"),
+                            "by": actor,
+                        },
+                    )
+                    self._update(
+                        con,
+                        table,
+                        rid,
+                        incoming_vals,
+                        row["incoming_source_id"],
+                        row["incoming_locator"],
+                        row["incoming_evidence"],
+                        note,
+                        extra={"_value_history": hist},
+                    )
+                elif chosen == "custom":
+                    term = self.entity(ds, row["entity"])
+                    cols, aliases = _column_lookup(term["spec"]["columns"])
+                    coerced: dict[str, Any] = {}
+                    for k, v in (custom_values or {}).items():
+                        cname = _resolve_col_key(k, cols, aliases)
+                        col = cols.get(cname) if cname else None
+                        if col is None:
+                            raise KnowledgeError(f"{term['name']} has no column {k!r}.")
+                        coerced[cname] = coerce(v, col["type"]) if col["type"] != "ref" else int(v)
+                    prev_vals = {k: current.get(k) for k in coerced}
+                    hist = _append_history(
+                        current.get("_value_history"),
+                        {
+                            "at": stamp,
+                            "action": "resolve_conflict",
+                            "conflict_id": cid,
+                            "resolution": chosen,
+                            "previous_values": prev_vals,
+                            "source_id": current.get("_source_id"),
+                            "by": actor,
+                        },
+                    )
+                    self._update(con, table, rid, coerced, None, None, None, note, extra={"_value_history": hist})
+
+                con.execute(
+                    f"""
+                    UPDATE {CONFLICTS_TABLE}
+                    SET status = ?, resolution = ?, resolution_policy = ?, resolved_by = ?, resolved_at = ?, note = COALESCE(?, note)
+                    WHERE id = ?
+                    """,
+                    (new_status_val, chosen, policy_desc, actor, stamp, note, cid),
+                )
+
+                remaining = con.execute(
+                    f"SELECT COUNT(*) FROM {CONFLICTS_TABLE} WHERE table_name = ? AND record_id = ? AND status = 'open'",
+                    (table, rid),
+                ).fetchone()[0]
+                if remaining == 0:
+                    if authorize:
+                        con.execute(
+                            f"UPDATE {q(table)} SET _status = 'authorized', _authorized_by = ?, _authorized_at = ?, _updated_at = ? WHERE id = ?",
+                            (actor, stamp, stamp, rid),
+                        )
+                        rec_status = "authorized"
+                    else:
+                        con.execute(
+                            f"UPDATE {q(table)} SET _status = 'unverified', _updated_at = ? WHERE id = ? AND _status = 'disputed'",
+                            (stamp, rid),
+                        )
+                        rec_status = "unverified"
+                else:
+                    rec_status = "disputed"
+
+                resolved_items.append({
+                    "conflict_id": cid,
+                    "entity": row["entity"],
+                    "record_id": rid,
+                    "resolution": chosen,
+                    "record_status": rec_status,
+                    "resolved_by": actor,
+                    "resolved_at": stamp,
+                })
+
+        self._refresh(ds, tuple(touched))
+        self.store.log("conflicts", str(conflict_id) if conflict_id is not None else (entity or "all"), "resolve", {"resolved": len(resolved_items), "ties": len(unresolved_ties)})
+        self.index.sync()
+        return {
+            "resolved": resolved_items,
+            "resolved_count": len(resolved_items),
+            "unresolved_ties": unresolved_ties,
+        }
 
     # ------------------------------------------------------------- concepts
     def save_concept(
@@ -1103,7 +1925,18 @@ class Knowledge:
                 raise KnowledgeError(f"relation {r.get('relation')!r} must be a short snake_case verb such as {', '.join(SUGGESTED_RELATIONS[:6])}.")
             if not (r.get("target") or "").strip():
                 raise KnowledgeError("each relation needs a target Term name.")
-            rels.append({**r, "relation": rel})
+            entry = {**r, "relation": rel}
+            if entry.get("status") is not None:
+                entry["status"] = _validate_fact_status(entry["status"])
+            if entry.get("valid_from") is not None:
+                entry["valid_from"] = _coerce_temporal(entry["valid_from"], "valid_from")
+            if entry.get("valid_until") is not None:
+                entry["valid_until"] = _coerce_temporal(entry["valid_until"], "valid_until")
+            if entry.get("authorized_at") is not None:
+                entry["authorized_at"] = _coerce_temporal(entry["authorized_at"], "authorized_at")
+            if entry.get("status") == "authorized" and not entry.get("authorized_at"):
+                entry["authorized_at"] = now()
+            rels.append(entry)
 
         source_id = None
         replaced: list[dict[str, Any]] = []
@@ -1181,17 +2014,75 @@ class Knowledge:
             else:
                 target_id = target["id"]
             with self.store.tx() as con:
-                con.execute(
-                    """
-                    INSERT INTO term_relation (id, datasource_id, source_term_id, relation, target_term_id, description, source_id, evidence, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (source_term_id, relation, target_term_id)
-                    DO UPDATE SET description = COALESCE(excluded.description, description),
-                                  source_id = COALESCE(excluded.source_id, source_id),
-                                  evidence = COALESCE(excluded.evidence, evidence)
-                    """,
-                    (new_id("rel"), ds["id"], tid, r["relation"], target_id, r.get("description"), source_id, r.get("evidence"), stamp),
-                )
+                existing_rel = con.execute(
+                    "SELECT * FROM term_relation WHERE source_term_id = ? AND relation = ? AND target_term_id = ?",
+                    (tid, r["relation"], target_id),
+                ).fetchone()
+                if existing_rel is None:
+                    rel_status = r.get("status") or "unverified"
+                    con.execute(
+                        """
+                        INSERT INTO term_relation (
+                            id, datasource_id, source_term_id, relation, target_term_id,
+                            description, source_id, evidence,
+                            valid_from, valid_until, superseded_by, retracted_reason,
+                            value_history, status, authorized_by, authorized_at, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_id("rel"),
+                            ds["id"],
+                            tid,
+                            r["relation"],
+                            target_id,
+                            r.get("description"),
+                            source_id,
+                            r.get("evidence"),
+                            r.get("valid_from"),
+                            r.get("valid_until"),
+                            r.get("superseded_by"),
+                            r.get("retracted_reason"),
+                            None,
+                            rel_status,
+                            r.get("authorized_by"),
+                            r.get("authorized_at"),
+                            stamp,
+                        ),
+                    )
+                else:
+                    ex = dict(existing_rel)
+                    updates: dict[str, Any] = {}
+                    for col, new_val in (
+                        ("description", r.get("description")),
+                        ("source_id", source_id),
+                        ("evidence", r.get("evidence")),
+                        ("valid_from", r.get("valid_from")),
+                        ("valid_until", r.get("valid_until")),
+                        ("superseded_by", r.get("superseded_by")),
+                        ("retracted_reason", r.get("retracted_reason")),
+                        ("status", r.get("status")),
+                        ("authorized_by", r.get("authorized_by")),
+                        ("authorized_at", r.get("authorized_at")),
+                    ):
+                        if new_val is not None and new_val != ex.get(col):
+                            updates[col] = new_val
+                    if updates:
+                        prev_snapshot = {k: ex.get(k) for k in updates}
+                        updates["value_history"] = _append_history(
+                            ex.get("value_history"),
+                            {
+                                "at": stamp,
+                                "action": "update",
+                                "previous_values": prev_snapshot,
+                                "source_id": ex.get("source_id"),
+                            },
+                        )
+                        sets = ", ".join(f"{k} = ?" for k in updates)
+                        con.execute(
+                            f"UPDATE term_relation SET {sets} WHERE id = ?",
+                            (*updates.values(), ex["id"]),
+                        )
         removed = 0
         for r in remove_relations or []:
             target = self._find_term(ds, r.get("target") or "")
@@ -1275,15 +2166,23 @@ class Knowledge:
         return self.index.save_passages(passages, source, delete_ids, replace)
 
     def search_text(
-        self, query: str, kinds: list[str] | None = None, limit: int = 10, source: int | None = None, term: str | None = None
+        self,
+        query: str,
+        kinds: list[str] | None = None,
+        limit: int = 10,
+        source: int | None = None,
+        term: str | None = None,
+        authorized: bool = False,
     ) -> dict[str, Any]:
-        return self.index.search(query, kinds, limit, source, term)
+        return self.index.search(query, kinds, limit, source, term, authorized=authorized)
 
     # -------------------------------------------------------------- reading
     def relations_view(self, term_id: str) -> list[dict[str, Any]]:
         rows = self.store.all(
             """
-            SELECT r.relation, r.description, r.source_id, r.evidence,
+            SELECT r.id, r.relation, r.description, r.source_id, r.evidence,
+                   r.valid_from, r.valid_until, r.superseded_by, r.retracted_reason,
+                   r.value_history, r.status, r.authorized_by, r.authorized_at,
                    s.id AS from_id, s.name AS from_name, t.id AS to_id, t.name AS to_name
             FROM term_relation r JOIN term s ON s.id = r.source_term_id JOIN term t ON t.id = r.target_term_id
             WHERE r.source_term_id = ? OR r.target_term_id = ?
@@ -1294,7 +2193,7 @@ class Knowledge:
         out = []
         for r in rows:
             outgoing = r["from_id"] == term_id
-            item = {
+            item: dict[str, Any] = {
                 "direction": "outgoing" if outgoing else "incoming",
                 "relation": r["relation"],
                 "term": r["to_name"] if outgoing else r["from_name"],
@@ -1302,6 +2201,23 @@ class Knowledge:
             for k in ("description", "evidence", "source_id"):
                 if r.get(k) is not None:
                     item[k] = r[k]
+            extra_fields = (
+                "valid_from",
+                "valid_until",
+                "superseded_by",
+                "retracted_reason",
+                "authorized_by",
+                "authorized_at",
+                "value_history",
+            )
+            status = r.get("status") or "unverified"
+            has_governance = status != "unverified" or any(r.get(k) is not None for k in extra_fields)
+            if has_governance:
+                item["id"] = r["id"]
+                item["status"] = status
+                for k in extra_fields:
+                    if r.get(k) is not None:
+                        item[k] = r[k]
             out.append(item)
         return out
 
@@ -1359,6 +2275,8 @@ class Knowledge:
             if row is None:
                 raise KnowledgeError(f"No source matches {source!r}.")
             src = dict(row)
+            if "tags" in src:
+                src["tags"] = _parse_tags(src["tags"])
             derived = []
             for t in self.store.terms(ds["id"]):
                 spec = t.get("spec")
@@ -1438,10 +2356,67 @@ class Knowledge:
         }
 
 
+    def fact_tables(self, ds: dict[str, Any]) -> dict[str, str]:
+        """Map knowledge fact table names to their approval status column name."""
+        if not self.is_knowledge(ds) or not self.path.exists():
+            return {}
+        out: dict[str, str] = {"term_relations": "status", "passages": "status"}
+        for t in self.store.terms(ds["id"]):
+            spec = t.get("spec")
+            if spec and not is_builtin(t):
+                out[spec["table"]] = "_status"
+        return out
+
+    def disputed_summary(self, ds: dict[str, Any], tables: set[str] | list[str]) -> list[dict[str, Any]]:
+        """Return disputed fact counts for any queried knowledge fact tables."""
+        if not self.is_knowledge(ds) or not self.path.exists() or not tables:
+            return []
+        ftables = self.fact_tables(ds)
+        by_table_term = {
+            t["spec"]["table"]: t["name"]
+            for t in self.store.terms(ds["id"])
+            if t.get("spec") and not is_builtin(t)
+        }
+        findings: list[dict[str, Any]] = []
+        with self._write() as con:
+            has_conflicts = bool(
+                con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (CONFLICTS_TABLE,)).fetchone()
+            )
+            for tname in sorted(set(tables)):
+                status_col = ftables.get(tname)
+                if not status_col:
+                    continue
+                try:
+                    cols = {r[1] for r in con.execute(f"PRAGMA table_info({q(tname)})")}
+                    if status_col not in cols:
+                        continue
+                    n_disputed = con.execute(
+                        f"SELECT COUNT(*) FROM {q(tname)} WHERE {q(status_col)} = 'disputed'"
+                    ).fetchone()[0]
+                except sqlite3.OperationalError:
+                    continue
+                if n_disputed > 0:
+                    open_c = 0
+                    if has_conflicts:
+                        open_c = con.execute(
+                            f"SELECT COUNT(*) FROM {CONFLICTS_TABLE} WHERE table_name = ? AND status = 'open'",
+                            (tname,),
+                        ).fetchone()[0]
+                    findings.append({
+                        "table": tname,
+                        "entity": by_table_term.get(tname, tname),
+                        "disputed_count": n_disputed,
+                        "open_conflicts": open_c,
+                    })
+        return findings
+
+
 def _builtin_message(term: dict[str, Any]) -> str:
     table = (term.get("spec") or {}).get("table")
     if table == SOURCES_TABLE:
         return "Source is built in; describe sources through the source parameter of the write tools."
+    if table == CONFLICTS_TABLE:
+        return "Conflict is built in; inspect and resolve conflicts with list_conflicts and resolve_conflict."
     if table == "passages":
         return f"{term['name']} is built in; store passages with save_passages."
     return f"{term['name']} is built in and read-only; it mirrors or indexes what save_concept, define_entity and save_passages store."
