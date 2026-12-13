@@ -34,7 +34,7 @@
 - **Keep a personal knowledge base.** Share receipts, statements, papers, book notes or screenshots with your assistant; it reads them and stores the facts as records, the ideas as linked concepts, the passages worth finding again in a full-text index, and where each came from. The full originals stay in your Obsidian vault. Later questions get exact numbers, searchable quotes and links back to the original.
 
 > [!IMPORTANT]
-> **Pair it with [Ontology Anything](https://github.com/gogoymh/ontology-anything).** Its Rust CLI and HTTP/gRPC engine turn text, PDF, Office, HWP, code, chat exports, archives, images, audio and video into a schema-checked ontology, with the page, slide, cell, line or timestamp behind every fact. Ask it for `-f auto_ontology_mcp` and the output comes in this server's shape: records, concepts, passages and glossary terms, with `_locator` pointing back into the source.
+> **Pair it with [Ontology Anything](https://github.com/gogoymh/ontology-anything).** Its Rust CLI and HTTP/gRPC engine turn text, PDF, Office, OpenDocument, HWP, SQLite databases, SQL schemas, code, chat exports, feeds, BibTeX, maps, ZIP/TAR archives, images, audio and video into a schema-checked ontology, with the page, slide, cell, line or timestamp behind every fact. Ask it for `-f auto_ontology_mcp` and the output comes in this server's shape: records, concepts (with `valid_from`/`valid_until` on temporal relations), passages, glossary terms and `held` facts, with `_locator` pointing back into the source.
 >
 > ```bash
 > ontology-anything extract demo.mp4 -f auto_ontology_mcp -o demo.json

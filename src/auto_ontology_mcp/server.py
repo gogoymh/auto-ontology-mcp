@@ -148,8 +148,8 @@ class RelationInput(BaseModel):
     target: str = Field(description="Target Term name; created as an empty concept if it does not exist yet.")
     description: str | None = Field(default=None, description="Optional brief explanation of how the source Term relates to the target Term.")
     evidence: str | None = Field(default=None, description="Quote that supports the link.")
-    valid_from: str | None = Field(default=None, description="ISO date or datetime when this relation became valid (e.g. '2025-01-01').")
-    valid_until: str | None = Field(default=None, description="ISO date or datetime when this relation stopped being valid.")
+    valid_from: str | int | None = Field(default=None, description="ISO year, year-month, date, or datetime when this relation became valid (e.g. '2025', '2025-01', or '2025-01-01').")
+    valid_until: str | int | None = Field(default=None, description="ISO year, year-month, date, or datetime when this relation stopped being valid.")
     superseded_by: str | None = Field(default=None, description="Relation id that superseded this relation.")
     retracted_reason: str | None = Field(default=None, description="Explanation recorded when this relation is retracted.")
     status: Literal["unverified", "disputed", "authorized", "superseded", "retracted"] | None = Field(
