@@ -95,6 +95,8 @@ class SourceInput(BaseModel):
     original: str | None = Field(default=None, description="Path of the original that is already in the Obsidian vault, relative to the vault, e.g. 'Clippings/Article.md'.")
     original_text: str | None = Field(default=None, description="Full markdown text saved as a new note in the vault's originals folder; passing updated text creates a new note and keeps the old one.")
     original_file: str | None = Field(default=None, description="Absolute path of a local file (PDF, image, document) to copy into the vault as the original; changed files are copied beside the old one.")
+    tags: list[str] | dict[str, Any] | None = Field(default=None, description="Classification tags for this source (e.g. ['official', 'filing'] or {'team': 'platform'}), stored as JSON for conflict resolution priority.")
+    authority: str | None = Field(default=None, description="Authority grade of this source (e.g. 'official', 'primary', 'secondary', 'unverified', or a numeric rank).")
 
 
 class PassageInput(BaseModel):
@@ -105,6 +107,11 @@ class PassageInput(BaseModel):
     terms: list[str] | None = Field(default=None, description="Terms (concepts or entities) the passage is about; missing ones are created as empty concepts.")
     note: str | None = Field(default=None, description="Optional caveat or personal comment attached to this passage.")
     id: int | None = Field(default=None, description="Existing passage id to update in place.")
+    status: Literal["unverified", "disputed", "authorized", "superseded", "retracted"] | None = Field(
+        default=None, description="Fact-level approval status for this passage: unverified, disputed, authorized, superseded, or retracted."
+    )
+    authorized_by: str | None = Field(default=None, description="Reviewer or authority who approved this passage.")
+    authorized_at: str | None = Field(default=None, description="ISO 8601 timestamp when this passage was authorized.")
 
 
 class RelationInput(BaseModel):
@@ -112,6 +119,15 @@ class RelationInput(BaseModel):
     target: str = Field(description="Target Term name; created as an empty concept if it does not exist yet.")
     description: str | None = Field(default=None, description="Optional brief explanation of how the source Term relates to the target Term.")
     evidence: str | None = Field(default=None, description="Quote that supports the link.")
+    valid_from: str | None = Field(default=None, description="ISO date or datetime when this relation became valid (e.g. '2025-01-01').")
+    valid_until: str | None = Field(default=None, description="ISO date or datetime when this relation stopped being valid.")
+    superseded_by: str | None = Field(default=None, description="Relation id that superseded this relation.")
+    retracted_reason: str | None = Field(default=None, description="Explanation recorded when this relation is retracted.")
+    status: Literal["unverified", "disputed", "authorized", "superseded", "retracted"] | None = Field(
+        default=None, description="Fact-level approval status for this relation: unverified, disputed, authorized, superseded, or retracted."
+    )
+    authorized_by: str | None = Field(default=None, description="Reviewer or authority who approved this relation.")
+    authorized_at: str | None = Field(default=None, description="ISO 8601 timestamp when this relation was authorized.")
 
 
 class RelationRef(BaseModel):
@@ -173,7 +189,7 @@ TOOL_GROUPS: dict[str, str] = {
         "model",
     ),
     **dict.fromkeys(
-        ["define_entity", "add_records", "edit_records", "save_concept", "save_passages", "search_text", "get_source",
+        ["define_entity", "add_records", "edit_records", "list_conflicts", "resolve_conflict", "save_concept", "save_passages", "search_text", "get_source",
          "list_terms", "recent_changes", "export_wiki"],
         "knowledge",
     ),
@@ -386,8 +402,8 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         ],
         source: SourceArg = None,
         on_conflict: Annotated[
-            Literal["update", "skip", "error"],
-            Field(description="Conflict policy when a record matches an existing row by natural keys or identical values: 'update', 'skip', or 'error'."),
+            Literal["update", "skip", "error", "flag"],
+            Field(description="Conflict policy when a record matches an existing row by natural keys or identical values: 'update', 'skip', 'error', or 'flag' (preserve both values in conflicts and mark disputed)."),
         ] = "update",
         create_missing_refs: Annotated[bool, Field(description="Set true to auto-create referenced entity rows (e.g. a new merchant or author) by name.")] = True,
     ) -> dict[str, Any]:
@@ -399,16 +415,44 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
     def edit_records(
         entity: Annotated[str, Field(description="Knowledge entity (Term) name whose records to modify, e.g. 'Receipt'.")],
         action: Annotated[
-            Literal["update", "delete"],
-            Field(description="Operation to perform on the specified record ids: 'update' fields or 'delete' permanently."),
+            Literal["update", "delete", "authorize", "supersede", "retract"],
+            Field(description="Operation to perform on the specified record ids: 'update' fields, 'delete' permanently, 'authorize' facts, 'supersede' with a replacement record, or 'retract' with a reason."),
         ],
         ids: Annotated[list[int], Field(description="Integer record ids to modify (find them with run_sql or get_source).")],
-        values: Annotated[dict[str, Any] | None, Field(description="For action='update': column values to set; may include _locator, _evidence, and _note.")] = None,
+        values: Annotated[dict[str, Any] | None, Field(description="For update/authorize/supersede/retract: column values and metadata (_locator, _evidence, _note, _valid_from, _valid_until, _status, _authorized_by, _superseded_by, _retracted_reason).")] = None,
         source: SourceArg = None,
     ) -> dict[str, Any]:
-        """Update specific fields or permanently delete existing knowledge entity records by integer id. Use after locating row ids with run_sql or get_source; use add_records to insert or upsert new rows and define_entity to alter columns or drop the whole entity. action='update' modifies only the supplied columns and provenance fields; action='delete' is permanent, requires user confirmation, and fails if other records reference any target row."""
+        """Update specific fields, transition fact approval/lineage state, or permanently delete existing knowledge entity records by integer id. Use after locating row ids with run_sql or get_source; use add_records to insert or upsert new rows and define_entity to alter columns or drop the whole entity. action='update' modifies supplied columns while recording value history; authorize/supersede/retract manage fact governance and lineage; action='delete' is permanent and fails if referenced."""
         src = source.model_dump(exclude_none=True) if isinstance(source, SourceInput) else source
         return svc.knowledge.edit_records(entity, action, ids, values, src)
+
+    @tool(READ, title="List fact conflicts across sources")
+    def list_conflicts(
+        entity: Annotated[str | None, Field(description="Optional knowledge entity name to filter conflicts (e.g. 'Company').")] = None,
+        status: Annotated[Literal["open", "resolved", "dismissed", "all"], Field(description="Filter conflicts by status: 'open', 'resolved', 'dismissed', or 'all'.")] = "open",
+        record_id: Annotated[int | None, Field(ge=1, description="Optional integer record id to inspect conflicts for one specific row.")] = None,
+        limit: Annotated[int, Field(ge=1, le=500, description="Maximum conflict rows to return (1-500).")] = 50,
+    ) -> dict[str, Any]:
+        """List stored fact conflicts recorded by add_records with on_conflict='flag' when multiple sources disagree on the same entity record. Returns both existing and incoming values, source tags, authority grades, locators, and evidence quotes. Use before resolve_conflict to review disputed facts; use get_source to inspect full provenance for either source."""
+        return svc.knowledge.list_conflicts(entity, status, record_id, limit)
+
+    @tool(WRITE, title="Update and resolve fact conflicts")
+    def resolve_conflict(
+        conflict_id: Annotated[int | None, Field(ge=1, description="Integer conflict id from list_conflicts; omit with decision='policy' to resolve all open conflicts matching entity.")] = None,
+        decision: Annotated[
+            Literal["policy", "keep_existing", "accept_incoming", "custom", "dismiss"],
+            Field(description="Resolution mode: 'policy' (rank by tag_priority and source authority), 'keep_existing', 'accept_incoming', 'custom', or 'dismiss'."),
+        ] = "policy",
+        tag_priority: Annotated[list[str] | None, Field(description="Ordered list of source tags from highest to lowest priority for policy resolution (e.g. ['official', 'filing', 'blog']).")] = None,
+        use_authority: Annotated[bool, Field(description="Set true to compare source authority grades when tag_priority ties or is omitted.")] = True,
+        custom_values: Annotated[dict[str, Any] | None, Field(description="Custom column values to write when decision='custom'.")] = None,
+        resolved_by: Annotated[str | None, Field(description="Reviewer name or policy identifier recorded on the resolved conflict and authorized fact.")] = None,
+        authorize: Annotated[bool, Field(description="Set true to mark the record as authorized once no open conflicts remain on it.")] = False,
+        note: Annotated[str | None, Field(description="Optional review note explaining why this resolution was chosen.")] = None,
+        entity: Annotated[str | None, Field(description="Optional entity name filter when resolving multiple open conflicts by policy.")] = None,
+    ) -> dict[str, Any]:
+        """Update and resolve open fact conflicts recorded by add_records(on_conflict='flag') using either a source tag/authority priority policy or manual human review. Use after inspecting candidates with list_conflicts; writes winning values while preserving replaced values in _value_history and optionally marks the record authorized once all its conflicts are settled."""
+        return svc.knowledge.resolve_conflict(conflict_id, decision, tag_priority, use_authority, custom_values, resolved_by, authorize, note, entity)
 
     @tool(WRITE, title="Create or update a knowledge concept")
     def save_concept(
@@ -456,9 +500,10 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         source: Annotated[int | None, Field(ge=1, description="Restrict results to passages belonging to this integer source id.")] = None,
         term: Annotated[str | None, Field(description="Restrict results to passages linked to this Term name.")] = None,
         limit: Annotated[int, Field(ge=1, le=50, description="Maximum ranked hits to return (1-50).")] = 10,
+        authorized: Annotated[bool, Field(description="Set true to return only authorized facts and exclude unverified or disputed hits.")] = False,
     ) -> dict[str, Any]:
-        """Run BM25 full-text, compound-substring, and optional local hybrid vector search across knowledge store passages, Term bodies, and sources. Use when searching inside stored prose or quotes; use search_ontology to search structured schema catalogs across any datasource, and get_source to inspect everything from one source. Strips Korean particles, falls back to any-word matching, and fuses local embeddings via RRF when the semantic extra is installed. Returns ranked snippets, Obsidian [[links]], fts_query, and a SQL example."""
-        return svc.knowledge.search_text(query, list(kinds) if kinds else None, limit, source, term)
+        """Run BM25 full-text, compound-substring, and optional local hybrid vector search across knowledge store passages, Term bodies, and sources. Use when searching inside stored prose or quotes; use search_ontology to search structured schema catalogs across any datasource, and get_source to inspect everything from one source. Strips Korean particles, falls back to any-word matching, and fuses local embeddings via RRF when the semantic extra is installed. Returns ranked snippets, disputed warnings, Obsidian [[links]], fts_query, and a SQL example."""
+        return svc.knowledge.search_text(query, list(kinds) if kinds else None, limit, source, term, authorized=authorized)
 
     @tool(READ, title="Inspect a knowledge source and provenance")
     def get_source(
@@ -550,9 +595,10 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         terms: Annotated[list[str], Field(description="List of Term names, synonyms, or ids needed to answer the question.")],
         question: Annotated[str | None, Field(description="User question used to retrieve matching verified example SQL queries.")] = None,
         datasource: DatasourceArg = None,
+        authorized: Annotated[bool, Field(description="Set true to filter concept relations to authorized facts and include authorized-only SQL guidance.")] = False,
     ) -> dict[str, Any]:
         """Assemble everything needed to write SQL for a set of Terms: qualified tables, mapped columns with sample values/formats, SQL attributes, the connecting join path (with FROM/JOIN SQL and role notes), verified example queries, glossary entries, and dialect rules. Call after check_answerable instead of calling get_term, describe_table, and find_join_path separately; use lookup_values next for exact filter literals. Lists unknown inputs under unresolved with suggestions, and fails if zero Terms resolve."""
-        return svc.get_query_context(terms, question, datasource)
+        return svc.get_query_context(terms, question, datasource, authorized=authorized)
 
     @tool(READ_DB, title="Look up stored values in a column")
     def lookup_values(
@@ -585,9 +631,10 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         ] = None,
         max_rows: Annotated[int, Field(ge=1, description="Maximum rows to return (>= 1; capped by the server's AUTO_ONTOLOGY_MAX_ROWS limit).")] = 100,
         datasource: DatasourceArg = None,
+        authorized: Annotated[bool, Field(description="Set true to restrict knowledge-store fact tables in the query to authorized rows only.")] = False,
     ) -> dict[str, Any]:
         """Execute one read-only SELECT query against a registered datasource and return columns, rows, row_count, truncated flag, relied-on Terms (with draft/certified status), and warnings. Call after validate_sql passes; use lookup_values to inspect single-column values instead. Refuses writes, DDL, multiple statements, and uncataloged tables on a read-only connection, and logs the query with question for provenance."""
-        return svc.run_sql(sql, question, max_rows, datasource)
+        return svc.run_sql(sql, question, max_rows, datasource, authorized=authorized)
 
     @tool(WRITE_DB, title="Save a verified example SQL query")
     def save_example_query(
