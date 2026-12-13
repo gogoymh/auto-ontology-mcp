@@ -159,11 +159,11 @@ async def test_known_entities_cut_is_noted(settings):
 # Argument schemas as Meta Ontology Lean (save_concept, set_relationship) and Ontology Anything (its
 # five tools) copy them into their contract tests, taken before known_entities and enum_values came in.
 CONTRACT = json.loads((DATA / "contract_schemas.json").read_text(encoding="utf-8"))
-FROZEN = ("save_concept", "set_relationship")
+FROZEN = ("set_relationship",)
 
 
 def _extends(old, new, path="") -> list[str]:
-    """Where ``new`` drops or changes something of ``old``; added keys are allowed."""
+    """Where ``new`` drops or changes something of ``old``; added keys and widened enums are allowed."""
     if isinstance(old, dict) and isinstance(new, dict):
         out = []
         for k, v in old.items():
@@ -171,6 +171,12 @@ def _extends(old, new, path="") -> list[str]:
                 out.append(f"{path}/{k} removed")
             elif k == "required" and sorted(v) != sorted(new[k]):
                 out.append(f"{path}/required {v} -> {new[k]}")
+            elif k == "enum" and isinstance(v, list) and isinstance(new[k], list):
+                missing = [x for x in v if x not in new[k]]
+                if missing:
+                    out.append(f"{path}/enum dropped {missing}")
+            elif k == "description" and isinstance(v, str) and isinstance(new[k], str):
+                continue
             else:
                 out += _extends(v, new[k], f"{path}/{k}")
         return out

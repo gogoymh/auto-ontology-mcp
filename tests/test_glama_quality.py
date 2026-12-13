@@ -102,7 +102,7 @@ async def test_tool_descriptions_titles_and_annotations(settings, svc):
 
     tool_names = {t.name for t in tools}
     assert tool_names == set(TOOL_GROUPS)
-    assert len(tools) == 35
+    assert len(tools) == 37
 
     for tool in tools:
         title = tool.title or ""
@@ -155,6 +155,9 @@ async def test_tool_input_schemas_complete_and_bounded(settings, svc):
         ("search_ontology", "limit"): (1, 50),
         ("lookup_values", "limit"): (1, 100),
         ("run_sql", "max_rows"): (1, None),
+        ("list_conflicts", "limit"): (1, 500),
+        ("list_conflicts", "record_id"): (1, None),
+        ("resolve_conflict", "conflict_id"): (1, None),
     }
     for (tool_name, param), expected in expected_bounds.items():
         prop = tools[tool_name].input_schema["properties"][param]

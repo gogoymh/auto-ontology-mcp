@@ -21,6 +21,7 @@ found by a LIKE pass that runs next to the FTS query.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from typing import TYPE_CHECKING, Any
@@ -69,6 +70,9 @@ TABLES_DDL = (
         locator TEXT,
         text TEXT NOT NULL,
         note TEXT,
+        status TEXT NOT NULL DEFAULT 'unverified',
+        authorized_by TEXT,
+        authorized_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     )
@@ -104,6 +108,14 @@ TABLES_DDL = (
         description TEXT,
         source_id INTEGER REFERENCES sources(id),
         evidence TEXT,
+        valid_from TEXT,
+        valid_until TEXT,
+        superseded_by TEXT,
+        retracted_reason TEXT,
+        value_history TEXT,
+        status TEXT NOT NULL DEFAULT 'unverified',
+        authorized_by TEXT,
+        authorized_at TEXT,
         created_at TEXT
     )
     """,
@@ -205,6 +217,9 @@ BUILTINS: dict[str, dict[str, Any]] = {
             _col("locator", "text", "Locator", "Page, timestamp or line in the original."),
             _col("text", "text", "Passage Text"),
             _col("note", "text", "Passage Note"),
+            _col("status", "text", "Approval Status", "unverified, disputed, authorized, superseded or retracted."),
+            _col("authorized_by", "text", "Authorized By"),
+            _col("authorized_at", "datetime", "Authorized At"),
             _col("created_at", "datetime", "Created At"),
             _col("updated_at", "datetime", "Updated At"),
         ],
@@ -253,6 +268,41 @@ BUILTINS: dict[str, dict[str, Any]] = {
             _col("description", "text", "Relation Description"),
             _col("source_id", "integer", "Source ID", "Source that supports the link (sources.id)."),
             _col("evidence", "text", "Evidence", "Quote that supports the link."),
+            _col("valid_from", "datetime", "Valid From"),
+            _col("valid_until", "datetime", "Valid Until"),
+            _col("superseded_by", "text", "Superseded By"),
+            _col("retracted_reason", "text", "Retracted Reason"),
+            _col("value_history", "text", "Value History", "JSON list of previous relation states."),
+            _col("status", "text", "Approval Status", "unverified, disputed, authorized, superseded or retracted."),
+            _col("authorized_by", "text", "Authorized By"),
+            _col("authorized_at", "datetime", "Authorized At"),
+            _col("created_at", "datetime", "Created At"),
+        ],
+    },
+    "conflicts": {
+        "name": "Fact Conflict",
+        "synonyms": ["충돌"],
+        "description": "Conflicting values recorded by add_records(on_conflict='flag') when two sources disagree on the same entity record. Inspect with list_conflicts and resolve with resolve_conflict.",
+        "columns": [
+            _col("id", "integer", "Conflict ID"),
+            _col("entity", "text", "Entity"),
+            _col("table_name", "text", "Table Name"),
+            _col("record_id", "integer", "Record ID"),
+            _col("field_name", "text", "Field Name"),
+            _col("status", "text", "Conflict Status", "open, resolved or dismissed."),
+            _col("existing_values", "text", "Existing Values"),
+            _col("incoming_values", "text", "Incoming Values"),
+            _col("existing_source_id", "integer", "Existing Source ID"),
+            _col("incoming_source_id", "integer", "Incoming Source ID"),
+            _col("existing_locator", "text", "Existing Locator"),
+            _col("incoming_locator", "text", "Incoming Locator"),
+            _col("existing_evidence", "text", "Existing Evidence"),
+            _col("incoming_evidence", "text", "Incoming Evidence"),
+            _col("resolution", "text", "Resolution"),
+            _col("resolution_policy", "text", "Resolution Policy"),
+            _col("resolved_by", "text", "Resolved By"),
+            _col("resolved_at", "datetime", "Resolved At"),
+            _col("note", "text", "Note"),
             _col("created_at", "datetime", "Created At"),
         ],
     },
@@ -416,15 +466,42 @@ class TextIndex:
         """Create the index tables and their built-in Terms; cheap once done in this process."""
         if self._ready == str(self.k.path) and self.k.path.exists():
             return
-        from .knowledge import SOURCES_TABLE  # noqa: PLC0415 (circular import)
+        from .knowledge import CONFLICTS_DDL, SOURCES_TABLE  # noqa: PLC0415 (circular import)
 
+        migrated = False
         with self.k._write() as con:
             before = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             source_cols = {r[1] for r in con.execute(f"PRAGMA table_info({SOURCES_TABLE})")}
-            if "original" not in source_cols:
-                con.execute(f"ALTER TABLE {SOURCES_TABLE} ADD COLUMN original TEXT")
+            for col_name, col_ddl in (("original", "TEXT"), ("tags", "TEXT"), ("authority", "TEXT")):
+                if col_name not in source_cols:
+                    con.execute(f"ALTER TABLE {SOURCES_TABLE} ADD COLUMN {col_name} {col_ddl}")
+                    migrated = True
+            con.execute(CONFLICTS_DDL)
             for ddl in TABLES_DDL + INDEX_DDL:
                 con.execute(ddl)
+            passage_cols = {r[1] for r in con.execute(f"PRAGMA table_info({PASSAGES})")}
+            for col_name, col_ddl in (
+                ("status", "TEXT NOT NULL DEFAULT 'unverified'"),
+                ("authorized_by", "TEXT"),
+                ("authorized_at", "TEXT"),
+            ):
+                if col_name not in passage_cols:
+                    con.execute(f"ALTER TABLE {PASSAGES} ADD COLUMN {col_name} {col_ddl}")
+                    migrated = True
+            rel_cols = {r[1] for r in con.execute(f"PRAGMA table_info({TERM_RELATIONS})")}
+            for col_name, col_ddl in (
+                ("valid_from", "TEXT"),
+                ("valid_until", "TEXT"),
+                ("superseded_by", "TEXT"),
+                ("retracted_reason", "TEXT"),
+                ("value_history", "TEXT"),
+                ("status", "TEXT NOT NULL DEFAULT 'unverified'"),
+                ("authorized_by", "TEXT"),
+                ("authorized_at", "TEXT"),
+            ):
+                if col_name not in rel_cols:
+                    con.execute(f"ALTER TABLE {TERM_RELATIONS} ADD COLUMN {col_name} {col_ddl}")
+                    migrated = True
             if self.fts_available():
                 for ddl in FTS_DDL:
                     con.execute(ddl)
@@ -446,7 +523,7 @@ class TextIndex:
             after = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         names = {t["name"] for t in self.store.terms(ds["id"])}
         missing = [table for table, b in BUILTINS.items() if b["name"] not in names and table in after]
-        if after - before or "original" not in source_cols or missing:
+        if after - before or migrated or missing:
             self.k._refresh(ds)
             self.k._ensure_source_term(ds)
             for table, b in BUILTINS.items():
@@ -572,10 +649,22 @@ class TextIndex:
         )
         _apply_diff(
             con, TERM_RELATIONS, ("id",),
-            ("from_term_id", "from_term", "relation", "to_term_id", "to_term", "description", "source_id", "evidence", "created_at"),
+            (
+                "from_term_id", "from_term", "relation", "to_term_id", "to_term",
+                "description", "source_id", "evidence",
+                "valid_from", "valid_until", "superseded_by", "retracted_reason",
+                "value_history", "status", "authorized_by", "authorized_at",
+                "created_at",
+            ),
             {
-                (r["id"],): (r["source_term_id"], r["from_name"], r["relation"], r["target_term_id"], r["to_name"],
-                             r.get("description"), r.get("source_id"), r.get("evidence"), r.get("created_at"))
+                (r["id"],): (
+                    r["source_term_id"], r["from_name"], r["relation"], r["target_term_id"], r["to_name"],
+                    r.get("description"), r.get("source_id"), r.get("evidence"),
+                    r.get("valid_from"), r.get("valid_until"), r.get("superseded_by"), r.get("retracted_reason"),
+                    json.dumps(r["value_history"], ensure_ascii=False, default=str) if isinstance(r.get("value_history"), list) else r.get("value_history"),
+                    r.get("status") or "unverified", r.get("authorized_by"), r.get("authorized_at"),
+                    r.get("created_at"),
+                )
                 for r in rels if r["source_term_id"] in terms and r["target_term_id"] in terms
             },
         )
@@ -703,8 +792,20 @@ class TextIndex:
                 result["deleted"] = delete_ids
             for p in prepared:
                 stamp = now()
-                values = {"kind": p["kind"], "heading": p.get("heading") or None, "locator": p.get("locator") or None,
-                          "text": p["text"], "note": p.get("note") or None}
+                values: dict[str, Any] = {
+                    "kind": p["kind"], "heading": p.get("heading") or None, "locator": p.get("locator") or None,
+                    "text": p["text"], "note": p.get("note") or None,
+                }
+                if p.get("status") is not None:
+                    from .knowledge import _validate_fact_status  # noqa: PLC0415
+
+                    values["status"] = _validate_fact_status(p["status"])
+                    if values["status"] == "authorized" and not p.get("authorized_at"):
+                        values["authorized_at"] = stamp
+                if p.get("authorized_by") is not None:
+                    values["authorized_by"] = str(p["authorized_by"]).strip() or None
+                if p.get("authorized_at") is not None:
+                    values["authorized_at"] = str(p["authorized_at"]).strip() or None
                 pid = int(p["id"]) if p.get("id") is not None else None
                 if pid is None:
                     row = con.execute(
@@ -713,8 +814,13 @@ class TextIndex:
                     pid = int(row["id"]) if row else None
                 if pid is None:
                     cur = con.execute(
-                        f"INSERT INTO {PASSAGES} (source_id, kind, heading, locator, text, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (source_id, values["kind"], values["heading"], values["locator"], values["text"], values["note"], stamp, stamp),
+                        f"INSERT INTO {PASSAGES} (source_id, kind, heading, locator, text, note, status, authorized_by, authorized_at, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            source_id, values["kind"], values["heading"], values["locator"], values["text"], values["note"],
+                            values.get("status") or "unverified", values.get("authorized_by"), values.get("authorized_at"),
+                            stamp, stamp,
+                        ),
                     )
                     pid = int(cur.lastrowid)
                     result["inserted"].append(pid)
@@ -800,6 +906,7 @@ class TextIndex:
         term: str | None = None,
         *,
         min_similarity: float | None = None,
+        authorized: bool = False,
     ) -> dict[str, Any]:
         ds = self.k.ds(create=False)
         words = query_words(query)
@@ -824,7 +931,7 @@ class TextIndex:
                 raise KnowledgeError(f"No Term named {term!r}.")
             term_id = t["id"]
         mode = "all words"
-        fetch_limit = max(limit * 3, 25) if semantic_on else limit
+        fetch_limit = max(limit * 3, 25) if (semantic_on or authorized) else limit
         with self.k._write() as con:
             hits = self._search(con, words, wanted, fetch_limit, source, term_id, any_word=False)
             if not hits and len(words) > 1:
@@ -851,6 +958,10 @@ class TextIndex:
         else:
             hits.sort(key=lambda h: -h["score"])
 
+        warnings: list[str] = []
+        with self.k._write() as con:
+            hits, warnings = self._apply_governance(con, ds, hits, authorized=authorized)
+
         fq = fts_query(words, any_word=mode == "any word")
         out: dict[str, Any] = {
             "query": query,
@@ -865,13 +976,153 @@ class TextIndex:
                 f"WHERE passages_fts MATCH '{fq.replace(chr(39), chr(39) * 2)}' ORDER BY bm25(passages_fts) LIMIT 20"
             ),
         }
-        if not hits:
+        if authorized:
+            out["authorized_only"] = True
+        if warnings:
+            out["warnings"] = warnings
+        if not out["hits"]:
             out["hint"] = (
                 "Nothing matched lexically or semantically. Try other words, a synonym or a translation."
                 if semantic_on
                 else "Nothing matched. Try the words as written in the source, a synonym or a translation."
             )
         return out
+
+    def _apply_governance(
+        self,
+        con: sqlite3.Connection,
+        ds: dict[str, Any],
+        hits: list[dict[str, Any]],
+        *,
+        authorized: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Attach disputed warnings to search hits and optionally filter to authorized facts."""
+        from .knowledge import CONFLICTS_TABLE, is_builtin, q  # noqa: PLC0415
+
+        if not hits:
+            return hits, []
+
+        # Collect open-conflict source IDs and disputed entity tables / terms.
+        disputed_sources: set[int] = set()
+        has_conflicts = bool(
+            con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (CONFLICTS_TABLE,)).fetchone()
+        )
+        if has_conflicts:
+            for r in con.execute(
+                f"SELECT existing_source_id, incoming_source_id FROM {CONFLICTS_TABLE} WHERE status = 'open'"
+            ):
+                if r["existing_source_id"] is not None:
+                    disputed_sources.add(int(r["existing_source_id"]))
+                if r["incoming_source_id"] is not None:
+                    disputed_sources.add(int(r["incoming_source_id"]))
+
+        disputed_terms: dict[str, int] = {}
+        authorized_terms: set[str] = set()
+        authorized_sources: set[int] = set()
+        for t in self.store.terms(ds["id"]):
+            if is_builtin(t):
+                continue
+            tid = t["id"]
+            if t.get("status") == "certified":
+                authorized_terms.add(tid)
+            spec = t.get("spec")
+            if spec:
+                tname = spec["table"]
+                try:
+                    cols = {r[1] for r in con.execute(f"PRAGMA table_info({q(tname)})")}
+                    if "_status" in cols:
+                        n_disp = con.execute(f"SELECT COUNT(*) FROM {q(tname)} WHERE _status = 'disputed'").fetchone()[0]
+                        if n_disp:
+                            disputed_terms[tid] = disputed_terms.get(tid, 0) + n_disp
+                        auth_rows = con.execute(f"SELECT DISTINCT _source_id FROM {q(tname)} WHERE _status = 'authorized'").fetchall()
+                        if auth_rows:
+                            authorized_terms.add(tid)
+                            for ar in auth_rows:
+                                if ar[0] is not None:
+                                    authorized_sources.add(int(ar[0]))
+                except sqlite3.OperationalError:
+                    pass
+
+        try:
+            for r in con.execute(
+                f"SELECT from_term_id, to_term_id, source_id, status FROM {TERM_RELATIONS} WHERE status IN ('disputed', 'authorized')"
+            ):
+                if r["status"] == "disputed":
+                    disputed_terms[r["from_term_id"]] = disputed_terms.get(r["from_term_id"], 0) + 1
+                    disputed_terms[r["to_term_id"]] = disputed_terms.get(r["to_term_id"], 0) + 1
+                    if r["source_id"] is not None:
+                        disputed_sources.add(int(r["source_id"]))
+                elif r["status"] == "authorized":
+                    authorized_terms.add(r["from_term_id"])
+                    authorized_terms.add(r["to_term_id"])
+                    if r["source_id"] is not None:
+                        authorized_sources.add(int(r["source_id"]))
+        except sqlite3.OperationalError:
+            pass
+
+        passage_status: dict[int, str] = {}
+        passage_term_ids: dict[int, set[str]] = {}
+        pids = [h["passage_id"] for h in hits if h["kind"] == "passage"]
+        if pids:
+            marks = ",".join("?" for _ in pids)
+            for r in con.execute(f"SELECT id, status, source_id FROM {PASSAGES} WHERE id IN ({marks})", pids):
+                passage_status[int(r["id"])] = r["status"] or "unverified"
+                if r["status"] == "authorized" and r["source_id"] is not None:
+                    authorized_sources.add(int(r["source_id"]))
+            for r in con.execute(f"SELECT passage_id, term_id FROM {PASSAGE_TERMS} WHERE passage_id IN ({marks})", pids):
+                passage_term_ids.setdefault(int(r["passage_id"]), set()).add(r["term_id"])
+
+        filtered: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        for h in hits:
+            kind = h["kind"]
+            is_disputed = False
+            is_authorized = False
+            if kind == "passage":
+                pid = int(h["passage_id"])
+                pstat = passage_status.get(pid, "unverified")
+                h["fact_status"] = pstat
+                linked_tids = passage_term_ids.get(pid, set())
+                is_disputed = (
+                    pstat == "disputed"
+                    or int(h["source_id"]) in disputed_sources
+                    or any(tid in disputed_terms for tid in linked_tids)
+                )
+                is_authorized = pstat == "authorized"
+                if is_disputed:
+                    h["disputed"] = True
+                    if not authorized:
+                        warnings.append(
+                            f"Passage {pid} (source {h['source_id']}) is linked to disputed facts; review with list_conflicts or pass authorized=true."
+                        )
+            elif kind == "term":
+                tid = h["term_id"]
+                is_disputed = tid in disputed_terms
+                is_authorized = tid in authorized_terms and not is_disputed
+                if is_disputed:
+                    h["disputed"] = True
+                    h["disputed_count"] = disputed_terms[tid]
+                    if not authorized:
+                        warnings.append(
+                            f"Term '{h['name']}' has {disputed_terms[tid]} disputed fact(s); review with list_conflicts or pass authorized=true."
+                        )
+            elif kind == "source":
+                sid = int(h["source_id"])
+                is_disputed = sid in disputed_sources
+                is_authorized = sid in authorized_sources and not is_disputed
+                if is_disputed:
+                    h["disputed"] = True
+                    if not authorized:
+                        warnings.append(
+                            f"Source '{h['title']}' (id {sid}) is involved in unresolved fact conflicts; review with list_conflicts."
+                        )
+
+            if authorized and not is_authorized:
+                continue
+            filtered.append(h)
+
+        # Deduplicate warnings while preserving order.
+        return filtered, list(dict.fromkeys(warnings))
 
     @staticmethod
     def _hit_key(hit: dict[str, Any]) -> str:
