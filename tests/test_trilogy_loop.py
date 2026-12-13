@@ -187,3 +187,230 @@ async def test_contract_argument_schemas_only_grow(settings):
             assert tools[name] == old, f"{name}'s argument schema changed; Meta Ontology Lean's contract test copies it"
         else:
             assert _extends(old, tools[name]) == [], f"{name} changed an existing argument field"
+
+
+# Exact `auto_ontology_mcp` contract 1.2 example from Ontology Anything's README.
+UPSTREAM_README_EXAMPLE = {
+    "meta": {
+        "input_modality": "text",
+        "schema_mode": "hybrid",
+        "extraction_strategy": "grounded_v17",
+        "cache_hit": False,
+        "provider": "openrouter",
+        "model_used": "google/gemini-2.5-flash-lite",
+        "elapsed_ms": 380,
+        "ai_calls": 1,
+        "route": "small",
+        "contract": "auto-ontology-mcp",
+        "contract_version": "1.2",
+    },
+    "source": {
+        "title": "Architecture Review Note",
+        "kind": "text",
+        "author": "Alex Chen",
+    },
+    "entities": [
+        {
+            "name": "Person",
+            "table": "persons",
+            "description": "Team member or stakeholder mentioned in the source",
+            "keys": ["name"],
+            "columns": [
+                {"name": "name", "type": "text", "display_name": "Name", "required": True},
+                {"name": "role", "type": "text", "display_name": "Role", "required": False},
+            ],
+        }
+    ],
+    "records": [
+        {
+            "entity": "Person",
+            "on_conflict": "update",
+            "create_missing_refs": True,
+            "records": [
+                {
+                    "name": "Alex Chen",
+                    "role": "CTO",
+                    "_locator": "chars 0-165",
+                    "_evidence": "Alex Chen (CTO) architected the Rust-based Ontology Engine v1.",
+                }
+            ],
+        }
+    ],
+    "concepts": [
+        {
+            "name": "Alex Chen",
+            "description": "Alex Chen (Person)",
+            "locator": "chars 0-165",
+            "evidence": "Alex Chen (CTO) architected the Rust-based Ontology Engine v1.",
+            "relations": [
+                {
+                    "relation": "designs",
+                    "target": "Ontology Engine",
+                    "description": "designs -> Ontology Engine",
+                }
+            ],
+        }
+    ],
+    "passages": [],
+    "glossary": [],
+}
+
+
+async def _load_doc(client: Client, doc: dict) -> list[str]:
+    """Load an in-memory `auto_ontology_mcp` payload across all five tools."""
+    src = doc.get("source")
+    refused = []
+    for tool, items in (
+        ("define_entity", doc.get("entities", [])),
+        ("add_records", [{**b, "source": src} for b in doc.get("records", [])]),
+        ("save_concept", [{**x, "source": src} for x in doc.get("concepts", [])]),
+    ):
+        for args in items:
+            try:
+                await client.call_tool(tool, args)
+            except ToolError as exc:
+                refused.append(f"{tool} {args.get('name') or args.get('entity')}: {exc}")
+    if doc.get("passages"):
+        try:
+            await client.call_tool("save_passages", {"passages": doc["passages"], "source": src})
+        except ToolError as exc:
+            refused.append(f"save_passages: {exc}")
+    if doc.get("glossary"):
+        try:
+            await client.call_tool("save_glossary", {"entries": doc["glossary"], "datasource": "knowledge"})
+        except ToolError as exc:
+            refused.append(f"save_glossary: {exc}")
+    return refused
+
+
+async def test_upstream_readme_example_loads(settings):
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        refused = await _load_doc(client, UPSTREAM_README_EXAMPLE)
+        assert refused == [], refused
+        rows = (await _call(client, "run_sql", {
+            "datasource": "knowledge",
+            "sql": "SELECT name, role, _source_locator, _evidence FROM persons",
+        }))["rows"]
+        rels = (await _call(client, "run_sql", {
+            "datasource": "knowledge",
+            "sql": "SELECT from_term, relation, to_term FROM term_relations WHERE relation = 'designs'",
+        }))["rows"]
+    assert [list(r) for r in rows] == [[
+        "Alex Chen",
+        "CTO",
+        "chars 0-165",
+        "Alex Chen (CTO) architected the Rust-based Ontology Engine v1.",
+    ]]
+    assert [list(r) for r in rels] == [["Alex Chen", "designs", "Ontology Engine"]]
+
+
+async def test_contract_1_2_additions_load_and_export(settings):
+    """Contract 1.1/1.2 fields: source.blake3/tags, record _note lineage, entity-Term type concepts
+    (is_a, relation types, ## Ontology IRIs), relation properties, passages, and glossary."""
+    doc = {
+        "meta": {"contract": "auto-ontology-mcp", "contract_version": "1.2"},
+        "source": {
+            "title": "org_review.pdf",
+            "kind": "pdf",
+            "blake3": "a" * 64,
+            "tags": {"team": "platform", "env": "prod"},
+        },
+        "entities": [
+            {
+                "name": "Person",
+                "table": "persons",
+                "description": "Team member",
+                "keys": ["name"],
+                "synonyms": [],
+                "columns": [{"name": "name", "type": "text", "display_name": "Name", "required": True}],
+            },
+            {
+                "name": "Organization",
+                "table": "organizations",
+                "description": "Company or team",
+                "keys": ["name"],
+                "synonyms": [],
+                "columns": [{"name": "name", "type": "text", "display_name": "Name", "required": True}],
+            },
+        ],
+        "records": [
+            {
+                "entity": "Person",
+                "on_conflict": "update",
+                "create_missing_refs": True,
+                "records": [
+                    {
+                        "name": "Alex Chen",
+                        "_locator": "page 1, image 1",
+                        "_evidence": "Alex Chen leads Core Platform",
+                        "_note": "lineage: accepted_by=exact_verifier; strategy=grounded_v17; models=gemini; source_blake3=" + "a" * 64,
+                    }
+                ],
+            }
+        ],
+        "concepts": [
+            {
+                "name": "Person",
+                "description": "Team member",
+                "body": "## Ontology\n- IRI: https://example.org/Person\n- Same as: https://schema.org/Person",
+                "relations": [
+                    {"relation": "is_a", "target": "Agent", "description": "Person is a subtype of Agent"},
+                    {
+                        "relation": "works_at",
+                        "target": "Organization",
+                        "description": "Relation type WORKS_AT from Person to Organization",
+                    },
+                ],
+            },
+            {
+                "name": "Alex Chen",
+                "description": "Alex Chen (Person)",
+                "body": "## Overview\nType: Person\n\n## Lineage\n- Accepted by: exact_verifier",
+                "synonyms": ["A. Chen"],
+                "locator": "page 1, image 1",
+                "evidence": "Alex Chen leads Core Platform",
+                "relations": [
+                    {
+                        "relation": "works_at",
+                        "target": "Core Platform",
+                        "description": "works_at -> Core Platform (lineage: accepted_by=exact_verifier)",
+                        "evidence": "Alex Chen leads Core Platform",
+                        "properties": {"role": "lead"},
+                    }
+                ],
+            },
+        ],
+        "passages": [
+            {
+                "text": "Alex Chen leads Core Platform.",
+                "kind": "quote",
+                "heading": "Team",
+                "locator": "page 1",
+                "terms": ["Person"],
+            }
+        ],
+        "glossary": [{"name": "IR", "definition": "Intermediate Representation"}],
+    }
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        refused = await _load_doc(client, doc)
+        assert refused == [], refused
+        person_rows = (await _call(client, "run_sql", {
+            "datasource": "knowledge",
+            "sql": "SELECT name, _source_locator, _note FROM persons",
+        }))["rows"]
+        exported = json.loads((await _call(client, "export_ontology", {
+            "datasource": "knowledge",
+            "format": "json",
+        }))["document"])
+        hits = await _call(client, "search_text", {"query": "Core Platform"})
+    assert person_rows[0][0] == "Alex Chen"
+    assert person_rows[0][1] == "page 1, image 1"
+    assert "lineage: accepted_by=exact_verifier" in person_rows[0][2]
+    person_terms = [t for t in exported["terms"] if t["name"] == "Person"]
+    assert len(person_terms) == 1, "type concept must attach to the existing Person entity Term"
+    assert "## Ontology" in (person_terms[0].get("body") or "")
+    rel_pairs = {(r["source"], r["relation"], r["target"]) for r in exported["term_relations"]}
+    assert ("Person", "is_a", "Agent") in rel_pairs
+    assert ("Person", "works_at", "Organization") in rel_pairs
+    assert any(g["name"] == "IR" for g in exported["glossary"])
+    assert hits["hits"]

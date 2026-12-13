@@ -1,18 +1,40 @@
 {
   "remote": "https://github.com/gogoymh/ontology-anything",
-  "reviewed": "0a515b4c2fe53b2ad76d1c3a0e6d53a58a92ab90",
-  "reviewed_at": "2026-12-12",
+  "reviewed": "e8d4632147404921a1324033c750ca2204e49691",
+  "reviewed_at": "2026-12-13",
   "ported": {},
   "related": {
-    "src/serializer/auto_ontology_mcp.rs": ["knowledge.py", "server.py", "guidance.py", "README.md"],
-    "src/serializer/mod.rs": ["README.md"],
-    "src/ir/": ["knowledge.py"],
-    "src/preprocess/locator.rs": ["knowledge.py"],
-    "src/cli.rs": ["README.md"],
-    "src/api/": ["README.md"],
-    "skills/ontology-anything/": ["guidance.py", "README.md"],
-    "README.md": ["README.md"],
-    "CHANGELOG.md": ["README.md"]
+    "src/serializer/auto_ontology_mcp.rs": [
+      "knowledge.py",
+      "server.py",
+      "guidance.py",
+      "README.md"
+    ],
+    "src/serializer/mod.rs": [
+      "README.md"
+    ],
+    "src/ir/": [
+      "knowledge.py"
+    ],
+    "src/preprocess/locator.rs": [
+      "knowledge.py"
+    ],
+    "src/cli.rs": [
+      "README.md"
+    ],
+    "src/api/": [
+      "README.md"
+    ],
+    "skills/ontology-anything/": [
+      "guidance.py",
+      "README.md"
+    ],
+    "README.md": [
+      "README.md"
+    ],
+    "CHANGELOG.md": [
+      "README.md"
+    ]
   },
   "matches": {
     "src/serializer/mod.rs": "auto_ontology_mcp|AutoOntologyMcp",

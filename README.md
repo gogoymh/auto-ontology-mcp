@@ -32,13 +32,13 @@
 - **Keep a personal knowledge base.** Share receipts, statements, papers, book notes or screenshots with your assistant; it reads them and stores the facts as records, the ideas as linked concepts, the passages worth finding again in a full-text index, and where each came from. The full originals stay in your Obsidian vault. Later questions get exact numbers, searchable quotes and links back to the original.
 
 > [!IMPORTANT]
-> **Pair it with [Ontology Anything](https://github.com/gogoymh/ontology-anything).** Its Rust CLI and HTTP/gRPC engine turn text, PDF, Office, HWP, images, audio and video into a schema-checked ontology, with the page, slide, cell or timestamp behind every fact. Ask it for `-f auto_ontology_mcp` and the output comes in this server's shape: records, concepts, passages and glossary terms, with `_locator` pointing back into the source.
+> **Pair it with [Ontology Anything](https://github.com/gogoymh/ontology-anything).** Its Rust CLI and HTTP/gRPC engine turn text, PDF, Office, HWP, code, chat exports, archives, images, audio and video into a schema-checked ontology, with the page, slide, cell, line or timestamp behind every fact. Ask it for `-f auto_ontology_mcp` and the output comes in this server's shape: records, concepts, passages and glossary terms, with `_locator` pointing back into the source.
 >
 > ```bash
 > ontology-anything extract demo.mp4 -f auto_ontology_mcp -o demo.json
 > ```
 >
-> Send what the store already knows back the other way: export it with `--known-entities` and give the one file to both flags, so the next extraction uses your entity types and reuses the names and keys you saved.
+> Send what the store already knows back the other way: export it with `--known-entities` and give the one file to both flags, so the next extraction uses your entity and relation types and reuses the names and keys you saved.
 >
 > ```bash
 > auto-ontology-mcp export knowledge --format json --known-entities -o store.json
