@@ -2265,7 +2265,13 @@ class OntologyService:
                 break
         return found
 
-    def get_query_context(self, terms: list[str], question: str | None = None, datasource: str | None = None) -> dict[str, Any]:
+    def get_query_context(
+        self,
+        terms: list[str],
+        question: str | None = None,
+        datasource: str | None = None,
+        authorized: bool = False,
+    ) -> dict[str, Any]:
         ds = self.ds(datasource)
         if self.knowledge.is_knowledge(ds):
             self.knowledge.index.sync()
@@ -2281,6 +2287,8 @@ class OntologyService:
         seen_ids: set[str] = set()
         term_views = []
         table_ids: list[str] = []
+        queried_tables: dict[str, dict[str, Any]] = {}
+        context_warnings: list[str] = []
         for t in resolved:
             if t["id"] in seen_ids:
                 continue
@@ -2288,6 +2296,14 @@ class OntologyService:
             view = self.get_term(t["id"], datasource=ds["name"])
             view.pop("related_terms", None)
             view.pop("id", None)
+            if self.knowledge.is_knowledge(ds) and view.get("relations"):
+                disputed_rels = [r for r in view["relations"] if r.get("status") == "disputed"]
+                if disputed_rels:
+                    context_warnings.append(
+                        f"Term '{view['name']}' has {len(disputed_rels)} disputed relation(s); review before relying on them or pass authorized=true."
+                    )
+                if authorized:
+                    view["relations"] = [r for r in view["relations"] if r.get("status") == "authorized"]
             for key in ("note", "certified_at", "synonyms", "relations", "sql_attributes", "sources"):
                 if not view.get(key):
                     view.pop(key, None)
@@ -2296,9 +2312,22 @@ class OntologyService:
             if t.get("primary_table_id"):
                 tbl = self.store.table(t["primary_table_id"])
                 view["qualified_table"] = self._qualified(ds, tbl)
+                if tbl:
+                    queried_tables[tbl["name"]] = view
                 if t["primary_table_id"] not in table_ids:
                     table_ids.append(t["primary_table_id"])
             term_views.append(view)
+
+        if self.knowledge.is_knowledge(ds) and queried_tables:
+            for d in self.knowledge.disputed_summary(ds, list(queried_tables)):
+                v = queried_tables.get(d["table"])
+                if v is not None:
+                    v["disputed_records"] = d["disputed_count"]
+                    v["open_conflicts"] = d["open_conflicts"]
+                context_warnings.append(
+                    f"Entity '{d['entity']}' ({d['table']}) has {d['disputed_count']} disputed record(s) "
+                    f"({d['open_conflicts']} open conflict(s)); review with list_conflicts or filter with _status = 'authorized' (or run_sql(..., authorized=true))."
+                )
 
         g = self._graph(ds)
         hops, unreachable = g.connect(table_ids)
@@ -2349,6 +2378,14 @@ class OntologyService:
         similar = self._similar_tables(ds, table_ids)
         if similar:
             out["similar_tables"] = similar
+        if context_warnings:
+            out["warnings"] = list(dict.fromkeys(context_warnings))
+        if authorized:
+            out["authorized_only"] = True
+            out["sql_rules"] = (
+                out["sql_rules"]
+                + "\n- Authorized-only mode is active: filter knowledge entity tables with _status = 'authorized' (or call run_sql with authorized=true)."
+            )
         for view in term_views:  # one line per column: the same facts as get_term, a third shorter
             view["columns"] = [_column_line(a) for a in view.pop("attributes", [])]
         return out
@@ -2437,7 +2474,38 @@ class OntologyService:
             result["next_step"] = "Fix the errors and validate again."
         return result
 
-    def run_sql(self, sql: str, question: str | None = None, max_rows: int = 100, datasource: str | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _rewrite_sql_authorized(tree: exp.Expression, fact_tables: dict[str, str], dialect: str | None) -> str:
+        """Scope every queried knowledge fact table to authorized rows via inline subquery."""
+        cloned = tree.copy()
+        cte_names = {c.alias_or_name.casefold() for c in cloned.find_all(exp.CTE) if c.alias_or_name}
+        lower_map = {k.casefold(): (k, v) for k, v in fact_tables.items()}
+        for tbl in list(cloned.find_all(exp.Table)):
+            name = tbl.name
+            if not name or name.casefold() in cte_names:
+                continue
+            match = lower_map.get(name.casefold())
+            if match is None:
+                continue
+            real_name, status_col = match
+            alias_name = tbl.alias or name
+            inner = (
+                exp.select(exp.Star())
+                .from_(exp.Table(this=exp.to_identifier(real_name, quoted=True)))
+                .where(exp.EQ(this=exp.column(status_col, quoted=True), expression=exp.Literal.string("authorized")))
+            )
+            subq = exp.Subquery(this=inner, alias=exp.TableAlias(this=exp.to_identifier(alias_name, quoted=True)))
+            tbl.replace(subq)
+        return cloned.sql(dialect=dialect)
+
+    def run_sql(
+        self,
+        sql: str,
+        question: str | None = None,
+        max_rows: int = 100,
+        datasource: str | None = None,
+        authorized: bool = False,
+    ) -> dict[str, Any]:
         ds = self.ds(datasource)
         if self.knowledge.is_knowledge(ds):
             self.knowledge.index.sync()
@@ -2458,8 +2526,25 @@ class OntologyService:
         logged_question = mask_text(question, masked.values)
         if masked.columns:
             logger.info("Masked PII values in the logged query %s: %s", qid, ", ".join(masked.columns))
+
+        exec_sql = first_statement(sql.strip(), dialect)
+        disputed_warnings: list[str] = []
+        if self.knowledge.is_knowledge(ds):
+            cte_names = {c.alias_or_name.casefold() for c in tree.find_all(exp.CTE) if c.alias_or_name}
+            ref_tables = {t.name for t in tree.find_all(exp.Table) if t.name and t.name.casefold() not in cte_names}
+            if authorized:
+                ftables = self.knowledge.fact_tables(ds)
+                if ftables:
+                    exec_sql = self._rewrite_sql_authorized(tree, ftables, dialect)
+            else:
+                for d in self.knowledge.disputed_summary(ds, ref_tables):
+                    disputed_warnings.append(
+                        f"Table '{d['table']}' ({d['entity']}) has {d['disputed_count']} disputed record(s) "
+                        f"({d['open_conflicts']} open conflict(s)); review with list_conflicts or pass authorized=true to return only authorized facts."
+                    )
+
         try:
-            result = self.connections.run_readonly(ds, first_statement(sql.strip(), dialect), max_rows=cap)
+            result = self.connections.run_readonly(ds, exec_sql, max_rows=cap)
         except Exception as exc:  # noqa: BLE001
             err = short_error(exc)
             # A database can quote a value in its message (a failed cast, a bad JSON path), of a column
@@ -2478,14 +2563,14 @@ class OntologyService:
                 "row_count": len(result.rows), "truncated": result.truncated, "terms": terms_used, "executed_at": now(),
             },
         )
-        warnings = list(static["errors"]) + list(static["warnings"])
+        warnings = list(static["errors"]) + list(static["warnings"]) + disputed_warnings
         if static.get("valid") and (
             not result.rows
             or (tree.find(exp.Where) is not None and structure.is_aggregate_over_nothing(tree, result.rows))
         ):
             literal_check = validator.validate(sql, probe=True)
             warnings += [w for w in literal_check["warnings"] if w not in warnings]
-        out = {
+        out: dict[str, Any] = {
             "query_id": qid,
             "datasource": ds["name"],
             "columns": result.columns,
@@ -2496,6 +2581,10 @@ class OntologyService:
             "notes": static["notes"],
             "grounding": static["grounding"],
         }
+        if authorized:
+            out["authorized_only"] = True
+        if disputed_warnings:
+            out["disputed_warnings"] = disputed_warnings
         if result.truncated:
             out["notes"].append(f"Only the first {cap} rows are shown; do not present them as a complete list or total.")
         return out
