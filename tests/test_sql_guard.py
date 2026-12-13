@@ -195,6 +195,18 @@ def test_file_uri_preserves_other_query_options(svc, demo_path):
     assert "readonly" in str(exc.value).lower() or "read-only" in str(exc.value).lower()
 
 
+@pytest.mark.parametrize("char,encoded", [("#", "%23"), ("?", "%3F")])
+def test_plain_sqlite_path_with_fragment_or_query_char_is_refused(svc, demo_path, char, encoded):
+    # The plain branch interpolates the path into a file: URI, so a decoded '#' starts a
+    # fragment SQLite ignores (mode=ro with it, on a truncated new file) and a '?' cuts
+    # the path at the query. Refuse both, as the file: branch does.
+    weird = demo_path.with_name(f"demo{char}bad.sqlite")
+    weird.write_bytes(demo_path.read_bytes())
+    url = "sqlite:///" + str(weird).replace(char, encoded)
+    with pytest.raises(OntologyError, match=f"must not contain a '\\{char}'"):
+        svc.add_datasource("badplain", url, scan=False)
+
+
 def test_extract_expressions_mines_business_logic():
     exprs = extract_expressions(
         "SELECT SUM(l.line_total) FROM order_lines l JOIN orders o ON o.order_id = l.order_id "

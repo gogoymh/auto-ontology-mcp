@@ -208,6 +208,13 @@ def _readonly_engine(url: str, timeout_s: int, oracle_client_lib: str | None = N
                 parsed = parsed.set(database=db, query=opts)
             else:
                 path = Path(db).expanduser().resolve()
+                # Interpolated into a file: URI below, so a '#' would start a fragment that
+                # swallows mode=ro (opening a truncated, writable file) and a '?' would
+                # truncate the path at the query. Refuse both, as the file: branch does.
+                if "#" in str(path):
+                    raise ValueError(f"SQLite plain path must not contain a '#': {path}")
+                if "?" in str(path):
+                    raise ValueError(f"SQLite plain path must not contain a '?': {path}")
                 if not path.exists():
                     raise FileNotFoundError(f"SQLite file not found: {path}")
                 # URI mode lets the driver itself refuse writes.
