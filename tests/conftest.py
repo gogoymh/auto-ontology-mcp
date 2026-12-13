@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -12,11 +13,27 @@ from pathlib import Path
 
 import pytest
 
-from auto_ontology_mcp import semantic
-from auto_ontology_mcp.config import Settings
-from auto_ontology_mcp.demo import build_demo_database
-from auto_ontology_mcp.semantic import FastEmbedder, resolve_model_name
-from auto_ontology_mcp.service import OntologyService
+# A bare `python3 -m pytest` can pick an interpreter older than the project's (macOS ships 3.9), which
+# cannot import the package. Hand the run to the project's virtualenv instead of failing on import.
+_VENV = Path(__file__).resolve().parent.parent / ".venv"
+_VENV_PYTHON = _VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+if sys.version_info < (3, 12) and _VENV_PYTHON.exists() and not os.environ.get("AOM_PYTEST_HANDOFF"):
+    os.environ["AOM_PYTEST_HANDOFF"] = "1"
+    import gc
+
+    from _pytest.capture import CaptureManager
+
+    for _obj in gc.get_objects():  # give the new process the terminal, not pytest's capture files
+        if isinstance(_obj, CaptureManager):
+            _obj.stop_global_capturing()
+    os.write(2, f"conftest: Python {sys.version.split()[0]} is too old, re-running pytest with {_VENV_PYTHON}\n".encode())
+    os.execv(str(_VENV_PYTHON), [str(_VENV_PYTHON), "-m", "pytest", *sys.argv[1:]])
+
+from auto_ontology_mcp import semantic  # noqa: E402
+from auto_ontology_mcp.config import Settings  # noqa: E402
+from auto_ontology_mcp.demo import build_demo_database  # noqa: E402
+from auto_ontology_mcp.semantic import FastEmbedder, resolve_model_name  # noqa: E402
+from auto_ontology_mcp.service import OntologyService  # noqa: E402
 
 TESTS_DIR = str(Path(__file__).resolve().parent)
 if TESTS_DIR not in sys.path:
