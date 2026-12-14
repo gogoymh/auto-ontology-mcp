@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 
@@ -381,7 +382,7 @@ def test_export_wiki_disambiguates_colliding_page_names_and_links(settings, tmp_
 async def test_ontology_anything_readme_example_ingests_via_mcp_tools(settings):
     """The auto_ontology_mcp JSON example in Ontology Anything's README loads cleanly into the MCP tools."""
     payload = {
-        "meta": {"contract": "auto-ontology-mcp", "contract_version": "1.2"},
+        "meta": {"contract": "auto-ontology-mcp", "contract_version": "1.3"},
         "source": {
             "title": "Architecture Review Note",
             "kind": "text",
@@ -552,5 +553,115 @@ async def test_ontology_anything_temporal_unit_and_disjoint_fields(settings):
                 "Alice Park",
                 relations=[{"relation": "ceo_of", "target": "Acme Corp", "valid_from": bad}],
             )
+
+
+@pytest.mark.asyncio
+async def test_ontology_anything_contract_1_3_and_fullwidth_temporal(settings):
+    """Ingest Ontology Anything contract 1.3 payloads (define_entity.ontology, column key/constraints,
+    source.authority, record temporal bounds) and normalize fullwidth temporal digits/separators."""
+    source = {
+        "title": "Official Filing 2024",
+        "kind": "pdf",
+        "tags": {"authority": "official", "team": "finance"},
+        "authority": "official",
+    }
+    svc = OntologyService(settings)
+    mcp = build_server(settings, svc)
+    async with Client(mcp) as client:
+        await client.call_tool(
+            "define_entity",
+            {
+                "name": "Company",
+                "table": "companies",
+                "description": "Registered company",
+                "keys": ["ticker"],
+                "columns": [
+                    {
+                        "name": "ticker",
+                        "type": "text",
+                        "display_name": "Ticker",
+                        "required": True,
+                        "key": True,
+                        "constraints": [{"kind": "pattern", "params": {"regex": "^[A-Z]{2,5}$"}}],
+                    },
+                    {
+                        "name": "revenue_usd",
+                        "type": "number",
+                        "display_name": "Revenue USD",
+                        "unit": "USD",
+                        "constraints": [{"kind": "range", "params": {"min": 0}}],
+                    },
+                ],
+                "ontology": {
+                    "subclass_of": "Organization",
+                    "disjoint_with": ["Person"],
+                    "key": ["ticker"],
+                    "iri": "https://schema.org/Corporation",
+                    "same_as": ["https://example.org/Company"],
+                    "constraints": [{"kind": "custom", "target": "Company", "params": {"rule": "active"}}],
+                },
+            },
+        )
+        await client.call_tool(
+            "add_records",
+            {
+                "entity": "Company",
+                "source": source,
+                "records": [
+                    {
+                        "ticker": "ACME",
+                        "revenue_usd": 1200000,
+                        "_valid_from": "２０２４",
+                        "_valid_until": "２０２４－０６－１５",
+                    },
+                ],
+            },
+        )
+        await client.call_tool(
+            "save_concept",
+            {
+                "name": "ACME",
+                "description": "ACME Corporation",
+                "relations": [
+                    {
+                        "relation": "partner_of",
+                        "target": "Beta Corp",
+                        "valid_from": "２０２４-０３",
+                        "valid_until": "２０２５／１２／３１",
+                    }
+                ],
+                "source": source,
+            },
+        )
+
+    exported = json.loads(svc.export_ontology("knowledge", fmt="json")["document"])
+    company_export = next(t for t in exported["terms"] if t["name"] == "Company")
+    assert company_export["ontology"]["subclass_of"] == "Organization"
+    assert company_export["ontology"]["disjoint_with"] == ["Person"]
+    assert company_export["ontology"]["key"] == ["ticker"]
+    assert company_export["ontology"]["iri"] == "https://schema.org/Corporation"
+    assert company_export["ontology"]["same_as"] == ["https://example.org/Company"]
+    assert company_export["ontology"]["constraints"] == [
+        {"kind": "custom", "target": "Company", "params": {"rule": "active"}}
+    ]
+
+    company = svc.get_term("Company", datasource="knowledge")
+    cols = {c["name"]: c for c in company["knowledge"]["columns"]}
+    assert cols["ticker"]["key"] is True
+    assert cols["ticker"]["constraints"] == [{"kind": "pattern", "params": {"regex": "^[A-Z]{2,5}$"}}]
+    assert cols["revenue_usd"]["constraints"] == [{"kind": "range", "params": {"min": 0}}]
+
+    rows = svc.run_sql(
+        "SELECT c.ticker, c._valid_from, c._valid_until, s.authority "
+        "FROM companies c JOIN sources s ON s.id = c._source_id",
+        datasource="knowledge",
+    )["rows"]
+    assert rows == [["ACME", "2024", "2024-06-15", "official"]]
+
+    acme = svc.get_term("ACME", datasource="knowledge")
+    rel = next(r for r in acme["relations"] if r["relation"] == "partner_of")
+    assert rel["valid_from"] == "2024-03"
+    assert rel["valid_until"] == "2025-12-31"
+
 
 

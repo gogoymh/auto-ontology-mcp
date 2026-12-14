@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -374,16 +375,16 @@ def _coerce_temporal(value: Any, field: str) -> str | None:
         return value.isoformat(timespec="seconds")
     if isinstance(value, date):
         return value.isoformat()
-    text = normalize_digits(str(value).strip())
-    if re.match(r"^\d{4}$", text):
+    text = normalize_digits(unicodedata.normalize("NFKC", str(value).strip()))
+    if re.match(r"^[0-9]{4}$", text):
         return text
-    m_ym = re.match(r"^(\d{4})[-/.](\d{1,2})$", text)
+    m_ym = re.match(r"^([0-9]{4})[-/.]([0-9]{1,2})$", text)
     if m_ym:
         month = int(m_ym[2])
         if not 1 <= month <= 12:
             raise KnowledgeError(f"{field}: {text!r} is not a valid year-month")
         return f"{m_ym[1]}-{month:02d}"
-    if re.match(r"^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$", text):
+    if re.match(r"^[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}$", text):
         return coerce(text, "date")
     try:
         return coerce(text, "datetime")
