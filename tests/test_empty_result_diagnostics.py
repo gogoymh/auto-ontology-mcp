@@ -136,3 +136,108 @@ def test_aggregate_over_nothing_skips_probe_when_count_is_nonzero(svc, monkeypat
     ran = svc.run_sql("SELECT COUNT(*) AS n FROM orders WHERE status = 'Delivered'")
     assert ran["rows"][0][0] > 0
     assert calls == [False]
+
+
+# ------------------------------------ empty-result filter probing (integration)
+def test_empty_result_probes_date_range_filter_on_zero_aggregate(svc):
+    ran = svc.run_sql("SELECT COUNT(*) AS n FROM orders WHERE order_date >= '2029-01-01'")
+    assert ran["rows"] == [[0]]
+    assert any(
+        "order_date >= '2029-01-01'" in w and "Stored range:" in w
+        for w in ran["warnings"]
+    )
+
+
+def test_empty_result_probes_date_between_filter_on_zero_rows(svc):
+    ran = svc.run_sql(
+        "SELECT order_id FROM orders WHERE order_date BETWEEN '2029-01-01' AND '2029-12-31'"
+    )
+    assert ran["row_count"] == 0
+    assert any("Stored range:" in w for w in ran["warnings"])
+
+
+def test_empty_result_probes_numeric_equality_and_in_filters(svc):
+    ran_eq = svc.run_sql("SELECT COUNT(*) AS n FROM orders WHERE customer_id = 99999")
+    assert ran_eq["rows"] == [[0]]
+    assert any(
+        "customer_id = 99999" in w and "Stored values:" in w
+        for w in ran_eq["warnings"]
+    )
+
+    ran_in = svc.run_sql("SELECT order_id FROM orders WHERE customer_id IN (99998, 99999)")
+    assert ran_in["row_count"] == 0
+    assert any("Stored values:" in w for w in ran_in["warnings"])
+
+
+def test_empty_result_probes_expression_wrapped_filter_with_alias(svc):
+    ran = svc.run_sql(
+        "SELECT COUNT(*) AS n FROM orders o WHERE strftime('%Y', o.order_date) = '2029'"
+    )
+    assert ran["rows"] == [[0]]
+    assert any(
+        "o.order_date" in w and "'2029'" in w and "Stored values:" in w
+        for w in ran["warnings"]
+    )
+
+
+def test_empty_result_reports_each_filter_matches_alone_for_zero_row_select(svc):
+    ran = svc.run_sql(
+        "SELECT order_id FROM orders WHERE status = 'Delivered' AND status = 'Shipped'"
+    )
+    assert ran["row_count"] == 0
+    assert any(
+        "Each filter matches rows on its own" in w and "filters or joins meet" in w
+        for w in ran["warnings"]
+    )
+
+
+def test_empty_result_type_mismatch_hints_for_numbers_and_text(svc, tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "types.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE items (site_id, code TEXT)")
+    conn.executemany(
+        "INSERT INTO items (site_id, code) VALUES (?, ?)",
+        [(1, "101 "), (2, "202 "), (3, "303 ")],
+    )
+    conn.commit()
+    conn.close()
+
+    svc.add_datasource("types", f"sqlite:///{db_path}")
+    svc.scan_datasource("types")
+
+    # String literal against untyped column storing integer 1 -> 0 rows + numeric hint.
+    str_vs_num = svc.run_sql("SELECT * FROM items WHERE site_id = '1'", datasource="types")
+    assert str_vs_num["row_count"] == 0
+    assert any("stored as numbers: compare without quotes" in w for w in str_vs_num["warnings"])
+
+    # Numeric literal against text column storing '101 ' -> 0 rows + text hint.
+    num_vs_str = svc.run_sql("SELECT * FROM items WHERE code = 101", datasource="types")
+    assert num_vs_str["row_count"] == 0
+    assert any("stored as text: quote the value" in w for w in num_vs_str["warnings"])
+
+
+def test_empty_result_skips_pii_columns_in_filter_probes(svc):
+    # customers.email is tagged PII during scan; empty-result diagnostics must never probe or leak values.
+    for sql in (
+        "SELECT COUNT(*) AS n FROM customers WHERE email = 'nobody@example.com'",
+        "SELECT COUNT(*) AS n FROM customers WHERE LOWER(email) = 'nobody@example.com'",
+        "SELECT customer_id FROM customers WHERE email >= 'zzzz@example.com'",
+    ):
+        ran = svc.run_sql(sql)
+        assert not any("Stored values:" in w or "Stored range:" in w for w in ran["warnings"])
+
+
+def test_empty_result_skips_negated_and_output_alias_predicates(svc):
+    ran_neg = svc.run_sql(
+        "SELECT COUNT(*) AS n FROM orders WHERE NOT (order_date >= '2000-01-01')"
+    )
+    assert ran_neg["rows"] == [[0]]
+    assert not any("Stored range:" in w for w in ran_neg["warnings"])
+
+    ran_having = svc.run_sql(
+        "SELECT customer_id, COUNT(*) AS cnt FROM orders GROUP BY customer_id HAVING cnt > 99999"
+    )
+    assert ran_having["row_count"] == 0
+    assert not any("cnt > 99999" in w and "Stored range:" in w for w in ran_having["warnings"])

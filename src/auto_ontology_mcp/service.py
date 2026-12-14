@@ -2566,12 +2566,22 @@ class OntologyService:
             },
         )
         warnings = list(static["errors"]) + list(static["warnings"]) + disputed_warnings
-        if static.get("valid") and (
-            not result.rows
-            or (tree.find(exp.Where) is not None and structure.is_aggregate_over_nothing(tree, result.rows))
-        ):
+        is_empty = not result.rows
+        is_empty_agg = (
+            not is_empty
+            and tree.find(exp.Where) is not None
+            and structure.is_aggregate_over_nothing(tree, result.rows)
+        )
+        if static.get("valid") and (is_empty or is_empty_agg):
             literal_check = validator.validate(sql, probe=True)
             warnings += [w for w in literal_check["warnings"] if w not in warnings]
+            if is_empty_agg or tree.find(exp.Where, exp.Having) is not None:
+                empty_warnings = validator.diagnose_empty_result(
+                    tree,
+                    aggregate=is_empty_agg,
+                    existing_warnings=warnings,
+                )
+                warnings += [w for w in empty_warnings if w not in warnings]
         out: dict[str, Any] = {
             "query_id": qid,
             "datasource": ds["name"],

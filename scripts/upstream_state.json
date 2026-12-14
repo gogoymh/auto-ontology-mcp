@@ -1,7 +1,7 @@
 {
   "remote": "https://github.com/NVIDIA/auto-ontology",
-  "reviewed": "70706112b7b5fee7df449798a913c152c63307eb",
-  "reviewed_at": "2026-12-10",
+  "reviewed": "1ccef17a375d18c58a846badea900b92220e9ac6",
+  "reviewed_at": "2026-12-14",
   "ported": {
     "auto_ontology/semantic/term_extractor.py": {
       "local": [
@@ -85,6 +85,14 @@
         "validation.py"
       ],
       "synced": "5b14dd24c30036ce84ae17c92139620ad31510eb"
+    },
+    "auto_ontology/retrieval/text_to_sql/react/empty_result.py": {
+      "local": [
+        "validation.py",
+        "structure.py",
+        "service.py"
+      ],
+      "synced": "1ccef17a375d18c58a846badea900b92220e9ac6"
     },
     "auto_ontology/semantic/extension_tables.py": {
       "local": [
