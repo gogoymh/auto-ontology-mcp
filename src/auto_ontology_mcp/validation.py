@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import difflib
 import json
+import numbers
 import re
+from dataclasses import dataclass
 from typing import Any, Callable
 
 import sqlglot
@@ -23,8 +25,27 @@ from .sqlcheck import Analysis, PhysicalColumn, SqlGuardError, analyze, guard_re
 
 CLOSE_MATCH_CUTOFF = 0.6
 LOW_CARD_THRESHOLD = 200
+_MAX_EMPTY_RESULT_FILTERS = 4
+_EMPTY_RESULT_SAMPLE_LIMIT = 10
+_MAX_VALUE_CHARS = 60
+_EMPTY_EQUALITY = (exp.EQ, exp.In)
+_EMPTY_RANGE = (exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Between)
+_EMPTY_PATTERN = (exp.Like, exp.ILike)
+_NOT_PROBED_ALONE = (exp.AggFunc, exp.Window, exp.Subquery, exp.Select)
 # "0.18%", "12.5 percent", "30 퍼센트": a percentage written in the question.
 _QUESTION_PERCENT = re.compile(r"(\d+(?:\.\d+)?)\s*(?:%|percent\b|per cent\b|퍼센트|프로\b)", re.IGNORECASE)
+
+
+@dataclass
+class _EmptyResultFilter:
+    """A WHERE/HAVING comparison of one catalog table's column expression with literal values."""
+
+    predicate: exp.Expression
+    subject: exp.Expression
+    literals: list[exp.Expression]
+    table_expr: exp.Table
+    table_name: str
+    bare_column: str | None
 
 
 def qtable(schema: str | None, name: str) -> exp.Table:
@@ -562,7 +583,8 @@ class Validator:
         suggestions = self._near_values(col, value)
         name = f"{col['table_name']}.{col['name']}"
         if suggestions:
-            warnings.append(f"No row has {name} = '{value}'. Close real values: {', '.join(repr(s) for s in suggestions)}.")
+            note = " They are stored as numbers: compare without quotes." if all(_is_number(s) for s in suggestions) else ""
+            warnings.append(f"No row has {name} = '{value}'. Close real values: {', '.join(repr(s) for s in suggestions)}.{note}")
         else:
             warnings.append(f"No row has {name} = '{value}', and no similar value was found. An empty result may be correct; use lookup_values to check.")
 
@@ -718,6 +740,241 @@ class Validator:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"The database rejected the query: {str(getattr(exc, 'orig', None) or exc).splitlines()[0][:400]}")
 
+    # ----------------------------------------------------------- empty result
+    def diagnose_empty_result(
+        self,
+        tree: exp.Expression,
+        *,
+        aggregate: bool = False,
+        existing_warnings: list[str] | None = None,
+    ) -> list[str]:
+        """Probe single-table WHERE/HAVING literal filters alone when a query returns 0 rows
+        (or an ungrouped aggregate over 0 rows).
+
+        Adapts Auto Ontology's ``empty_result`` diagnostics: catches out-of-range dates/strings,
+        unmatched numeric equalities, expression-wrapped filters (e.g. ``strftime``), and
+        literal-vs-column type mismatches while skipping PII columns and negated/multi-table
+        predicates. For an aggregate over 0 rows, emits warnings only when at least one filter
+        matches 0 rows on its own.
+        """
+        filters = self._extract_empty_result_filters(tree)[:_MAX_EMPTY_RESULT_FILTERS]
+        if not filters:
+            return []
+        prior = existing_warnings or []
+        zero_warnings: list[str] = []
+        matched_alone: list[str] = []
+        for f in filters:
+            shown = f.predicate.sql(dialect=self.dialect)
+            alone_query = exp.select(exp.Literal.number(1)).from_(f.table_expr.copy()).where(f.predicate.copy()).limit(1)
+            try:
+                alone_rows = self._probe(alone_query)
+            except Exception:  # noqa: BLE001
+                continue
+            if alone_rows:
+                matched_alone.append(shown)
+                continue
+            if self._already_diagnosed(f, shown, prior):
+                continue
+            warning = self._diagnose_unmatched_filter(f, shown)
+            if warning:
+                zero_warnings.append(warning)
+        if zero_warnings:
+            return zero_warnings
+        if not aggregate and matched_alone and not any(self._mentions_filter_miss(w) for w in prior):
+            return [
+                f"Each filter matches rows on its own ({'; '.join(matched_alone)}), "
+                "so the rows drop out where the filters or joins meet."
+            ]
+        return []
+
+    def _extract_empty_result_filters(self, tree: exp.Expression) -> list[_EmptyResultFilter]:
+        derived = {cte.alias_or_name.casefold() for cte in tree.find_all(exp.CTE) if cte.alias_or_name}
+        seen: set[int] = set()
+        out: list[_EmptyResultFilter] = []
+        for clause in tree.find_all(exp.Where, exp.Having):
+            for node in clause.find_all(*_EMPTY_EQUALITY, *_EMPTY_RANGE, *_EMPTY_PATTERN, bfs=False):
+                if id(node) in seen or _is_negated(node):
+                    continue
+                seen.add(id(node))
+                sides = _split_filter(node)
+                if sides is None:
+                    continue
+                subject, literals = sides
+                if subject.find(exp.Column) is None or subject.find(*_NOT_PROBED_ALONE):
+                    continue
+                if _reads_output_alias(subject, node):
+                    continue
+                resolved = self._resolve_filter_table(subject, node, derived)
+                if resolved is None:
+                    continue
+                schema, table_name, probe_table = resolved
+                if self._subject_reads_pii(subject, schema, table_name):
+                    continue
+                bare_col = subject.name if isinstance(subject, exp.Column) else None
+                out.append(
+                    _EmptyResultFilter(
+                        predicate=node,
+                        subject=subject,
+                        literals=literals,
+                        table_expr=probe_table,
+                        table_name=table_name,
+                        bare_column=bare_col,
+                    )
+                )
+        return out
+
+    def _resolve_filter_table(
+        self,
+        subject: exp.Expression,
+        predicate: exp.Expression,
+        derived: set[str],
+    ) -> tuple[str, str, exp.Table] | None:
+        select = predicate.find_ancestor(exp.Select)
+        if select is None:
+            return None
+        from_ = select.args.get("from_") or select.args.get("from")
+        sources = [from_.this] if from_ is not None else []
+        sources += [join.this for join in select.args.get("joins") or []]
+        tables = [
+            s for s in sources if isinstance(s, exp.Table) and s.name and s.name.casefold() not in derived
+        ]
+        by_alias = {t.alias_or_name.casefold(): t for t in tables}
+        owners: set[int] = set()
+        owner: exp.Table | None = None
+        for col in subject.find_all(exp.Column):
+            if col.table:
+                found = by_alias.get(col.table.casefold())
+            elif len(sources) == 1 and len(tables) == 1:
+                found = tables[0]
+            else:
+                having = [t for t in tables if self._table_has_column(t, col.name)]
+                found = having[0] if len(having) == 1 else None
+            if found is None:
+                return None
+            owners.add(id(found))
+            owner = found
+        if owner is None or len(owners) != 1:
+            return None
+        resolved = self._lookup_catalog_table(owner)
+        if resolved is None:
+            return None
+        schema, table_name = resolved
+        probe_table = qtable(schema or None, table_name)
+        if owner.alias:
+            alias_ident = owner.args.get("alias")
+            quoted = bool(alias_ident is not None and getattr(alias_ident.this, "quoted", False))
+            probe_table = probe_table.as_(exp.to_identifier(owner.alias, quoted=quoted))
+        return schema, table_name, probe_table
+
+    def _lookup_catalog_table(self, table: exp.Table) -> tuple[str, str] | None:
+        schema_cf = (table.db or "").casefold()
+        name_cf = table.name.casefold()
+        hit = self.tables.get((schema_cf, name_cf))
+        if hit is not None:
+            return hit
+        if not schema_cf:
+            matches = [v for k, v in self.tables.items() if k[1] == name_cf]
+            if len(matches) == 1:
+                return matches[0]
+        return None
+
+    def _table_has_column(self, table: exp.Table, column_name: str) -> bool:
+        resolved = self._lookup_catalog_table(table)
+        if resolved is None:
+            return False
+        schema, table_name = resolved
+        return (schema.casefold(), table_name.casefold(), column_name.casefold()) in self.cols
+
+    def _subject_reads_pii(self, subject: exp.Expression, schema: str, table_name: str) -> bool:
+        schema_cf, table_cf = schema.casefold(), table_name.casefold()
+        for col in subject.find_all(exp.Column):
+            meta = self.cols.get((schema_cf, table_cf, col.name.casefold()))
+            if meta is None and not schema_cf:
+                matches = [c for k, c in self.cols.items() if k[1] == table_cf and k[2] == col.name.casefold()]
+                meta = matches[0] if len(matches) == 1 else None
+            if meta and meta.get("pii"):
+                return True
+        return False
+
+    def _already_diagnosed(self, f: _EmptyResultFilter, shown: str, prior: list[str]) -> bool:
+        if f.bare_column is None or not prior:
+            return False
+        col_ref = f"{f.table_name}.{f.bare_column}"
+        if isinstance(f.predicate, _EMPTY_RANGE):
+            return any(w.startswith(f"{shown}:") for w in prior)
+        if isinstance(f.predicate, _EMPTY_PATTERN):
+            return any(col_ref in w and ("matches case-insensitively:" in w or "matches no rows." in w) for w in prior)
+        if isinstance(f.predicate, _EMPTY_EQUALITY) and all(
+            isinstance(v, exp.Literal) and v.is_string for v in f.literals
+        ):
+            return any(f"No row has {col_ref} =" in w and "Close real values:" in w for w in prior)
+        return False
+
+    @staticmethod
+    def _mentions_filter_miss(warning: str) -> bool:
+        return (
+            warning.startswith("No row has ")
+            or "matches no rows." in warning
+            or "matches case-insensitively:" in warning
+            or "is outside the column's range" in warning
+        )
+
+    def _diagnose_unmatched_filter(self, f: _EmptyResultFilter, shown: str) -> str:
+        head = f"Filter {shown} matches no row of {f.table_name} on its own."
+        subject = f.subject.copy()
+        plain = all(isinstance(v, exp.Literal) for v in f.literals)
+        if isinstance(f.predicate, _EMPTY_EQUALITY) and plain:
+            texts = [exp.Literal.string(str(v.this).strip().lower()) for v in f.literals]
+            as_text = exp.Lower(this=exp.Trim(this=exp.cast(subject.copy(), "TEXT")))
+            q = (
+                exp.select(subject.copy())
+                .distinct()
+                .from_(f.table_expr.copy())
+                .where(exp.In(this=as_text, expressions=texts))
+                .limit(_EMPTY_RESULT_SAMPLE_LIMIT + 1)
+            )
+            try:
+                rows = self._probe(q)
+            except Exception:  # noqa: BLE001
+                rows = []
+            values = [r[0] for r in rows if r]
+            if values:
+                return (
+                    f"{head} Stored values equal to it as text, ignoring case: "
+                    f"{_render_values(values)}.{_type_mismatch_note(f.literals, values)}"
+                )
+        if isinstance(f.predicate, _EMPTY_RANGE):
+            q = (
+                exp.select(exp.Min(this=subject.copy()), exp.Max(this=subject.copy()))
+                .from_(f.table_expr.copy())
+                .where(exp.Not(this=exp.Is(this=subject.copy(), expression=exp.Null())))
+                .limit(1)
+            )
+            try:
+                rows = self._probe(q)
+            except Exception:  # noqa: BLE001
+                return f"{head} Its stored range could not be read."
+            lo, hi = (rows[0][0], rows[0][1]) if rows and len(rows[0]) >= 2 else (None, None)
+            if lo is None:
+                return f"{head} It has no stored non-NULL values."
+            note = _type_mismatch_note(f.literals, [lo, hi])
+            return f"{head} Stored range: {_format_value(lo)} to {_format_value(hi)}.{note}"
+        q = (
+            exp.select(subject.copy())
+            .distinct()
+            .from_(f.table_expr.copy())
+            .where(exp.Not(this=exp.Is(this=subject.copy(), expression=exp.Null())))
+            .limit(_EMPTY_RESULT_SAMPLE_LIMIT + 1)
+        )
+        try:
+            rows = self._probe(q)
+        except Exception:  # noqa: BLE001
+            return f"{head} Its stored values could not be read."
+        values = [r[0] for r in rows if r]
+        if not values:
+            return f"{head} It has no stored non-NULL values."
+        return f"{head} Stored values: {_render_values(values)}.{_type_mismatch_note(f.literals, values)}"
+
     # -------------------------------------------------------------- grounding
     def grounding(self, analysis: Analysis, sql: str) -> dict[str, Any]:
         terms: dict[str, dict[str, Any]] = {}
@@ -788,3 +1045,81 @@ def _strip_qualifiers(sql: str, dialect: str | None, whole: bool = False) -> str
 
 def _same(a: float, b: float) -> bool:
     return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, numbers.Number) and not isinstance(value, bool)
+
+
+def _is_value_expr(node: exp.Expression | None) -> bool:
+    return (
+        node is not None
+        and not isinstance(node, exp.Null)
+        and not node.find(exp.Column, *_NOT_PROBED_ALONE)
+    )
+
+
+def _is_negated(node: exp.Expression) -> bool:
+    if node.args.get("negate"):
+        return True
+    parent = node.parent
+    while parent is not None and not isinstance(parent, (exp.Where, exp.Having)):
+        if isinstance(parent, exp.Not):
+            return True
+        parent = parent.parent
+    return False
+
+
+def _reads_output_alias(subject: exp.Expression, predicate: exp.Expression) -> bool:
+    select = predicate.find_ancestor(exp.Select)
+    if select is None:
+        return False
+    outputs = {
+        e.alias.casefold()
+        for e in select.expressions
+        if e.alias and not (isinstance(e.this, exp.Column) and e.this.name.casefold() == e.alias.casefold())
+    }
+    return any(not col.table and col.name.casefold() in outputs for col in subject.find_all(exp.Column))
+
+
+def _split_filter(node: exp.Expression) -> tuple[exp.Expression, list[exp.Expression]] | None:
+    if isinstance(node, (exp.In, exp.Between)) and _is_value_expr(node.this):
+        return None
+    if isinstance(node, exp.In):
+        values = list(node.expressions or [])
+        if node.args.get("query") or not values or not all(_is_value_expr(v) for v in values):
+            return None
+        return node.this, values
+    if isinstance(node, exp.Between):
+        low, high = node.args.get("low"), node.args.get("high")
+        return (node.this, [low, high]) if _is_value_expr(low) and _is_value_expr(high) else None
+    left, right = node.this, node.expression
+    if _is_value_expr(right) and not _is_value_expr(left):
+        return left, [right]
+    if _is_value_expr(left) and right is not None and not _is_value_expr(right):
+        return right, [left]
+    return None
+
+
+def _format_value(value: Any) -> str:
+    if isinstance(value, str):
+        text = "'" + value.replace("'", "''") + "'"
+    else:
+        text = "NULL" if value is None else str(value)
+    return text if len(text) <= _MAX_VALUE_CHARS else text[: _MAX_VALUE_CHARS - 1] + "…"
+
+
+def _render_values(values: list[Any]) -> str:
+    shown = ", ".join(_format_value(v) for v in values[:_EMPTY_RESULT_SAMPLE_LIMIT])
+    return shown + (", …" if len(values) > _EMPTY_RESULT_SAMPLE_LIMIT else "")
+
+
+def _type_mismatch_note(literals: list[exp.Expression], values: list[Any]) -> str:
+    plain = [v for v in literals if isinstance(v, exp.Literal)]
+    if not values or len(plain) != len(literals):
+        return ""
+    if all(v.is_string for v in plain) and all(_is_number(v) for v in values):
+        return " They are stored as numbers: compare without quotes."
+    if not any(v.is_string for v in plain) and all(isinstance(v, str) for v in values):
+        return " They are stored as text: quote the value."
+    return ""

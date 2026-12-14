@@ -38,6 +38,11 @@ The following parts are adapted from Auto Ontology source files:
   unmet_requirements, called from validation.py), following
   retrieval/text_to_sql/react/requirements.py, with the requirements read by patterns
   instead of an LLM call.
+- Empty-result and zero-aggregate filter diagnostics
+  (src/auto_ontology_mcp/validation.py: diagnose_empty_result,
+  src/auto_ontology_mcp/structure.py: is_aggregate_over_nothing and
+  grouped_aggregate_only, called from src/auto_ontology_mcp/service.py: run_sql),
+  following retrieval/text_to_sql/react/empty_result.py.
 
 Changes: the LLM, embedding and reranking calls were removed. The MCP client's
 model performs those steps through the tools, and the server keeps the
