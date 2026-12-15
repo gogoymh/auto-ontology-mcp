@@ -63,21 +63,45 @@ def parse_payload(text: str | dict[str, Any], kind: str) -> dict[str, Any]:
         for i, rel in enumerate(rels or []):
             if not (rel.get("name") or rel.get("source_term") or rel.get("from")):
                 raise OntologyError(f"term_relations[{i}] is missing name (the source Term).")
-        joins_key = "relationships" if data.get("relationships") else "joins"
-        _need(data.get(joins_key), joins_key, ("source", "target"), "Each needs source and target as 'table.column'.")
+        _need(data.get("relationships"), "relationships", ("source", "target"), "Each needs source and target as 'table.column'.")
+        _need(data.get("joins"), "joins", ("source", "target"), "Each needs source and target as 'table.column'.")
     else:
         if data.get("source") is not None and not isinstance(data["source"], dict):
             raise OntologyError("source must be an object such as {\"title\": ..., \"uri\": ...}.")
-        _need(data.get("entities"), "entities", ("name",), "Each entity needs a name and columns.")
-        _need(data.get("concepts"), "concepts", ("name",), "Each concept needs a name.")
+        entities = data.get("entities")
+        _need(entities, "entities", ("name",), "Each entity needs a name and columns.")
+        for i, ent in enumerate(entities or []):
+            _need(ent.get("columns"), f"entities[{i}].columns", ("name",), "Each column needs a name.")
+            if ent.get("keys") is not None and not isinstance(ent["keys"], list):
+                raise OntologyError(f"entities[{i}].keys must be a list of column names.")
+            if ent.get("synonyms") is not None and not isinstance(ent["synonyms"], list):
+                raise OntologyError(f"entities[{i}].synonyms must be a list of strings.")
+            if ent.get("ontology") is not None and not isinstance(ent["ontology"], dict):
+                raise OntologyError(f"entities[{i}].ontology must be an object.")
+        concepts = data.get("concepts")
+        _need(concepts, "concepts", ("name",), "Each concept needs a name.")
+        for i, c in enumerate(concepts or []):
+            _need(c.get("relations"), f"concepts[{i}].relations", ("relation", "target"), "Each relation needs relation and target.")
+            if c.get("synonyms") is not None and not isinstance(c["synonyms"], list):
+                raise OntologyError(f"concepts[{i}].synonyms must be a list of strings.")
+            if c.get("ontology") is not None and not isinstance(c["ontology"], dict):
+                raise OntologyError(f"concepts[{i}].ontology must be an object.")
         _need(data.get("passages"), "passages", ("text",), "Each passage needs its text.")
         if data.get("passages") and not data.get("source"):
             raise OntologyError("passages need a source: add source with at least a title or uri.")
         recs = data.get("records")
         if isinstance(recs, list):
             _need(recs, "records", ("entity",), "Use {\"Entity\": [rows]} or [{\"entity\": ..., \"records\": [rows]}].")
-        elif recs is not None and not isinstance(recs, dict):
+            for i, entry in enumerate(recs):
+                _need(entry.get("records"), f"records[{i}].records", (), "Each record must be an object.")
+        elif isinstance(recs, dict):
+            for ent_name, rows in recs.items():
+                _need(rows, f"records[{ent_name!r}]", (), "Each record must be an object.")
+        elif recs is not None:
             raise OntologyError("records must map an entity name to its rows.")
+        _need(data.get("glossary"), "glossary", ("name", "definition"), "Each glossary entry needs a name and a definition.")
+        if data.get("held") is not None and not isinstance(data["held"], list):
+            raise OntologyError("held must be a list of held facts.")
     logger.info("trilogy: parsed %s with %s", label, ", ".join(k for k in keys if data.get(k)))
     return data
 
@@ -182,9 +206,12 @@ def apply_meta_ontology_lean(
         rel_type = rel["relation"]
         target = rel["target"]
         desc = rel.get("description") or "checked mapping (meta-ontology-lean)"
+        rel_entry: dict[str, Any] = {"relation": rel_type, "target": target, "description": desc}
+        if rel.get("evidence") is not None:
+            rel_entry["evidence"] = rel["evidence"]
         k.save_concept(
             src_term,
-            relations=[{"relation": rel_type, "target": target, "description": desc}],
+            relations=[rel_entry],
         )
         relations_applied.append({
             "from": src_term,
