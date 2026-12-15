@@ -140,3 +140,20 @@ def test_demo_error_correction_comparison_240_vs_3200(settings, tmp_path: Path):
     assert cmp["corrected_join"]["report_blocked"] is False
     assert cmp["corrected_join"]["report_count"] == 3200
     assert "240" in cmp["summary"] and "3,200" in cmp["summary"]
+
+
+def test_audit_rules_keeps_unknown_unicode_property_as_stored_only(settings):
+    svc = OntologyService(settings)
+    svc.knowledge.define_entity(
+        "Code",
+        columns=[{"name": "code", "type": "text", "constraints": {"pattern": "^[a\\p{X}]+$"}}],
+    )
+    svc.knowledge.add_records("Code", [{"code": "b"}], source={"title": "codes", "kind": "note"})
+
+    audit = svc.knowledge.audit_rules("Code")
+    assert audit["enforced_rules"] == []
+    assert audit["violating_rows"] == []
+    assert any(
+        r["column"] == "code" and r["rule"] == "pattern" and r.get("reason") == "pattern_not_supported"
+        for r in audit["stored_only_rules"]
+    )
