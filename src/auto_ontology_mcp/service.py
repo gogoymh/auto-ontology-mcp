@@ -33,7 +33,7 @@ from .datasources import (
 )
 from .errors import KnowledgeError, OntologyError  # noqa: F401 (re-exported)
 from .graph import JoinGraph, shared_parents
-from .inference import join_pair, names_own_table
+from .inference import detect_table_families, join_pair, names_own_table
 from .knowledge import KNOWLEDGE_DS, ONTOLOGY_KEYS, SOURCES_TABLE, Knowledge, is_builtin, ontology_meta
 from .naming import clean_label, compact, find_term, id_base, to_label
 from .profiling import is_numeric_type
@@ -2405,6 +2405,9 @@ class OntologyService:
         similar = self._similar_tables(ds, table_ids)
         if similar:
             out["similar_tables"] = similar
+        families = self._table_families(ds, table_ids)
+        if families:
+            out["table_families"] = families
         if context_warnings:
             out["warnings"] = list(dict.fromkeys(context_warnings))
         if authorized:
@@ -2430,6 +2433,23 @@ class OntologyService:
             [by_id[tid] for tid in table_ids if tid in by_id],
             all_tables,
             cols_by_table,
+        )
+
+    def _table_families(self, ds: dict[str, Any], table_ids: list[str]) -> list[str]:
+        """Prefix-family warnings when queried tables belong to parallel schema copies."""
+        if not table_ids:
+            return []
+        all_tables = self.store.tables(ds["id"])
+        by_id = {t["id"]: t for t in all_tables}
+        cols_by_table: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for c in self.store.columns_for_datasource(ds["id"]):
+            cols_by_table[c["table_id"]].append(c)
+        rels = self.store.relationships(ds["id"], ("accepted", "proposed"))
+        return _table_family_notes(
+            [by_id[tid] for tid in table_ids if tid in by_id],
+            all_tables,
+            cols_by_table,
+            rels,
         )
 
     def lookup_values(self, column: str, contains: str | None = None, limit: int = 20, datasource: str | None = None) -> dict[str, Any]:
@@ -3198,6 +3218,49 @@ def _similar_table_notes(
                 f"{_only_columns_note(here_label, only_here)}; "
                 f"{_only_columns_note(there_label, only_there)} — check which copy fits the question."
             )
+    return notes
+
+
+def _table_family_notes(
+    targets: list[dict[str, Any]],
+    catalog: list[dict[str, Any]],
+    columns_by_table: dict[str, list[dict[str, Any]]],
+    edges: list[Any],
+) -> list[str]:
+    """Warn when a queried table belongs to a prefix family of parallel schema copies."""
+    families = detect_table_families(catalog, columns_by_table, edges)
+    if not families:
+        return []
+    by_id = {t["id"]: t for t in catalog}
+    notes: list[str] = []
+    seen: set[str] = set()
+    for table in targets:
+        tid = table["id"]
+        if tid in seen:
+            continue
+        fam = families.family_of(tid)
+        if fam is None:
+            continue
+        seen.add(tid)
+        twins = families.twins_of(tid)
+        if twins:
+            twin_labels = [
+                f"{_table_with_rows(by_id[other_id])} (family '{prefix}')"
+                for prefix, other_id, _ in twins
+                if other_id in by_id
+            ]
+            notes.append(
+                f"{_table_with_rows(table)} belongs to prefix family '{fam.prefix}' "
+                f"(twin of {', '.join(twin_labels)}); do not mix tables across prefix families in one query."
+            )
+        else:
+            siblings = families.sibling_prefixes(tid)
+            if siblings:
+                notes.append(
+                    f"{_table_with_rows(table)} belongs to prefix family '{fam.prefix}' "
+                    f"(parallel prefix families in this schema: {', '.join(siblings)}); "
+                    "do not mix tables across prefix families in one query."
+                )
     return notes
 
 

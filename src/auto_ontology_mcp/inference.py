@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import difflib
 import logging
+import re
 from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from itertools import combinations
+from typing import Any, Callable, Iterable, Sequence
 
 from .datasources import error_kind
 from .naming import compact, compact_singular, id_base, singular, split_words
@@ -94,7 +97,286 @@ def _reads(view: dict[str, Any], table: dict[str, Any]) -> bool:
     return False
 
 
-def extension_parents(tables: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
+_MIN_TWIN_JACCARD = 0.8
+_MIN_EDGE_TWIN_JACCARD = 0.5
+_MIN_PAIR_EVIDENCE = 3
+_HISTORY_TOKENS = frozenset({"HIST", "HISTORY"})
+
+_FamilyEdgeSignature = frozenset[tuple[str, str]]
+
+
+@dataclass
+class TableFamily:
+    """One prefix of one schema, and the tables that belong to it."""
+
+    schema_name: str
+    prefix: str
+    # table_id -> base name with the leading prefix stripped
+    members: dict[str, str] = field(default_factory=dict)
+    twins: int = 0
+    expanded: int = 0
+    mirrored_edges: int = 0
+
+
+@dataclass
+class _FamilyTable:
+    id: str
+    schema_name: str
+    name: str
+    prefix: str
+    base: str
+    columns: frozenset[str]
+    is_history: bool
+
+
+class TableFamilies:
+    """Index of confirmed prefix families in a datasource (ported from Auto Ontology ``term_families``).
+
+    A warehouse migrated from one system to another often keeps parallel copies separated by a
+    table-name prefix (``OLD_ROOMS`` beside ``NEW_ROOMS``, ``V1_ORDERS`` beside ``V2_ORDERS``).
+    This index answers whether two tables are twins across families, or whether an FK candidate
+    points to another family's copy of a table the source's own family already holds.
+    """
+
+    def __init__(self, families: list[TableFamily], table_names: dict[str, str] | None = None) -> None:
+        self.families = families
+        self._table_names = dict(table_names or {})
+        self._by_table: dict[str, tuple[TableFamily, str]] = {}
+        self._by_schema_base: dict[tuple[str, str], list[tuple[TableFamily, str]]] = defaultdict(list)
+        self._by_schema_prefix: dict[str, list[str]] = defaultdict(list)
+        self._bases_by_family: dict[tuple[str, str], set[str]] = {}
+        for fam in families:
+            self._by_schema_prefix[fam.schema_name].append(fam.prefix)
+            bases = self._bases_by_family.setdefault((fam.schema_name, fam.prefix), set())
+            for tid, base in fam.members.items():
+                self._by_table[tid] = (fam, base)
+                self._by_schema_base[(fam.schema_name, base)].append((fam, tid))
+                bases.add(base)
+
+    def __bool__(self) -> bool:
+        return bool(self.families)
+
+    def family_of(self, table_id: str) -> TableFamily | None:
+        hit = self._by_table.get(table_id)
+        return hit[0] if hit else None
+
+    def base_of(self, table_id: str) -> str | None:
+        hit = self._by_table.get(table_id)
+        return hit[1] if hit else None
+
+    def are_twins(self, table_id: str, other_id: str) -> bool:
+        """Whether two tables are copies of the same base table in different prefix families."""
+        a = self._by_table.get(table_id)
+        b = self._by_table.get(other_id)
+        if a is None or b is None:
+            return False
+        return a[0].schema_name == b[0].schema_name and a[0].prefix != b[0].prefix and a[1] == b[1]
+
+    def is_cross_family_copy(self, source_table_id: str, target_table_id: str) -> bool:
+        """Whether *target_table_id* is another family's copy of a base table *source_table_id*'s family has."""
+        src = self._by_table.get(source_table_id)
+        tgt = self._by_table.get(target_table_id)
+        if src is None or tgt is None:
+            return False
+        s_fam, _ = src
+        t_fam, t_base = tgt
+        if s_fam.schema_name != t_fam.schema_name or s_fam.prefix == t_fam.prefix:
+            return False
+        return t_base in self._bases_by_family.get((s_fam.schema_name, s_fam.prefix), set())
+
+    def twins_of(self, table_id: str) -> list[tuple[str, str, str]]:
+        """Other families' copies of *table_id*: ``[(prefix, other_table_id, other_table_name), ...]``."""
+        hit = self._by_table.get(table_id)
+        if hit is None:
+            return []
+        fam, base = hit
+        out = [
+            (other_fam.prefix, other_tid, self._table_names.get(other_tid, other_tid))
+            for other_fam, other_tid in self._by_schema_base.get((fam.schema_name, base), [])
+            if other_fam.prefix != fam.prefix
+        ]
+        out.sort(key=lambda item: (item[0], item[2]))
+        return out
+
+    def sibling_prefixes(self, table_id: str) -> list[str]:
+        """Other confirmed family prefixes in the same schema as *table_id*."""
+        fam = self.family_of(table_id)
+        if fam is None:
+            return []
+        return sorted(p for p in self._by_schema_prefix.get(fam.schema_name, []) if p != fam.prefix)
+
+
+def _family_tokens(name: str) -> list[str]:
+    return [t for t in re.split(r"[^A-Za-z0-9]+", name.upper()) if t]
+
+
+def _strip_family_prefix(name: str, prefix: str) -> str:
+    upper = name.upper()
+    lead = f"{prefix}_"
+    return upper[len(lead) :] if upper.startswith(lead) and upper != lead else upper
+
+
+def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
+    return len(a & b) / len(a | b) if a | b else 0.0
+
+
+def _confirm_family_pair(
+    p_tables: dict[str, _FamilyTable],
+    q_tables: dict[str, _FamilyTable],
+    shared_signatures: set[_FamilyEdgeSignature],
+) -> tuple[list[str] | None, int]:
+    edge_bases = {base for sig in shared_signatures for base, _ in sig}
+    twins: list[str] = []
+    for base in sorted(p_tables.keys() & q_tables.keys()):
+        a, b = p_tables[base], q_tables[base]
+        if a.is_history or b.is_history:
+            continue
+        bar = _MIN_EDGE_TWIN_JACCARD if base in edge_bases else _MIN_TWIN_JACCARD
+        if _jaccard(a.columns, b.columns) >= bar:
+            twins.append(base)
+    twin_set = set(twins)
+    mirrored = sum(1 for sig in shared_signatures if all(base in twin_set for base, _ in sig))
+    if len(twins) + mirrored < _MIN_PAIR_EVIDENCE:
+        return None, 0
+    return twins, mirrored
+
+
+def _expand_family(seeds: set[str], neighbours: dict[str, set[str]]) -> set[str]:
+    found = set(seeds)
+    frontier = list(seeds)
+    while frontier:
+        for nb in neighbours.get(frontier.pop(), ()):
+            if nb not in found:
+                found.add(nb)
+                frontier.append(nb)
+    return found
+
+
+def detect_table_families(
+    tables: list[dict[str, Any]],
+    columns_by_table: dict[str, list[dict[str, Any]]],
+    edges: Iterable[Any] = (),
+) -> TableFamilies:
+    """Detect parallel schema copies told apart by a table-name prefix.
+
+    *edges* may contain ``(source_column_id, target_column_id)`` tuples, relationship dicts with
+    ``source_column_id``/``target_column_id``, or dicts with ``source_table_id``,
+    ``source_column``, ``target_table_id``, ``target_column``.
+    """
+    indexed: dict[str, _FamilyTable] = {}
+    table_names: dict[str, str] = {}
+    col_lookup: dict[str, tuple[str, str]] = {}
+    for table in tables:
+        tid = table["id"]
+        table_names[tid] = table["name"]
+        cols = columns_by_table.get(tid, [])
+        for col in cols:
+            if col.get("id"):
+                col_lookup[col["id"]] = (tid, col["name"])
+        tokens = _family_tokens(table["name"])
+        if len(tokens) < 2:
+            continue
+        prefix = tokens[0]
+        indexed[tid] = _FamilyTable(
+            id=tid,
+            schema_name=(table.get("schema_name") or "").casefold(),
+            name=table["name"],
+            prefix=prefix,
+            base="_".join(tokens[1:]),
+            columns=frozenset(_strip_family_prefix(c["name"], prefix) for c in cols),
+            is_history=tokens[-1] in _HISTORY_TOKENS,
+        )
+
+    by_prefix: dict[tuple[str, str], dict[str, _FamilyTable]] = defaultdict(dict)
+    signatures: dict[tuple[str, str], set[_FamilyEdgeSignature]] = defaultdict(set)
+    neighbours: dict[str, set[str]] = defaultdict(set)
+    for ft in indexed.values():
+        by_prefix[(ft.schema_name, ft.prefix)].setdefault(ft.base, ft)
+
+    for edge in edges:
+        if isinstance(edge, (tuple, list)) and len(edge) == 2:
+            src_info = col_lookup.get(edge[0])
+            tgt_info = col_lookup.get(edge[1])
+            if src_info is None or tgt_info is None:
+                continue
+            src_tid, src_col = src_info
+            tgt_tid, tgt_col = tgt_info
+        elif isinstance(edge, dict) and "source_column_id" in edge and "target_column_id" in edge:
+            src_info = col_lookup.get(edge["source_column_id"])
+            tgt_info = col_lookup.get(edge["target_column_id"])
+            if src_info is None or tgt_info is None:
+                continue
+            src_tid, src_col = src_info
+            tgt_tid, tgt_col = tgt_info
+        elif isinstance(edge, dict):
+            src_tid = edge.get("source_table_id")
+            tgt_tid = edge.get("target_table_id")
+            src_col = edge.get("source_column")
+            tgt_col = edge.get("target_column")
+            if not (src_tid and tgt_tid and src_col and tgt_col):
+                continue
+        else:
+            continue
+        a = indexed.get(src_tid)
+        b = indexed.get(tgt_tid)
+        if a is None or b is None or a.id == b.id or a.schema_name != b.schema_name or a.prefix != b.prefix:
+            continue
+        neighbours[a.id].add(b.id)
+        neighbours[b.id].add(a.id)
+        signatures[(a.schema_name, a.prefix)].add(
+            frozenset(
+                {
+                    (a.base, _strip_family_prefix(src_col, a.prefix)),
+                    (b.base, _strip_family_prefix(tgt_col, b.prefix)),
+                }
+            )
+        )
+
+    members: dict[tuple[str, str], dict[str, _FamilyTable]] = defaultdict(dict)
+    mirrored_count: dict[tuple[str, str], int] = defaultdict(int)
+    prefixes_by_schema: dict[str, list[str]] = defaultdict(list)
+    for schema_name, prefix in sorted(by_prefix):
+        prefixes_by_schema[schema_name].append(prefix)
+
+    for schema_name, prefixes in prefixes_by_schema.items():
+        for p, q in combinations(prefixes, 2):
+            key_p, key_q = (schema_name, p), (schema_name, q)
+            twins, mirrored = _confirm_family_pair(
+                by_prefix[key_p],
+                by_prefix[key_q],
+                signatures[key_p] & signatures[key_q],
+            )
+            if twins is None:
+                continue
+            for base in twins:
+                members[key_p][base] = by_prefix[key_p][base]
+                members[key_q][base] = by_prefix[key_q][base]
+            mirrored_count[key_p] += mirrored
+            mirrored_count[key_q] += mirrored
+
+    families: list[TableFamily] = []
+    for key in sorted(members):
+        schema_name, prefix = key
+        twin_ids = {table.id for table in members[key].values()}
+        member_ids = _expand_family(twin_ids, neighbours)
+        family = TableFamily(
+            schema_name=schema_name,
+            prefix=prefix,
+            twins=len(twin_ids),
+            expanded=len(member_ids - twin_ids),
+            mirrored_edges=mirrored_count[key],
+        )
+        for tid in sorted(member_ids, key=lambda i: indexed[i].name):
+            family.members[tid] = indexed[tid].base
+        families.append(family)
+    return TableFamilies(families, table_names)
+
+
+def extension_parents(
+    tables: list[dict[str, Any]],
+    *,
+    families: TableFamilies | None = None,
+) -> dict[str, tuple[str, str]]:
     """Tables that extend another keyed by the same entity: child id -> (parent id, reason).
 
     ``dim_customer``, ``customers_clean``, ``staging.customers`` and a view over ``customers`` hold
@@ -102,7 +384,8 @@ def extension_parents(tables: list[dict[str, Any]]) -> dict[str, tuple[str, str]
     their own. Only single-key tables count, a parent is never derived itself (so no chains and no
     mutual picks), and a group with several base tables is ambiguous unless a view names its source.
     A group whose every table sits in a derived schema (``dw.customers`` next to ``dw.dim_customer``)
-    takes the tables whose own name is plain as its bases.
+    takes the tables whose own name is plain as its bases. Twin tables in different prefix families
+    never extend each other.
     """
     groups: dict[tuple[str, ...], list[tuple[dict[str, Any], int]]] = {}
     for table in tables:
@@ -122,11 +405,21 @@ def extension_parents(tables: list[dict[str, Any]]) -> dict[str, tuple[str, str]
         for child, derived in members:
             if derived == floor:
                 continue
-            named = [t for t in bases if _reads(child, t)]
+            eligible = (
+                [
+                    t
+                    for t in bases
+                    if not families.are_twins(child["id"], t["id"])
+                    and not families.is_cross_family_copy(child["id"], t["id"])
+                ]
+                if families
+                else bases
+            )
+            named = [t for t in eligible if _reads(child, t)]
             if len(named) == 1:
                 parent, why = named[0], "a view over"
-            elif len(bases) == 1:
-                parent, why = bases[0], "a derived copy of"
+            elif len(eligible) == 1:
+                parent, why = eligible[0], "a derived copy of"
             else:
                 continue
             parents[child["id"]] = (parent["id"], f"{child['name']} is {why} {parent['name']} (same entity key)")
@@ -365,6 +658,8 @@ def candidate_pairs(
     tables: list[dict[str, Any]],
     columns_by_table: dict[str, list[dict[str, Any]]],
     declared: set[tuple[str, str]],
+    *,
+    families: TableFamilies | None = None,
 ) -> tuple[list[Candidate], list[dict[str, Any]]]:
     """Name-based FK candidates, plus identifier-like columns left without one.
 
@@ -381,7 +676,11 @@ def candidate_pairs(
                 targets.append(_prepare(col, table))
     index = _TargetIndex(targets)
     key_of = {target.table["id"]: target for target in targets}
-    parents = extension_parents(tables)
+    if families is None:
+        families = detect_table_families(tables, columns_by_table, declared)
+    if families:
+        logger.info("table families: %d prefix family(ies) detected", len(families.families))
+    parents = extension_parents(tables, families=families)
     if parents:
         logger.info("extension tables: %d keyed by a parent's entity", len(parents))
 
@@ -405,6 +704,8 @@ def candidate_pairs(
                     if target.column["id"] == col["id"]:
                         continue
                     if is_own_pk and target.table["id"] == table["id"]:
+                        continue
+                    if families and families.is_cross_family_copy(table["id"], target.table["id"]):
                         continue
                     if is_own_pk and (
                         (extends and target.table["id"] == extends[0])  # scored as an extension below

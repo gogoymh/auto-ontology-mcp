@@ -1,7 +1,7 @@
 {
   "remote": "https://github.com/NVIDIA/auto-ontology",
-  "reviewed": "1ccef17a375d18c58a846badea900b92220e9ac6",
-  "reviewed_at": "2026-12-14",
+  "reviewed": "6a0383a894dc8816cbee7257a012219eda811214",
+  "reviewed_at": "2026-12-15",
   "ported": {
     "auto_ontology/semantic/term_extractor.py": {
       "local": [
@@ -14,14 +14,14 @@
         "guidance.py",
         "inference.py"
       ],
-      "synced": "70706112b7b5fee7df449798a913c152c63307eb"
+      "synced": "6a0383a894dc8816cbee7257a012219eda811214"
     },
     "auto_ontology/semantic/semantic_fk.py": {
       "local": [
         "guidance.py",
         "inference.py"
       ],
-      "synced": "70706112b7b5fee7df449798a913c152c63307eb"
+      "synced": "6a0383a894dc8816cbee7257a012219eda811214"
     },
     "auto_ontology/semantic/sql_attribute_suggester.py": {
       "local": [
@@ -99,7 +99,14 @@
         "inference.py",
         "service.py"
       ],
-      "synced": "70706112b7b5fee7df449798a913c152c63307eb"
+      "synced": "6a0383a894dc8816cbee7257a012219eda811214"
+    },
+    "auto_ontology/semantic/term_families.py": {
+      "local": [
+        "inference.py",
+        "service.py"
+      ],
+      "synced": "6a0383a894dc8816cbee7257a012219eda811214"
     }
   }
 }
