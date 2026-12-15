@@ -237,6 +237,46 @@ def test_query_context_reports_table_families_for_parallel_copies(settings, tmp_
     assert "table_families" not in country_ctx
 
 
+def test_query_context_reports_expanded_history_member_family(settings, tmp_path):
+    path = tmp_path / "migrated_hist.sqlite"
+    con = sqlite3.connect(path)
+    con.executescript(
+        """
+        CREATE TABLE old_rooms (id INTEGER PRIMARY KEY, name TEXT, capacity INTEGER);
+        CREATE TABLE old_buildings (id INTEGER PRIMARY KEY, name TEXT, city TEXT);
+        CREATE TABLE old_bookings (id INTEGER PRIMARY KEY, room_id INTEGER, guest TEXT);
+        CREATE TABLE old_rooms_hist (
+            id INTEGER PRIMARY KEY,
+            room_id INTEGER REFERENCES old_rooms(id),
+            changed_at TEXT
+        );
+        CREATE TABLE new_rooms (id INTEGER PRIMARY KEY, name TEXT, capacity INTEGER);
+        CREATE TABLE new_buildings (id INTEGER PRIMARY KEY, name TEXT, city TEXT);
+        CREATE TABLE new_bookings (id INTEGER PRIMARY KEY, room_id INTEGER, guest TEXT);
+        INSERT INTO old_rooms VALUES (1, 'A1', 10);
+        INSERT INTO old_rooms_hist VALUES (1, 1, '2026-01-01');
+        INSERT INTO new_rooms VALUES (1, 'A1', 10);
+        """
+    )
+    con.close()
+
+    svc = OntologyService(settings)
+    svc.add_datasource("migrated_hist", f"sqlite:///{path}")
+    svc.save_table_terms(
+        "old_rooms_hist",
+        [{"name": "Old Room History", "description": "Legacy room history.", "columns": [{"column": "id", "display_name": "History ID"}]}],
+        datasource="migrated_hist",
+    )
+
+    hist_ctx = svc.get_query_context(["Old Room History"], datasource="migrated_hist")
+    assert "table_families" in hist_ctx
+    note = hist_ctx["table_families"][0]
+    assert "old_rooms_hist (1 rows)" in note
+    assert "prefix family 'OLD'" in note
+    assert "NEW" in note
+    assert "do not mix tables across prefix families" in note
+
+
 def test_upstream_state_records_term_families_and_reviewed_head():
     state_path = Path(__file__).resolve().parents[1] / "scripts" / "upstream_state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
