@@ -25,6 +25,10 @@ The following parts are adapted from Auto Ontology source files:
   extension_parents) and dropping the draft attributes of their key once the reference
   is accepted (src/auto_ontology_mcp/service.py: set_relationship), following
   semantic/extension_tables.py, with the parent picked by name rules instead of an LLM call.
+- Prefix table families for parallel schema copies (src/auto_ontology_mcp/inference.py:
+  detect_table_families, TableFamilies, and cross-family guards in candidate_pairs and
+  extension_parents; src/auto_ontology_mcp/service.py: _table_families in
+  get_query_context), following semantic/term_families.py.
 - Expression mining for SQL attribute suggestions
   (src/auto_ontology_mcp/sqlcheck.py: extract_expressions), from
   semantic/sql_attribute_suggester.py.
