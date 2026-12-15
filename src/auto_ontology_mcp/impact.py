@@ -318,7 +318,10 @@ def require_change_target(
     tables: list[str] | None, columns: list[str] | None, terms: list[str] | None, source_id: int | None
 ) -> None:
     """Refuse an impact question that names nothing, which would otherwise report an empty impact."""
-    if not (tables or columns or terms or source_id is not None):
+    has_tables = any(isinstance(t, str) and t.strip() for t in (tables or []))
+    has_columns = any(isinstance(c, str) and c.strip() for c in (columns or []))
+    has_terms = any(isinstance(t, str) and t.strip() for t in (terms or []))
+    if not (has_tables or has_columns or has_terms or source_id is not None):
         raise OntologyError(
             "Name what changed: tables, columns ('table.column'), terms, or the source_id of a revised document."
         )

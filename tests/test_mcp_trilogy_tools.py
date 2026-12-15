@@ -92,9 +92,14 @@ async def test_trilogy_impact_and_audit_through_mcp(settings, tmp_path: Path):
         ("ingest_ontology_anything", {"payload": "{}"}, "nothing to apply"),
         ("ingest_ontology_anything", {"payload": "[1]"}, "must be a JSON object"),
         ("ingest_ontology_anything", {"payload": json.dumps({"entities": [{"columns": []}]})}, r"entities\[0\] is missing name"),
+        ("ingest_ontology_anything", {"payload": json.dumps({"entities": [{"name": "Person", "columns": "not-a-list"}]})}, r"entities\[0\]\.columns must be a list"),
+        ("ingest_ontology_anything", {"payload": json.dumps({"glossary": "not-a-list"})}, "glossary must be a list"),
+        ("ingest_ontology_anything", {"payload": json.dumps({"source": {"title": "Partial"}, "held": 123})}, "held must be a list"),
         ("ingest_ontology_anything", {"payload": json.dumps({"passages": [{"text": "x"}]})}, "passages need a source"),
         ("apply_lean_mappings", {"mappings": json.dumps({"relationships": [{"source": "a.b"}]})}, r"relationships\[0\] is missing target"),
         ("apply_lean_mappings", {"mappings": "null"}, "must be a JSON object"),
+        ("analyze_impact", {"tables": ["   ", ""]}, "Name what changed"),
+        ("revalidate_impacted", {"tables": ["   ", ""], "columns": [" "], "terms": [""]}, "Name what changed"),
         ("verify_source_authority", {"source_id": 9999, "authority": "official", "verified_by": "r"}, "knowledge store is empty|No source"),
     ],
 )
@@ -102,6 +107,17 @@ async def test_bad_input_is_refused_with_a_fix(settings, tool, args, match):
     async with Client(build_server(settings)) as client:
         with pytest.raises(ToolError, match=match):
             await client.call_tool(tool, args)
+
+
+async def test_invalid_held_does_not_partially_write_source(settings):
+    svc = OntologyService(settings)
+    async with Client(build_server(settings, svc)) as client:
+        with pytest.raises(ToolError, match="held must be a list"):
+            await client.call_tool(
+                "ingest_ontology_anything",
+                {"payload": json.dumps({"source": {"title": "Partial"}, "held": 123})},
+            )
+    assert svc.knowledge.ds(create=False) is None or not svc.knowledge.path.exists()
 
 
 async def test_unknown_source_id_after_ingest(settings):

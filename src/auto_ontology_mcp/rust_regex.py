@@ -22,6 +22,16 @@ _CATEGORY_ALIASES = {
     "separator": "Z", "space_separator": "Zs", "other": "C", "control": "Cc",
 }
 
+_VALID_CATEGORIES = frozenset({
+    "L", "Lu", "Ll", "Lt", "Lm", "Lo",
+    "M", "Mn", "Mc", "Me",
+    "N", "Nd", "Nl", "No",
+    "P", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po",
+    "S", "Sm", "Sc", "Sk", "So",
+    "Z", "Zs", "Zl", "Zp",
+    "C", "Cc", "Cf", "Cs", "Co", "Cn",
+})
+
 _PROPERTY = re.compile(r"\\([pP])(?:\{\^?([A-Za-z_ =]+)\}|([A-Za-z]))")
 
 
@@ -31,7 +41,7 @@ def _category(name: str) -> str | None:
         prop, _, key = key.partition("=")
         if prop.lower() not in ("gc", "general_category"):
             return None
-    if len(key) <= 2 and key[:1].isupper():
+    if key in _VALID_CATEGORIES:
         return key
     return _CATEGORY_ALIASES.get(key.lower())
 
@@ -66,11 +76,13 @@ def _translate(pattern: str) -> str | None:
         if ch == "\\":
             m = _PROPERTY.match(pattern, i)
             if m:
-                negated = m.group(1) == "P" or (m.group(0).startswith("\\p{^"))
+                negated = (m.group(1) == "P") ^ m.group(0).startswith(("\\p{^", "\\P{^"))
                 cat = _category(m.group(2) or m.group(3))
                 if cat is None or (negated and in_class):
                     return None
                 body = _ranges(cat)
+                if not body:
+                    return None
                 out.append(body if in_class else f"[{'^' if negated else ''}{body}]")
                 i = m.end()
                 continue
