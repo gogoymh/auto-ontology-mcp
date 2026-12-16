@@ -23,8 +23,19 @@ from typing import Any, Callable, Iterable, Iterator
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
+from .naming import is_arabic_word
 from .profiling import is_text_type
 from .sqlcheck import PhysicalColumn, _coarse_type, _trace
+from .textindex import (
+    PASSAGES,
+    PASSAGES_FTS,
+    SOURCES_FTS,
+    TERM_RELATIONS,
+    TERMS,
+    TERMS_FTS,
+    fts_query,
+    query_words,
+)
 from .structure import (
     _conjuncts,
     _group_expressions,
@@ -1179,6 +1190,351 @@ def scalar_subquery_rows(q: Query) -> Iterator[Finding]:
         )
 
 
+# ------------------------------------------------------------------ knowledge FTS and relation walks
+# Base columns search_text scans with LIKE after FTS. The stem is a quoted literal in its own
+# statement: the probe runner does not bind parameters, and the user's SQL text is not extended.
+_FTS_BASE: dict[str, tuple[str, tuple[str, ...]]] = {
+    PASSAGES_FTS: (PASSAGES, ("text", "heading")),
+    TERMS_FTS: (TERMS, ("name", "synonyms", "description", "body")),
+    SOURCES_FTS: ("sources", ("title", "summary", "content")),
+}
+_FTS_CATALOG_COLUMN = {PASSAGES_FTS: "text", TERMS_FTS: "name", SOURCES_FTS: "title"}
+_HANGUL_WORD = re.compile(r"^[가-힣]+$")
+_FTS_OPS = frozenset({"AND", "OR", "NOT"})
+_PATH_FUNCS = frozenset({"instr", "strpos", "position", "charindex", "locate", "str_position"})
+_DEPTH_CMP = (exp.LT, exp.LTE, exp.GT, exp.GTE)
+
+
+def _catalog_has(q: Query, table: str, column: str) -> bool:
+    try:
+        return q.lookup(PhysicalColumn("", table, column)) is not None
+    except Exception:  # noqa: BLE001 - a lookup that cannot answer stays silent
+        return False
+
+
+def _match_table(q: Query, node: exp.Match) -> str | None:
+    """The FTS table *node* searches, when the query reads it and the catalog has it."""
+    target = node.this
+    if not isinstance(target, exp.Column):
+        return None
+    select = node.find_ancestor(exp.Select)
+    scope = q.scope_of.get(id(select)) if select is not None else None
+    alias = target.table or target.name
+    source = scope.sources.get(alias) if scope is not None else None
+    if isinstance(source, exp.Table):
+        table = source.name
+    elif source is None and not target.table and target.name.casefold() in _FTS_BASE:
+        table = target.name
+    else:
+        return None
+    key = table.casefold()
+    if key not in _FTS_BASE:
+        return None
+    if not _catalog_has(q, table, _FTS_CATALOG_COLUMN[key]):
+        return None
+    return table
+
+
+def _match_tokens(text: str) -> tuple[list[tuple[str, bool]], bool]:
+    """Words of an FTS5 MATCH literal, and whether OR joins them.
+
+    Quotes, AND, OR, NOT and column filters (``text : ...``) are split off. Each word keeps
+    whether a prefix ``*`` follows it.
+    """
+    source = text or ""
+    size = len(source)
+    index = 0
+    words: list[tuple[str, bool]] = []
+    saw_or = False
+
+    def skip_space(at: int) -> int:
+        while at < size and source[at].isspace():
+            at += 1
+        return at
+
+    while index < size:
+        index = skip_space(index)
+        if index >= size:
+            break
+        char = source[index]
+        if char in "()":
+            index += 1
+            continue
+        if char in "+-^":
+            index += 1
+            continue
+        if char == '"':
+            cursor = index + 1
+            buf: list[str] = []
+            while cursor < size:
+                if source[cursor] == '"':
+                    if cursor + 1 < size and source[cursor + 1] == '"':
+                        buf.append('"')
+                        cursor += 2
+                        continue
+                    break
+                buf.append(source[cursor])
+                cursor += 1
+            if cursor < size and source[cursor] == '"':
+                cursor += 1
+            starred = cursor < size and source[cursor] == "*"
+            if starred:
+                cursor += 1
+            parts = re.findall(r"\w+", "".join(buf))
+            for part_at, part in enumerate(parts):
+                words.append((part, starred and part_at == len(parts) - 1))
+            index = cursor
+            continue
+        end = index
+        while end < size and not source[end].isspace() and source[end] not in '()"':
+            end += 1
+        raw = source[index:end]
+        index = end
+        after = skip_space(index)
+        if raw and after < size and source[after] == ":" and re.fullmatch(r"[\w.]+", raw):
+            index = after + 1
+            continue
+        if ":" in raw:
+            left, _, right = raw.partition(":")
+            if re.fullmatch(r"[\w.]+", left):
+                raw = right
+        if not raw:
+            continue
+        starred = raw.endswith("*")
+        token = raw[:-1] if starred else raw
+        if not token:
+            continue
+        if token.upper() == "OR":
+            saw_or = True
+            continue
+        if token.upper() in _FTS_OPS:
+            continue
+        words.append((token, starred))
+    return words, saw_or
+
+
+def _needs_prefix(word: str, starred: bool) -> bool:
+    """A Korean or Arabic word with no ``*``, or one ``query_words`` would shorten."""
+    if not (_HANGUL_WORD.fullmatch(word) or is_arabic_word(word)):
+        return False
+    if not starred:
+        return True
+    return query_words(word) != [word]
+
+
+def _fts_suggestion(words: list[str], any_word: bool) -> str:
+    stems = query_words(" ".join(words))
+    return fts_query(stems, any_word=any_word) if stems else ""
+
+
+def _same_fts(literal: str, suggestion: str) -> bool:
+    return " ".join(literal.split()) == " ".join(suggestion.split())
+
+
+def _string_literal(node: exp.Expression) -> str | None:
+    value = _unparen(node)
+    if isinstance(value, exp.Literal) and value.is_string:
+        return str(value.this)
+    return None
+
+
+def fts_match_prefix(q: Query) -> Iterator[Finding]:
+    """``MATCH '간격을'`` misses the particle and the prefix. Warn; leave the SQL to run."""
+    if not any(_catalog_has(q, table, column) for table, column in _FTS_CATALOG_COLUMN.items()):
+        return
+    for node in q.tree.find_all(exp.Match):
+        table = _match_table(q, node)
+        literal = _string_literal(node.expression) if table else None
+        if table is None or literal is None:
+            continue
+        tokens, saw_or = _match_tokens(literal)
+        if not tokens or not any(_needs_prefix(word, starred) for word, starred in tokens):
+            continue
+        words = [word for word, _starred in tokens]
+        suggestion = _fts_suggestion(words, saw_or)
+        if not suggestion or any(_same_fts(literal, _fts_suggestion(words, flag)) for flag in (False, True)):
+            continue
+        yield Finding(
+            "fts_prefix",
+            f"{q.sql(node)} matches whole tokens only, so a Korean particle or an Arabic prefix on the word is missed. "
+            f"Write {table} MATCH '{suggestion}'.",
+        )
+
+
+def _probe_rows(q: Query, statement: exp.Expression) -> list[list[Any]] | None:
+    if q.probe is None:
+        return None
+    try:
+        return q.probe(statement)
+    except Exception:  # noqa: BLE001 - an unreadable probe is not evidence
+        return None
+
+
+def _match_count(q: Query, table: str, node: exp.Match) -> list[list[Any]] | None:
+    cloned = node.copy()
+    cloned.set("this", exp.column(table))
+    statement = (
+        exp.select(exp.Literal.number(1))
+        .from_(exp.table_(table))
+        .where(cloned)
+        .limit(1)
+    )
+    return _probe_rows(q, statement)
+
+
+def _like_count(q: Query, base: str, columns: tuple[str, ...], stem: str) -> list[list[Any]] | None:
+    """Whether *stem* occurs in *base*. The stem is its own literal, not appended to the user's SQL."""
+    pattern = exp.Literal.string(f"%{stem}%")
+    likes = [exp.Like(this=exp.column(column), expression=pattern.copy()) for column in columns]
+    cond: exp.Expression = likes[0]
+    for extra in likes[1:]:
+        cond = exp.or_(cond, extra)
+    statement = exp.select(exp.Literal.number(1)).from_(exp.table_(base)).where(cond).limit(1)
+    return _probe_rows(q, statement)
+
+
+def fts_compound_substring(q: Query) -> Iterator[Finding]:
+    """MATCH returned nothing, but the stem sits inside a compound on the base table."""
+    if q.probe is None or not any(_catalog_has(q, table, column) for table, column in _FTS_CATALOG_COLUMN.items()):
+        return
+    for node in q.tree.find_all(exp.Match):
+        table = _match_table(q, node)
+        literal = _string_literal(node.expression) if table else None
+        if table is None or literal is None:
+            continue
+        tokens, _saw_or = _match_tokens(literal)
+        stems = query_words(" ".join(word for word, _starred in tokens))
+        if not stems:
+            continue
+        found = _match_count(q, table, node)
+        if found is None or found:
+            continue
+        base, columns = _FTS_BASE[table.casefold()]
+        hits = [stem for stem in stems if _like_count(q, base, columns, stem)]
+        if not hits:
+            continue
+        listed = ", ".join(repr(stem) for stem in hits)
+        fields = ", ".join(columns)
+        yield Finding(
+            "fts_compound",
+            f"{q.sql(node)} returned no row, but {listed} occurs inside a compound in {base} ({fields}). "
+            f"The full-text index keeps whole tokens, so it missed this word inside the compound. "
+            f"Use LIKE '%{hits[0]}%' on {base}, or call search_text.",
+        )
+
+
+def _cte_name(cte: exp.CTE) -> str:
+    return cte.alias_or_name or ""
+
+
+def _filter_roots(select: exp.Expression) -> Iterator[exp.Expression]:
+    if not isinstance(select, exp.Select):
+        return
+    where = select.args.get("where")
+    if where is not None:
+        yield where.this
+    for join in select.args.get("joins") or []:
+        if join.args.get("on") is not None:
+            yield join.args["on"]
+
+
+def _reads_table(node: exp.Expression, name: str, *, skip: str = "") -> bool:
+    wanted = name.casefold()
+    ignored = skip.casefold()
+    return any(
+        table.name.casefold() == wanted and table.name.casefold() != ignored
+        for table in node.find_all(exp.Table)
+    )
+
+
+def _as_select(node: exp.Expression) -> exp.Expression:
+    while isinstance(node, exp.Subquery):
+        node = node.this
+    return node
+
+
+def _union_all_arms(body: exp.Expression, cte_name: str) -> list[exp.Expression]:
+    """Recursive SELECT arms joined by UNION ALL that read the CTE again."""
+    arms: list[exp.Expression] = []
+
+    def walk(node: exp.Expression) -> None:
+        if not isinstance(node, exp.Union):
+            return
+        all_rows = node.args.get("distinct") is False
+        for side in (node.this, node.expression):
+            side = _as_select(side)
+            if isinstance(side, exp.Union):
+                walk(side)
+            elif all_rows and _reads_table(side, cte_name):
+                arms.append(side)
+
+    walk(body)
+    return arms
+
+
+def _has_depth_bound(select: exp.Expression) -> bool:
+    """A column compared with a number, as in ``depth < 5``."""
+    for root in _filter_roots(select):
+        for cmp in root.find_all(*_DEPTH_CMP):
+            left, right = _unparen(cmp.left), _unparen(cmp.right)
+            if isinstance(left, exp.Column) and isinstance(_literal(right), float):
+                return True
+            if isinstance(right, exp.Column) and isinstance(_literal(left), float):
+                return True
+    return False
+
+
+def _path_call(node: exp.Expression) -> bool:
+    if isinstance(node, exp.StrPosition):
+        return True
+    return isinstance(node, exp.Anonymous) and str(node.this).casefold() in _PATH_FUNCS
+
+
+def _excludes_visited(select: exp.Expression) -> bool:
+    """``instr(path, id) = 0`` or ``path NOT LIKE ...`` drops a term already on the path."""
+    for root in _filter_roots(select):
+        for pattern in root.find_all(exp.Like, exp.ILike):
+            if pattern.args.get("negate"):
+                return True
+        glob = getattr(exp, "Glob", None)
+        if glob is not None:
+            for pattern in root.find_all(glob):
+                if pattern.args.get("negate"):
+                    return True
+        for cmp in root.find_all(exp.EQ, exp.LT, exp.LTE):
+            call = next((side for side in (cmp.this, cmp.expression) if _path_call(side)), None)
+            if call is None:
+                continue
+            other = cmp.expression if call is cmp.this else cmp.this
+            if _literal(other) == 0:
+                return True
+    return False
+
+
+def term_relation_cycle(q: Query) -> Iterator[Finding]:
+    """A UNION ALL walk of term_relations with no depth bound and no visited-path exclusion."""
+    if q.tree.find(exp.With) is None or not _catalog_has(q, TERM_RELATIONS, "relation"):
+        return
+    for cte in q.tree.find_all(exp.CTE):
+        owner = cte.find_ancestor(exp.With)
+        name = _cte_name(cte)
+        body = cte.this
+        if owner is None or not owner.args.get("recursive") or not name or body is None:
+            continue
+        if not _reads_table(body, TERM_RELATIONS, skip=name):
+            continue
+        arms = [arm for arm in _union_all_arms(body, name) if not _has_depth_bound(arm) and not _excludes_visited(arm)]
+        if not arms:
+            continue
+        yield Finding(
+            "term_relation_cycle",
+            f"WITH RECURSIVE {name} reads {TERM_RELATIONS} and the recursive step joins {name} again, "
+            f"with no depth bound compared to a number (depth < 5) and no condition that drops a term "
+            f"already on the path. A cycle such as related_to runs until SQLite's recursion limit and can "
+            f"error or return a truncated result. Add a depth comparison or exclude terms already visited.",
+        )
+
+
 CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     null_comparison,
     contradiction,
@@ -1200,4 +1556,7 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     uncorrelated_exists,
     outer_column_in_subquery,
     scalar_subquery_rows,
+    fts_match_prefix,
+    fts_compound_substring,
+    term_relation_cycle,
 )
