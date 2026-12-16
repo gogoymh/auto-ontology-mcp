@@ -15,7 +15,9 @@ The following parts are adapted from Auto Ontology source files:
   skills/nvidia-ontology-query/references/query-validation.md.
 - Column profiling, date format inference and withholding the values of
   PII-tagged columns (src/auto_ontology_mcp/profiling.py), from
-  semantic/visit_enter.py and semantic/date_format.py.
+  semantic/visit_enter.py and semantic/date_format.py; leaving binary values out of the
+  samples and large-object columns out of the sample query, from
+  utils/sample_values.py and the connectors' unsampled column types.
 - Tagging columns as PII by their names (src/auto_ontology_mcp/profiling.py:
   pii_name_rule), from the direct rules of pii_detection/rules.py.
 - Foreign key candidates and their value-containment probe
@@ -47,6 +49,9 @@ The following parts are adapted from Auto Ontology source files:
   src/auto_ontology_mcp/structure.py: is_aggregate_over_nothing and
   grouped_aggregate_only, called from src/auto_ontology_mcp/service.py: run_sql),
   following retrieval/text_to_sql/react/empty_result.py.
+- Checking the figures an answer cites against the rows of its query
+  (src/auto_ontology_mcp/answers.py, the check_answer tool), following
+  retrieval/text_to_sql/react/answer_numbers.py, with Korean units and counters added.
 
 Changes: the LLM, embedding and reranking calls were removed. The MCP client's
 model performs those steps through the tools, and the server keeps the

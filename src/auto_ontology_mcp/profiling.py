@@ -17,10 +17,13 @@ is tagged by the scan, from the name alone. Its table-dependent rules (``name``,
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import Counter
 from datetime import datetime
 from typing import Any, Iterable
+
+logger = logging.getLogger(__name__)
 
 TOP_N = 5
 LOW_CARDINALITY_MAX = 25
@@ -131,6 +134,27 @@ def is_numeric_type(data_type: str | None) -> bool:
 def is_date_type(data_type: str | None) -> bool:
     t = (data_type or "").lower()
     return any(k in t for k in _DATE_TYPES)
+
+
+# Large-object types: a sample SELECT reads each value in full and none is ever shown as a sample, so
+# they stay out of it (idea from NVIDIA Auto Ontology's unsampled_column_types, 70706112).
+LARGE_OBJECT_TYPES = frozenset({
+    "BLOB", "MEDIUMBLOB", "LONGBLOB", "CLOB", "NCLOB", "DBCLOB", "BFILE", "LONG", "LONG RAW", "BYTEA", "IMAGE",
+})
+
+
+def is_large_object(data_type: str | None) -> bool:
+    """Whether a column declared *data_type* holds large objects (``LONG RAW``, ``BLOB(1M)``, ``VARBINARY(MAX)``)."""
+    t = " ".join((data_type or "").upper().split())
+    return t.split("(", 1)[0].strip() in LARGE_OBJECT_TYPES or t.replace(" ", "") == "VARBINARY(MAX)"
+
+
+def is_binary(value: Any) -> bool:
+    """Bytes, or text holding a NUL (a DuckDB GEOMETRY reads as its WKB): no use as a sample value.
+
+    A driver's bytes reach the profile as "<21 bytes>", which a model would copy into a filter.
+    Idea from NVIDIA Auto Ontology (8d7c0769, ``utils/sample_values.py``)."""
+    return isinstance(value, (bytes, bytearray, memoryview)) or (isinstance(value, str) and "\x00" in value)
 
 
 def _sample_key(value: Any) -> str:
@@ -249,16 +273,19 @@ def profile_rows(
         if name in pii_columns:
             out[name] = dict(EMPTY_PROFILE)
             continue
-        raw = [row[idx] for row in rows]
-        values = [_json_ready(v) for v in raw if v is not None]
+        raw = [row[idx] for row in rows if row[idx] is not None]
+        values = [_json_ready(v) for v in raw]
         keys = [_sample_key(v) for v in values]
         counter = Counter(keys)
         first_by_key: dict[str, Any] = {}
         for k, v in zip(keys, values):
             first_by_key.setdefault(k, v)
+        binary = {k for k, v in zip(keys, raw) if is_binary(v)}
+        if binary:
+            logger.info("Left %d binary value(s) of column %s out of its samples", len(binary), name)
         declared = type_by_name.get(name)
         is_unique = bool(keys) and len(counter) == len(keys)
-        top = [first_by_key[k] for k, _ in counter.most_common(TOP_N)]
+        top = [first_by_key[k] for k, _ in counter.most_common() if k not in binary][:TOP_N]
 
         lowered = (declared or "").lower()
         keep_samples = not any(k in lowered for k in _EXCLUDED_SAMPLE_TYPES)
@@ -304,6 +331,7 @@ def profile_rows(
                 and is_text_type(declared)
                 and fmt is None
                 and 0 < len(counter) <= LOW_CARDINALITY_MAX
+                and not binary
             ),
         }
     return out

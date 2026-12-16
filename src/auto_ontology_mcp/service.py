@@ -8,15 +8,16 @@ from __future__ import annotations
 import difflib
 import json
 import logging
+import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import yaml
 from sqlglot import exp
 
-from . import __version__, files, guidance, structure
+from . import __version__, answers, files, guidance, structure
 from .catalog import PiiPatterns, Scanner, TableFilter
 from .config import Settings, split_patterns
 from .datasources import (
@@ -180,6 +181,10 @@ class OntologyService:
         # Documents are rebuilt per search today; one entry per datasource, keyed on the store's
         # revision, removes the rebuild without ever serving a stale set.
         self._docs_cache: dict[str, tuple[int, list[Any]]] = {}
+        # The last RECENT_RESULTS run_sql results as the client saw them (PII masked), so check_answer
+        # can hold an answer against its query_id without running the query again.
+        self._recent: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._recent_lock = threading.Lock()
         self._apply_pii_tags()
 
     def _apply_pii_tags(self) -> None:
@@ -2827,7 +2832,86 @@ class OntologyService:
             out["disputed_warnings"] = disputed_warnings
         if result.truncated:
             out["notes"].append(f"Only the first {cap} rows are shown; do not present them as a complete list or total.")
+        self._remember_result(qid, ds, sql, question, rows_out, result.truncated)
         return out
+
+    RECENT_RESULTS = 32
+
+    def _remember_result(
+        self, qid: str, ds: dict[str, Any], sql: str, question: str | None, rows: list[list[Any]], truncated: bool
+    ) -> None:
+        with self._recent_lock:
+            self._recent[qid] = {
+                "datasource": ds["name"], "sql": sql, "question": question or "", "rows": rows,
+                "truncated": truncated, "dialect": self.dialect(ds),
+            }
+            while len(self._recent) > self.RECENT_RESULTS:
+                self._recent.popitem(last=False)
+
+    def check_answer(
+        self,
+        answer: str,
+        query_id: str | None = None,
+        sql: str | None = None,
+        question: str | None = None,
+        earlier: str | None = None,
+        datasource: str | None = None,
+        principal: str | None = None,
+    ) -> dict[str, Any]:
+        """Hold the figures of a written answer against the rows of the query it reports (answers.py)."""
+        if not (answer or "").strip():
+            raise OntologyError("answer is required: pass the text you are about to send to the user.")
+        qid = (query_id or "").strip()
+        if qid:
+            with self._recent_lock:
+                hit = self._recent.get(qid)
+            if hit is None:
+                if not (sql or "").strip():
+                    raise OntologyError(
+                        f"No recent result for query_id {qid!r} (the server keeps the last {self.RECENT_RESULTS}); "
+                        "pass sql to run the query again."
+                    )
+            else:
+                self._authorize_ds("check_answer", hit["datasource"], principal=principal)
+        else:
+            hit = None
+        if hit is None:
+            if not (sql or "").strip():
+                raise OntologyError("Pass the query_id run_sql returned, or the sql the answer reports.")
+            ran = self.run_sql(sql, question, self.settings.max_rows, datasource, principal=principal)
+            if ran.get("blocked"):
+                raise OntologyError("The query was blocked by validation: " + "; ".join(ran.get("errors") or []))
+            qid = ran["query_id"]
+            with self._recent_lock:
+                hit = self._recent[qid]
+        report = answers.check_answer_numbers(
+            answer,
+            hit["rows"],
+            question=question if question is not None else hit["question"],
+            sql=hit["sql"],
+            dialect=hit["dialect"],
+            earlier=earlier or "",
+            truncated=hit["truncated"],
+        )
+        report = {"query_id": qid, "row_count": len(hit["rows"]), **report}
+        message = {
+            "stale": "The answer cites {f}, which an earlier text states and these rows do not hold. Replace them with the rows' values.",
+            "empty_result": "The query returned no rows, yet the answer cites {f}. Say that nothing matched, or find the query that holds them.",
+            "contradicted": "None of the figures the answer cites ({f}) is in the rows or follows from them, and it cites none of the rows' values: it describes a different query. Rewrite it from these rows.",
+        }.get(report["verdict"])
+        if message:
+            report["message"] = message.format(f=", ".join(report.get("flagged") or []))
+        elif report["verdict"] == "partly_backed":
+            report["message"] = (
+                f"Not found in the rows or their sums, means, differences or ratios: {', '.join(report['unbacked'])}. "
+                "Keep them only if you computed them yourself, and say how."
+            )
+        if hit["truncated"]:
+            report["note"] = "The result was truncated, so its row count and column totals were not used as backing."
+        logger.info(
+            "check_answer %s: verdict=%s backed=%d unbacked=%d", qid, report["verdict"], len(report["backed"]), len(report["unbacked"])
+        )
+        return report
 
     def save_example_query(self, question: str, sql: str, note: str | None = None, datasource: str | None = None) -> dict[str, Any]:
         ds = self._authorize_ds("save_example_query", datasource)

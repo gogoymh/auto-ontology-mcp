@@ -215,7 +215,8 @@ def _tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
 TOOL_GROUPS: dict[str, str] = {
     **dict.fromkeys(
         ["check_readiness", "search_ontology", "get_term", "describe_table", "find_join_path", "check_answerable",
-         "get_query_context", "lookup_values", "validate_sql", "run_sql", "save_example_query", "search", "fetch"],
+         "get_query_context", "lookup_values", "validate_sql", "run_sql", "check_answer", "save_example_query", "search",
+         "fetch"],
         "answer",
     ),
     **dict.fromkeys(
@@ -246,7 +247,7 @@ TOOL_PRESETS: dict[str, frozenset[str]] = {
     "readonly": frozenset({
         "check_readiness", "search_ontology", "get_term", "describe_table", "find_join_path",
         "check_answerable", "get_query_context", "lookup_values", "validate_sql", "run_sql",
-        "search", "fetch",
+        "check_answer", "search", "fetch",
     }) | _REVIEW_TOOLS,
     "answer": frozenset(name for name, grp in TOOL_GROUPS.items() if grp == "answer"),
     "analyst": frozenset(name for name, grp in TOOL_GROUPS.items() if grp == "answer") | _REVIEW_TOOLS,
@@ -729,6 +730,24 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         """Execute one read-only SELECT query against a registered datasource and return columns, rows, row_count, truncated flag, relied-on Terms (with draft/certified status), and warnings. Call after validate_sql passes; use lookup_values to inspect single-column values instead. Refuses writes, DDL, multiple statements, and uncataloged tables on a read-only connection, and logs the query with question for provenance."""
         return svc.run_sql(sql, question, max_rows, datasource, authorized=authorized, policy=policy)
 
+    @tool(READ_DB, title="Check an answer's figures against its query rows")
+    def check_answer(
+        answer: Annotated[str, Field(description="The answer text you are about to send to the user, as written.")],
+        query_id: Annotated[str | None, Field(description="The query_id run_sql returned for the query this answer reports.")] = None,
+        sql: Annotated[
+            str | None,
+            Field(description="The SQL the answer reports, run again when query_id is missing or no longer kept."),
+        ] = None,
+        question: Annotated[str | None, Field(description="User question; numbers it states are not checked against the rows.")] = None,
+        earlier: Annotated[
+            str | None,
+            Field(description="Text written before the final query ran (assumptions, a draft); its figures the rows do not hold are flagged."),
+        ] = None,
+        datasource: DatasourceArg = None,
+    ) -> dict[str, Any]:
+        """Validate the figures a written answer cites against the rows of the query it reports, before replying. Call after run_sql with its query_id. A figure is backed when it matches a cell, the row count, a column sum or mean, or a difference, ratio or share of the rows (K/M/B, 만/억, % understood). Years, dates, ranks, small counts and numbers in the question or SQL are skipped. Returns ok=false with flagged figures when the answer describes a different query, an empty result, or an earlier draft."""
+        return svc.check_answer(answer, query_id, sql, question, earlier, datasource)
+
     @tool(WRITE_DB, title="Save a verified example SQL query")
     def save_example_query(
         question: Annotated[str, Field(description="Natural-language question in the user's words.")],
@@ -940,7 +959,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         return (
             f"Answer this question from the data: {question}\n\n"
             "Follow: check_answerable → get_query_context → lookup_values (for literals) → write SQL → validate_sql → "
-            "run_sql → check the rows → answer with the SQL.\n\n"
+            "run_sql → check the rows → draft the answer → check_answer(answer, query_id) → answer with the SQL.\n\n"
             + guidance.SQL_RULES
             + "\n"
             + guidance.ANSWER_CHECKLIST
