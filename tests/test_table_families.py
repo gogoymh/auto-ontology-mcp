@@ -9,6 +9,7 @@ keeps FK and extension-table inference from crossing families, and warns in
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -288,7 +289,8 @@ def test_upstream_state_records_term_families_and_reviewed_head():
     assert "inference.py" in entry["local"]
     assert "service.py" in entry["local"]
     assert len(entry["synced"]) == 40
-    assert state["reviewed"] == "6a0383a894dc8816cbee7257a012219eda811214"
+    # Any full commit id: each later upstream review moves it, and pinning one broke every such review.
+    assert re.fullmatch(r"[0-9a-f]{40}", state["reviewed"])
 
 
 # -------------------------------------------------- lookup tables are no migration copies (#214)

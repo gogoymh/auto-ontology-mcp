@@ -1,7 +1,7 @@
 {
   "remote": "https://github.com/NVIDIA/auto-ontology",
-  "reviewed": "6a0383a894dc8816cbee7257a012219eda811214",
-  "reviewed_at": "2026-12-15",
+  "reviewed": "d9e174d5cb91bcc5f1d9a8c1c7136c44a7feafe5",
+  "reviewed_at": "2026-12-16",
   "ported": {
     "auto_ontology/semantic/term_extractor.py": {
       "local": [
@@ -52,19 +52,19 @@
       "local": [
         "profiling.py"
       ],
-      "synced": "3e89c87671abb1c006125421b44a654a72109fd6"
+      "synced": "d9e174d5cb91bcc5f1d9a8c1c7136c44a7feafe5"
     },
     "auto_ontology/semantic/date_format.py": {
       "local": [
         "profiling.py"
       ],
-      "synced": "3e89c87671abb1c006125421b44a654a72109fd6"
+      "synced": "d9e174d5cb91bcc5f1d9a8c1c7136c44a7feafe5"
     },
     "auto_ontology/pii_detection/rules.py": {
       "local": [
         "profiling.py"
       ],
-      "synced": "3e89c87671abb1c006125421b44a654a72109fd6"
+      "synced": "d9e174d5cb91bcc5f1d9a8c1c7136c44a7feafe5"
     },
     "auto_ontology/retrieval/text_to_sql/db_probe/": {
       "local": [
@@ -107,6 +107,18 @@
         "service.py"
       ],
       "synced": "6a0383a894dc8816cbee7257a012219eda811214"
+    },
+    "auto_ontology/retrieval/text_to_sql/react/answer_numbers.py": {
+      "local": [
+        "answers.py"
+      ],
+      "synced": "d9e174d5cb91bcc5f1d9a8c1c7136c44a7feafe5"
+    },
+    "auto_ontology/utils/sample_values.py": {
+      "local": [
+        "profiling.py"
+      ],
+      "synced": "d9e174d5cb91bcc5f1d9a8c1c7136c44a7feafe5"
     }
   }
 }

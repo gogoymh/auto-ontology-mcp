@@ -89,6 +89,7 @@ Text-to-SQL fails quietly. The query runs, a number comes back, and nothing says
 | Sums a product's order lines and counts its tags in one SELECT, so each line is counted once per tag | Is told that order lines and tags meet only at the product, and to aggregate each in its own subquery |
 | Links two tables because both point to the same parent (an order line and a product tag of the same product) | Hears from `find_join_path` and `check_answerable` that the path only meets at the product and does not say which row belongs to which |
 | Writes `WHERE id NOT IN (SELECT manager_id FROM employees)` and gets no rows, because the CEO has no manager | `validate_sql` says 25% of `manager_id` is NULL, so `NOT IN` is never true, and gives the `NOT EXISTS` form |
+| Writes "1 shipment of 587 units" beside rows that hold 17,999 and 9,550,743 | `check_answer` flags 587 as a figure the rows do not hold, before the answer is sent |
 | Answers "return on ad spend" with whatever revenue column it finds | Hears from `check_answerable` that nothing covers ad spend, and says so |
 
 ## See it in action
@@ -122,6 +123,9 @@ Model   → check_answerable(entities=["revenue", "sushi roll flash drive", "Pen
         → run_sql(fixed query)
           revenue 316.8, order_lines 4
           draft Terms used: City, Customer, Order, Order Line, Product, State
+
+        → check_answer(draft reply, query_id)
+          ok: 316.80 is backed by the rows
 
 Model   Revenue was 316.80 from 4 order lines (delivery state Pennsylvania, June 2024).
         The Terms behind this answer are still drafts, so treat the definition as unreviewed.
@@ -638,7 +642,7 @@ Reading the photo is up to the agent's model, so use one that accepts images. Th
 | Relationships | `list_relationships`, `set_relationship`, `find_join_path` |
 | SQL attributes | `suggest_sql_attributes`, `save_sql_attribute` |
 | Explore | `search_ontology`, `get_term`, `describe_table`, `lookup_values` |
-| Answer | `check_answerable`, `get_query_context`, `validate_sql`, `run_sql`, `save_example_query` |
+| Answer | `check_answerable`, `get_query_context`, `validate_sql`, `run_sql`, `check_answer`, `save_example_query` |
 | Knowledge store | `define_entity`, `add_records`, `edit_records`, `save_concept`, `save_passages`, `search_text`, `get_source`, `list_terms`, `recent_changes`, `export_wiki` |
 | Facts and sources | `list_conflicts`, `resolve_conflict`, `audit_rules`, `verify_source_authority` (admin only) |
 | Share and Ontology Trilogy | `export_ontology`, `import_ontology`, `ingest_ontology_anything`, `apply_lean_mappings` |
@@ -654,7 +658,7 @@ Prompts: `build_ontology`, `answer_question`, `remember`, `review_ontology`. Res
 
 Read tools carry `readOnlyHint`, and tools that can delete carry `destructiveHint`, so clients can skip or require confirmation accordingly.
 
-A client that only asks questions of databases someone has already modeled can set `AUTO_ONTOLOGY_TOOLSETS=answer`: the server then exposes the 13 tools in the Status, Explore and Answer rows plus `find_join_path`, `search` and `fetch` and leaves the modeling and knowledge-store steps out of its handshake instructions. That cuts the tool definitions (the `tools/list` JSON) the client sends with every request from about 103,000 characters for all 47 tools to about 18,000. Add `model`, `knowledge` or `share` to the list to expose those groups as well.
+A client that only asks questions of databases someone has already modeled can set `AUTO_ONTOLOGY_TOOLSETS=answer`: the server then exposes the 14 tools in the Status, Explore and Answer rows plus `find_join_path`, `search` and `fetch` and leaves the modeling and knowledge-store steps out of its handshake instructions. That cuts the tool definitions (the `tools/list` JSON) the client sends with every request from about 105,000 characters for all 48 tools to about 20,000. Add `model`, `knowledge` or `share` to the list to expose those groups as well.
 
 ## How it works
 
@@ -705,6 +709,8 @@ A wrong answer without an error is the worst kind. `benchmarks/sql_pitfalls.py` 
 | holdout: another schema, committed before the checks | 28 of 30 | 1 of 30 | 0 of 50 correct queries |
 
 The first run on the holdout caught 27 of 30; the 28th came from a general fix made after seeing that miss, so read 27 of 30 as the unbiased score. The two it misses are known limits: a date range that ends at midnight of its last day (`<= '2024-03-31'` on timestamps), and an inner join chained after a `LEFT JOIN`. Both sets were written by the project, so expect a lower score on your own SQL. CI fails when either score drops or a correct query gets flagged.
+
+**Answers that cite numbers their rows do not hold.** A query can be right and the reply still wrong: it quotes an earlier query, a draft's guess, or nothing at all. `check_answer(answer, query_id)` holds every figure the reply cites against the rows `run_sql` returned. A figure counts as backed when it is a cell, the row count, a column's sum or mean, or a difference, ratio or share of the rows, within the precision it is written with. `K`/`M`/`B`, thousand/million, 천/만/억/조 and percentages are read; years, dates, ranks (top 5, 3위), small counts and numbers the question or SQL states are skipped, and a truncated result lends no totals. It fails (`ok: false`) only when none of the checked figures is backed and the reply cites none of the rows' values, when the result is empty, or when a figure comes from the `earlier` draft you pass; figures it cannot place beside backed ones come back as `unbacked`, a note to recheck your own arithmetic. Idea from Auto Ontology's answer-number check, reimplemented for an MCP client.
 
 ## Safety
 

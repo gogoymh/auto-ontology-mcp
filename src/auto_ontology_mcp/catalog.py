@@ -39,6 +39,8 @@ from .naming import id_base
 from .profiling import (
     EMPTY_PROFILE,
     LOW_CARDINALITY_MAX,
+    is_binary,
+    is_large_object,
     pii_column_names,
     pii_name_rule,
     profile_rows,
@@ -1227,11 +1229,15 @@ class Scanner:
             )
         qualified = self._qualify(table)
         dialect = sqlglot_dialect(ds.get("dialect"))
-        selected = [c["name"] for c in columns if c["name"] not in pii]
-        stats: dict[str, dict[str, Any]] = {name: dict(EMPTY_PROFILE) for name in pii}
+        large = {c["name"] for c in columns if c["name"] not in pii and is_large_object(c.get("data_type"))}
+        if large:
+            logger.info("Left large-object columns of %s out of the sample: %s", table["name"], ", ".join(sorted(large)))
+        selected = [c["name"] for c in columns if c["name"] not in pii and c["name"] not in large]
+        stats: dict[str, dict[str, Any]] = {name: dict(EMPTY_PROFILE) for name in (*pii, *large)}
         if selected:
-            # PII columns stay out of the SELECT itself, so their values never leave the database.
-            select_list = ", ".join(quote_ident(n) for n in selected) if pii else "*"
+            # PII columns stay out of the SELECT itself, so their values never leave the database; large
+            # objects too, so a sample of 1,000 rows does not read 1,000 documents in full.
+            select_list = ", ".join(quote_ident(n) for n in selected) if pii or large else "*"
             try:
                 result = self.connections.run_readonly(
                     ds, transpile(f"SELECT {select_list} FROM {qualified} LIMIT {self.sample_rows}", dialect),
@@ -1243,7 +1249,7 @@ class Scanner:
                 return _Probe({}, None, [_profiling_warning(table["name"], exc, holds_pii)], False)
             stats.update(profile_rows(columns, result.columns, result.rows, pii))
         else:
-            logger.info("Every column of %s is tagged PII: skipping value sampling", table["name"])
+            logger.info("Every column of %s is tagged PII or a large object: skipping value sampling", table["name"])
         row_count = None
         try:
             row_count = self._run(ds, f"SELECT COUNT(*) FROM {qualified}")[0][0]
@@ -1262,7 +1268,8 @@ class Scanner:
                     f"SELECT DISTINCT {quoted} FROM {qualified} WHERE {quoted} IS NOT NULL LIMIT {LOW_CARDINALITY_MAX + 1}",
                 )
                 values = [r[0] for r in rows]
-                if len(values) <= LOW_CARDINALITY_MAX:
+                # A binary value would be shown as a sample; without it the set is not complete either.
+                if len(values) <= LOW_CARDINALITY_MAX and not any(is_binary(v) for v in values):
                     column_stats["distinct_values"] = values
                     merged = list(column_stats["sample_values"])
                     for value in values:
