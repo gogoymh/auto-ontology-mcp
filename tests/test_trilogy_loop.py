@@ -195,7 +195,7 @@ async def test_contract_argument_schemas_only_grow(settings):
             assert _extends(old, tools[name]) == [], f"{name} changed an existing argument field"
 
 
-# Exact `auto_ontology_mcp` contract 1.2 example from Ontology Anything's README.
+# Exact `auto_ontology_mcp` contract 1.3 example from Ontology Anything's README.
 UPSTREAM_README_EXAMPLE = {
     "meta": {
         "input_modality": "text",
@@ -208,7 +208,7 @@ UPSTREAM_README_EXAMPLE = {
         "ai_calls": 1,
         "route": "small",
         "contract": "auto-ontology-mcp",
-        "contract_version": "1.2",
+        "contract_version": "1.3",
     },
     "source": {
         "title": "Architecture Review Note",
@@ -420,3 +420,84 @@ async def test_contract_1_2_additions_load_and_export(settings):
     assert ("Person", "works_at", "Organization") in rel_pairs
     assert any(g["name"] == "IR" for g in exported["glossary"])
     assert hits["hits"]
+
+
+async def test_upstream_readme_example_and_contract_1_3_ingest(settings):
+    """Contract 1.3 single-call ingestion: README example, URI-only source without title,
+    concept body preservation, and record batch on_conflict forwarding."""
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        res = await _call(client, "ingest_ontology_anything", {"payload": json.dumps(UPSTREAM_README_EXAMPLE)})
+        assert res["entities_defined"] == ["Person"]
+        assert res["records"]["Person"]["inserted"] == 1
+        assert "Alex Chen" in res["concepts_saved"]
+
+        uri_only_doc = {
+            "meta": {"contract": "auto-ontology-mcp", "contract_version": "1.3"},
+            "source": {
+                "title": "",
+                "kind": "text",
+                "uri": "https://docs.example.com/architecture-review",
+                "authority": "primary",
+            },
+            "entities": [
+                {
+                    "name": "Service",
+                    "table": "services",
+                    "keys": ["name"],
+                    "columns": [
+                        {"name": "name", "type": "text", "required": True},
+                        {"name": "tier", "type": "text"},
+                    ],
+                }
+            ],
+            "records": [
+                {
+                    "entity": "Service",
+                    "on_conflict": "skip",
+                    "create_missing_refs": True,
+                    "records": [{"name": "Engine", "tier": "core", "_locator": "p.1"}],
+                }
+            ],
+            "concepts": [
+                {
+                    "name": "Service",
+                    "description": "Backend service",
+                    "body": "## Ontology\n- IRI: https://example.org/Service",
+                    "relations": [{"relation": "is_a", "target": "System"}],
+                }
+            ],
+            "passages": [
+                {"text": "Engine is the core service.", "kind": "quote", "locator": "p.1", "terms": ["Service"]}
+            ],
+            "glossary": [{"name": "OA", "definition": "Ontology Anything"}],
+        }
+        first = await _call(client, "ingest_ontology_anything", {"payload": json.dumps(uri_only_doc)})
+        assert first["source_id"] is not None
+        assert first["document_status"] == "created"
+        assert first["records"]["Service"]["inserted"] == 1
+
+        # Re-ingesting the same URI-only payload deduplicates passages cleanly.
+        second = await _call(client, "ingest_ontology_anything", {"payload": json.dumps(uri_only_doc)})
+        assert second["source_id"] == first["source_id"]
+        assert second["document_status"] == "unchanged"
+        assert second["deduplicated"] is True
+
+        # Batch on_conflict="skip" is honored on a changed record for the same key.
+        updated_doc = {
+            **uri_only_doc,
+            "records": [
+                {
+                    "entity": "Service",
+                    "on_conflict": "skip",
+                    "create_missing_refs": True,
+                    "records": [{"name": "Engine", "tier": "edge", "_locator": "p.2"}],
+                }
+            ],
+        }
+        await _call(client, "ingest_ontology_anything", {"payload": json.dumps(updated_doc)})
+        rows = (await _call(client, "run_sql", {"datasource": "knowledge", "sql": "SELECT name, tier FROM services"}))["rows"]
+        exported = json.loads((await _call(client, "export_ontology", {"datasource": "knowledge", "format": "json"}))["document"])
+
+    assert [list(r) for r in rows] == [["Engine", "core"]]
+    svc_term = next(t for t in exported["terms"] if t["name"] == "Service")
+    assert "## Ontology" in (svc_term.get("body") or "")

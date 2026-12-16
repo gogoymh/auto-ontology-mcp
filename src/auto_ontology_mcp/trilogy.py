@@ -138,13 +138,27 @@ def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) ->
     records_summary: dict[str, Any] = {}
     raw_records = payload.get("records") or {}
     if isinstance(raw_records, dict):
-        items = list(raw_records.items())
+        items = [(ent_name, rows, "update", True) for ent_name, rows in raw_records.items()]
     else:
-        items = [(entry["entity"], entry.get("records") or []) for entry in raw_records]
-    for ent_name, rows in items:
+        items = [
+            (
+                entry["entity"],
+                entry.get("records") or [],
+                entry.get("on_conflict") or "update",
+                entry.get("create_missing_refs", True),
+            )
+            for entry in raw_records
+        ]
+    for ent_name, rows, on_conflict, create_missing_refs in items:
         if not rows:
             continue
-        res = k.add_records(ent_name, rows, source=source_id or source, on_conflict="update")
+        res = k.add_records(
+            ent_name,
+            rows,
+            source=source_id or source,
+            on_conflict=on_conflict,
+            create_missing_refs=create_missing_refs,
+        )
         records_summary[ent_name] = {
             "inserted": len(res.get("inserted", [])),
             "updated": len(res.get("updated", [])),
@@ -156,6 +170,7 @@ def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) ->
         k.save_concept(
             c["name"],
             c.get("description"),
+            body=c.get("body"),
             synonyms=c.get("synonyms"),
             relations=c.get("relations"),
             source=source_id or source,

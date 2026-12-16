@@ -1133,8 +1133,12 @@ class Knowledge:
             self._store_original(con, sid, source, replaced)
             return sid
         title = (source.get("title") or "").strip()
+        uri = source.get("uri").strip() if isinstance(source.get("uri"), str) else ""
         if not title:
-            raise KnowledgeError("source needs a title (e.g. the file name or page title)")
+            if uri:
+                title = uri
+            else:
+                raise KnowledgeError("source needs a title (e.g. the file name or page title)")
         values = {k: source.get(k) for k in SOURCE_FIELDS if source.get(k) not in (None, "")}
         if "published_on" in values:
             values["published_on"] = coerce(values["published_on"], "date")
