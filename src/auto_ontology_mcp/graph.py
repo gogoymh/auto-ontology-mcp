@@ -33,22 +33,59 @@ def shared_parents(hops: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"parent": p, "children": c} for p, c in children.items() if len(c) >= 2]
 
 
+def key_holder(entries: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
+    """The relationship row that stands for a declared key.
+
+    A key sharing a column with another (tenant_id in both the buyer and the seller key) takes
+    its id, role and description from a pair only this key lists, so each key keeps its own id and
+    role; when every pair is shared, the first pair in the key's order stands for it.
+    """
+    for _, row in entries:
+        if len(row.get("constraints") or []) == 1:
+            return row
+    return entries[0][1]
+
+
 class JoinGraph:
     def __init__(self, relationships: list[dict[str, Any]], tables: list[dict[str, Any]]) -> None:
         self.tables = {t["id"]: t for t in tables}
         self.adj: dict[str, list[tuple[str, dict[str, Any], str]]] = {t["id"]: [] for t in tables}
+        # One declared key is one join: the pairs listing a key are emitted as one edge in the
+        # key's column order. A pair shared by two keys (tenant_id in a multi-tenant schema) is in
+        # both edges, and a relationship no key lists is an edge of its own.
+        groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         for r in relationships:
             if r["status"] != "accepted":
                 continue
-            s, t = r["source_table_id"], r["target_table_id"]
+            members = r.get("constraints") or []
+            if not members:
+                groups[f"rel:{r['id']}"] = [(0, r)]
+                continue
+            for member in members:
+                groups.setdefault(member["name"], []).append((member.get("position") or 0, r))
+        for entries in groups.values():
+            entries.sort(key=lambda item: item[0])
+            holder = key_holder(entries)
+            rel = dict(holder)
+            rel["pairs"] = [(row["source_column"], row["target_column"]) for _, row in entries]
+            rel["is_default"] = bool(holder.get("is_default"))
+            s, t = rel["source_table_id"], rel["target_table_id"]
             if s == t:
                 continue  # self references are not join hops between tables
-            self.adj.setdefault(s, []).append((t, r, "forward"))
-            self.adj.setdefault(t, []).append((s, r, "reverse"))
+            self.adj.setdefault(s, []).append((t, rel, "forward"))
+            self.adj.setdefault(t, []).append((s, rel, "reverse"))
 
     def _edges(self, node: str) -> list[tuple[str, dict[str, Any], str]]:
         # Default joins first so BFS prefers them among equal-length paths.
-        return sorted(self.adj.get(node, []), key=lambda e: (0 if e[1].get("is_default") else 1, e[1]["source_column"]))
+        return sorted(
+            self.adj.get(node, []),
+            key=lambda e: (
+                0 if e[1].get("is_default") else 1,
+                e[1]["source_column"],
+                e[1].get("target_column") or "",
+                tuple(e[1].get("pairs") or ()),
+            ),
+        )
 
     def path(self, start: str, goal: str, max_hops: int = 6) -> list[dict[str, Any]] | None:
         if start == goal:
@@ -142,12 +179,13 @@ class JoinGraph:
 
     def _hop(self, frm: str, to: str, rel: dict[str, Any], direction: str) -> dict[str, Any]:
         ft, tt = self.tables[frm], self.tables[to]
+        pairs = rel.get("pairs") or [(rel["source_column"], rel["target_column"])]
         if direction == "forward":
-            on = f"{ft['name']}.{rel['source_column']} = {tt['name']}.{rel['target_column']}"
+            on = " AND ".join(f"{ft['name']}.{src} = {tt['name']}.{dst}" for src, dst in pairs)
             multiplicity = "many-to-one" if rel.get("cardinality") != "one_to_one" else "one-to-one"
             fanout = False
         else:
-            on = f"{ft['name']}.{rel['target_column']} = {tt['name']}.{rel['source_column']}"
+            on = " AND ".join(f"{ft['name']}.{dst} = {tt['name']}.{src}" for src, dst in pairs)
             multiplicity = "one-to-many" if rel.get("cardinality") != "one_to_one" else "one-to-one"
             fanout = rel.get("cardinality") != "one_to_one"
         frm_label, to_label = _label(ft.get("schema_name"), ft["name"]), _label(tt.get("schema_name"), tt["name"])

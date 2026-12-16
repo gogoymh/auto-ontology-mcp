@@ -33,7 +33,7 @@ from .datasources import (
     sqlglot_dialect,
 )
 from .errors import KnowledgeError, OntologyError  # noqa: F401 (re-exported)
-from .graph import JoinGraph, shared_parents
+from .graph import JoinGraph, key_holder, shared_parents
 from .inference import detect_table_families, join_pair, names_own_table
 from .knowledge import KNOWLEDGE_DS, ONTOLOGY_KEYS, SOURCES_TABLE, Knowledge, is_builtin, ontology_meta
 from .naming import clean_label, compact, find_term, id_base, to_label
@@ -993,6 +993,9 @@ class OntologyService:
             "evidence": ev.get("reasons") or [],
             "description": r.get("description"),
         }
+        names = [member["name"] for member in r.get("constraints") or []]
+        if names:
+            view["constraints"] = names
         if ev.get("trimmed"):
             view["trimmed"] = True  # keys match only with surrounding whitespace trimmed
         if ev.get("chance") is not None:
@@ -1011,13 +1014,28 @@ class OntologyService:
         groups = defaultdict(list)
         for r in self.store.relationships(ds["id"], ("accepted",)):
             groups[(r["source_table"], r["target_table"])].append(r)
-        roles = [
-            {
-                "from": s, "to": t,
-                "relationships": [f"{r['source_column']} (role: {r.get('role') or 'default'}{', DEFAULT' if r.get('is_default') else ''}) [{r['id']}]" for r in g],
-            }
-            for (s, t), g in groups.items() if len(g) > 1
-        ]
+        roles = []
+        for (s, t), g in groups.items():
+            # One declared key is one join, not alternatives to each other; relationships no key
+            # lists are joins of their own. A pair shared by two keys shows in both.
+            by_key: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+            for r in g:
+                members = r.get("constraints") or []
+                if not members:
+                    by_key[f"rel:{r['id']}"].append((0, r))
+                for member in members:
+                    by_key[member["name"]].append((member.get("position") or 0, r))
+            if len(by_key) < 2:
+                continue
+            entries = []
+            for rows in by_key.values():
+                rows.sort(key=lambda item: item[0])
+                columns = ", ".join(r["source_column"] for _, r in rows)
+                first = key_holder(rows)
+                role = first.get("role") or "default"
+                default = ", DEFAULT" if first.get("is_default") else ""
+                entries.append(f"{columns} (role: {role}{default}) [{first['id']}]")
+            roles.append({"from": s, "to": t, "relationships": entries})
         return {
             "datasource": ds["name"],
             "instructions": guidance.RELATIONSHIP_RULES,

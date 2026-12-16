@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterable
 import sqlalchemy as sa
 
 from . import inference
+from .graph import key_holder
 from .config import split_patterns
 from .datasources import (
     WITHHELD_ERROR,
@@ -895,6 +896,15 @@ class Scanner:
                 entry = folded.setdefault((schema, _ascii_fold(table)), {"name": table, "cols": {}, "pk": c.get("table_pk")})
                 entry["cols"].setdefault(_ascii_fold(col), col)
         with self.store.tx() as con:
+            # Keys are read again from the schema on every scan: forget the memberships of the
+            # tables this scan read, then record what is declared now.
+            for table_id in set(table_ids.values()):
+                con.execute(
+                    "DELETE FROM relationship_constraint WHERE relationship_id IN "
+                    "(SELECT r.id FROM relationship r JOIN catalog_column c ON c.id = r.source_column_id "
+                    "WHERE c.table_id = ?)",
+                    (table_id,),
+                )
             for t in extracted:
                 for fk in t["fks"]:
                     target_schema = fk.get("referred_schema") or t["schema"]
@@ -924,7 +934,16 @@ class Scanner:
                             "and its primary key is unknown"
                         )
                         continue
-                    for src, dst in zip(constrained, referred):
+                    # One declared key is one join: its pairs are recorded under a name naming the
+                    # whole key (schema, both tables, both column lists). A pair shared by two keys
+                    # (tenant_id in a multi-tenant schema) is listed under both.
+                    source = f"{t['schema']}.{t['name']}" if t["schema"] else t["name"]
+                    parent = f"{target_schema}.{target}" if target_schema else target
+                    constraint = (
+                        f"{source}({', '.join(map(str, constrained))}) → "
+                        f"{parent}({', '.join(map(str, referred))})"
+                    )
+                    for position, (src, dst) in enumerate(zip(constrained, referred)):
                         s = index.get((t["schema"], t["name"], src))
                         d = index.get((target_schema, target, dst))
                         if not s or not d:
@@ -937,21 +956,33 @@ class Scanner:
                             (s["id"], d["id"]),
                         ).fetchone()
                         if row:
-                            con.execute(
-                                "UPDATE relationship SET origin = 'declared', status = 'accepted', confidence = 1.0, updated_at = ? WHERE id = ?",
-                                (now(), row["id"]),
+                            rel_id = row["id"]
+                            self.store.update(
+                                "relationship",
+                                rel_id,
+                                {
+                                    "origin": "declared", "status": "accepted", "confidence": 1.0,
+                                    "updated_at": now(),
+                                },
+                                con,
                             )
                         else:
+                            rel_id = new_id("rel")
                             self.store.insert(
                                 "relationship",
                                 {
-                                    "id": new_id("rel"), "datasource_id": ds["id"], "source_column_id": s["id"],
+                                    "id": rel_id, "datasource_id": ds["id"], "source_column_id": s["id"],
                                     "target_column_id": d["id"], "origin": "declared", "status": "accepted",
                                     "confidence": 1.0, "evidence": {"reasons": ["declared foreign key constraint"]},
                                     "is_default": 1, "updated_at": now(),
                                 },
                                 con,
                             )
+                        con.execute(
+                            "INSERT OR REPLACE INTO relationship_constraint "
+                            "(relationship_id, constraint_name, position) VALUES (?, ?, ?)",
+                            (rel_id, constraint, position),
+                        )
 
     def tag_pii(self, ds: dict[str, Any], patterns: PiiPatterns | None, *, auto: bool = False) -> dict[str, Any]:
         """Apply *patterns* to the catalog's PII tags and withhold the values of tagged columns.
@@ -1521,17 +1552,34 @@ class Scanner:
                 if r["status"] == "accepted":
                     groups[inference.join_pair(r)].append(r)
             for group in groups.values():
-                if len(group) == 1:
-                    if not (group[0].get("evidence") or {}).get("reviewed"):
-                        con.execute("UPDATE relationship SET is_default = 1 WHERE id = ?", (group[0]["id"],))
+                # A declared key is one join: choose the default among the keys' holder rows, so a
+                # shared column (tenant_id in every key) is never picked as the default by mistake.
+                units: dict[str, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+                for r in group:
+                    members = r.get("constraints") or []
+                    if not members:
+                        units[f"rel:{r['id']}"].append((0, r))
+                    for member in members:
+                        units[member["name"]].append((member.get("position") or 0, r))
+                holders = []
+                for entries in units.values():
+                    entries.sort(key=lambda item: item[0])
+                    holders.append(key_holder(entries))
+                if len(holders) == 1:
+                    if not (holders[0].get("evidence") or {}).get("reviewed"):
+                        for r in group:
+                            con.execute(
+                                "UPDATE relationship SET is_default = ? WHERE id = ?",
+                                (1 if r["id"] == holders[0]["id"] else 0, r["id"]),
+                            )
                     continue
                 if any((r.get("evidence") or {}).get("default_reviewed") for r in group):
                     continue
-                chosen = inference.default_join_choice(group)
+                chosen = inference.default_join_choice(holders)
                 logger.info(
                     "join default for %s: %s",
                     " <-> ".join(sorted({group[0]["source_table"], group[0]["target_table"]})),
-                    next(f"{r['source_table']}.{r['source_column']} ({r.get('origin')})" for r in group if r["id"] == chosen),
+                    next(f"{r['source_table']}.{r['source_column']} ({r.get('origin')})" for r in holders if r["id"] == chosen),
                 )
                 for r in group:
                     con.execute("UPDATE relationship SET is_default = ? WHERE id = ?", (1 if r["id"] == chosen else 0, r["id"]))

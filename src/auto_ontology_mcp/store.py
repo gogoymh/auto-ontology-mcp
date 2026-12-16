@@ -110,6 +110,15 @@ CREATE TABLE IF NOT EXISTS relationship (
     UNIQUE (source_column_id, target_column_id)
 );
 
+-- One column pair can belong to several declared keys (tenant_id is in every key of a
+-- multi-tenant schema), so each key lists its pairs with their position in the key.
+CREATE TABLE IF NOT EXISTS relationship_constraint (
+    relationship_id TEXT NOT NULL REFERENCES relationship(id) ON DELETE CASCADE,
+    constraint_name TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (relationship_id, constraint_name)
+);
+
 CREATE TABLE IF NOT EXISTS term (
     id TEXT PRIMARY KEY,
     datasource_id TEXT NOT NULL REFERENCES datasource(id) ON DELETE CASCADE,
@@ -684,7 +693,7 @@ class Store:
         self, datasource_id: str, statuses: tuple[str, ...] = ("accepted",)
     ) -> list[dict[str, Any]]:
         marks = ", ".join("?" for _ in statuses)
-        return self.all(
+        rows = self.all(
             f"""
             SELECT r.*,
                    sc.name AS source_column, st.id AS source_table_id,
@@ -703,6 +712,22 @@ class Store:
             """,
             (datasource_id, *statuses),
         )
+        if not rows:
+            return rows
+        # The declared keys each pair belongs to, in the key's own column order.
+        memberships: dict[str, list[dict[str, Any]]] = {}
+        for m in self.all(
+            "SELECT rc.relationship_id, rc.constraint_name, rc.position "
+            "FROM relationship_constraint rc JOIN relationship r ON r.id = rc.relationship_id "
+            "WHERE r.datasource_id = ? ORDER BY rc.constraint_name, rc.position",
+            (datasource_id,),
+        ):
+            memberships.setdefault(m["relationship_id"], []).append(
+                {"name": m["constraint_name"], "position": m["position"]}
+            )
+        for row in rows:
+            row["constraints"] = memberships.get(row["id"], [])
+        return rows
 
     # -------------------------------------------------------------------- terms
     def terms(self, datasource_id: str) -> list[dict[str, Any]]:

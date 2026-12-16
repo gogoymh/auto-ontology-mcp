@@ -21,7 +21,9 @@ from sqlglot import exp
 
 from . import pitfalls, structure
 from .naming import compact
-from .sqlcheck import Analysis, PhysicalColumn, SqlGuardError, analyze, guard_readonly, guard_sources
+from .sqlcheck import (
+    Analysis, PhysicalColumn, SqlGuardError, analyze, guard_readonly, guard_sources, pinned_literal_scopes,
+)
 
 CLOSE_MATCH_CUTOFF = 0.6
 LOW_CARD_THRESHOLD = 200
@@ -165,7 +167,26 @@ class Validator:
             b = columns.get(rel["target_column_id"])
             if a is None or b is None or {a["table_name"].casefold(), b["table_name"].casefold()} != pair:
                 continue
-            return f"{a['table_name']}.{a['name']} = {b['table_name']}.{b['name']}"
+            members = rel.get("constraints") or []
+            if not members:
+                return f"{a['table_name']}.{a['name']} = {b['table_name']}.{b['name']}"
+            # The whole declared key the pair belongs to, in its column order.
+            name = members[0]["name"]
+            entries = [
+                (member.get("position") or 0, row)
+                for row in self.rels
+                if {row["source_table"].casefold(), row["target_table"].casefold()} == pair
+                for member in row.get("constraints") or []
+                if member["name"] == name
+            ]
+            entries.sort(key=lambda item: item[0])
+            conditions = []
+            for _, row in entries:
+                ra = columns.get(row["source_column_id"])
+                rb = columns.get(row["target_column_id"])
+                if ra is not None and rb is not None:
+                    conditions.append(f"{ra['table_name']}.{ra['name']} = {rb['table_name']}.{rb['name']}")
+            return " AND ".join(conditions) if conditions else None
         return None
 
     # ------------------------------------------------------------------- main
@@ -288,6 +309,15 @@ class Validator:
         """Check join predicates; return (one_side_table_key, many_side_table_key) fan-out pairs."""
         fanned: set[tuple[str, str]] = set()
         seen: set[frozenset] = set()
+        used_pairs: set[tuple[str, str, str, str]] = set()
+
+        def pair_key(row: dict[str, Any]) -> tuple[str, str, str, str, str, str]:
+            return (
+                (row.get("source_schema") or "").casefold(), row["source_table"].casefold(),
+                row["source_column"].casefold(), (row.get("target_schema") or "").casefold(),
+                row["target_table"].casefold(), row["target_column"].casefold(),
+            )
+
         for a, b, _origin in analysis.joins:
             key = frozenset({(a.table, a.column), (b.table, b.column)})
             if key in seen:
@@ -315,6 +345,7 @@ class Validator:
             found = self._rel_between(ca, cb)
             if found:
                 rel, a_is_source = found
+                used_pairs.add(pair_key(rel))
                 src, tgt = (ca, cb) if a_is_source else (cb, ca)
                 if rel["status"] == "rejected":
                     errors.append(f"Join {label} was reviewed and rejected in the ontology.")
@@ -365,6 +396,82 @@ class Validator:
                 fanned.add(((ca.get("schema_name") or "", ca["table_name"]), (cb.get("schema_name") or "", cb["table_name"])))
             elif cb.get("is_unique") and not ca.get("is_unique"):
                 fanned.add(((cb.get("schema_name") or "", cb["table_name"]), (ca.get("schema_name") or "", ca["table_name"])))
+        # Columns one SELECT's top-level AND conjuncts fix to the same literal join those rows too
+        # (tenant_id = 1 in WHERE, common in multi-tenant queries). Conditions under OR or NOT, in
+        # another scope, or on a function of the column do not count.
+        scopes = [
+            {
+                (column.schema.casefold(), column.table.casefold(), column.column.casefold()): value
+                for column, value in pinned.items()
+            }
+            for pinned in pinned_literal_scopes(analysis.tree)
+        ]
+        effective = set(used_pairs)
+        if scopes:
+            for row in self.rels:
+                if row["status"] != "accepted":
+                    continue
+                source_column = (
+                    (row.get("source_schema") or "").casefold(), row["source_table"].casefold(),
+                    row["source_column"].casefold(),
+                )
+                target_column = (
+                    (row.get("target_schema") or "").casefold(), row["target_table"].casefold(),
+                    row["target_column"].casefold(),
+                )
+                for pinned in scopes:
+                    if (source_column in pinned and target_column in pinned
+                            and pinned[source_column] == pinned[target_column]):
+                        effective.add(pair_key(row))
+                        break
+        if effective:
+            # Every declared key, with its pairs in the key's order. A pair shared by two keys
+            # (tenant_id in a multi-tenant schema) is in both, and each key is judged on its own.
+            keys: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+            for row in self.rels:
+                if row["status"] not in ("accepted", "rejected"):
+                    continue
+                for member in row.get("constraints") or []:
+                    keys.setdefault(member["name"], []).append((member.get("position") or 0, row))
+            rejected = {pair_key(row) for row in self.rels if row["status"] == "rejected"}
+            # A key with a reviewed-and-rejected pair is not suggested; the others are judged on
+            # their accepted pairs.
+            usable = {
+                name: [(pos, row) for pos, row in entries if row["status"] == "accepted"]
+                for name, entries in keys.items()
+            }
+            usable = {
+                name: entries for name, entries in usable.items()
+                if entries and not ({pair_key(row) for _, row in keys[name]} & rejected)
+            }
+            complete = {
+                name for name, entries in usable.items()
+                if {pair_key(row) for _, row in entries} <= effective
+            }
+            covered: set[tuple[str, str, str, str, str, str]] = set()
+            for name in complete:
+                covered |= {pair_key(row) for _, row in usable[name]}
+            for name, entries in usable.items():
+                if name in complete or len(entries) < 2:
+                    continue
+                entries.sort(key=lambda item: item[0])
+                pairs = [pair_key(row) for _, row in entries]
+                used_here = [p for p in pairs if p in effective]
+                if not used_here:
+                    continue
+                if all(p in covered for p in used_here):
+                    continue  # what the query does use is a complete key of its own
+                missing = [row for (_, row), p in zip(entries, pairs) if p not in effective]
+                columns_txt = ", ".join(row["source_column"] for _, row in entries)
+                condition = " AND ".join(
+                    f"{row['source_table']}.{row['source_column']} = {row['target_table']}.{row['target_column']}"
+                    for row in missing
+                )
+                warnings.append(
+                    f"The join uses only part of the composite foreign key {entries[0][1]['source_table']}"
+                    f"({columns_txt}) → {entries[0][1]['target_table']}: it also needs {condition}, or a row "
+                    "can match a row that is not its own."
+                )
         return fanned
 
     @staticmethod

@@ -712,6 +712,67 @@ def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
     return [node]
 
 
+def _pinned_literals(scope: Scope, select: exp.Select) -> dict[PhysicalColumn, Any]:
+    """Columns that this scope's top-level AND conjuncts fix to one literal, with that literal.
+
+    Only a WHERE or inner-JOIN ON conjunct of the form ``col = literal`` or ``col IN (literal)``
+    counts. A condition under OR or NOT, on a function of the column, a range or a list does not
+    fix it, and neither does a pin in another scope (a subquery fixing its own rows).
+    """
+    roots = [
+        j.args["on"] for j in select.args.get("joins") or []
+        if j.args.get("on") is not None and (j.side or "").upper() not in ("LEFT", "RIGHT", "FULL")
+    ]
+    where = select.args.get("where")
+    if where is not None:
+        roots.append(where.this)
+    out: dict[PhysicalColumn, Any] = {}
+    for root in roots:
+        for term in _conjuncts(root):
+            col: exp.Column | None = None
+            value: Any = None
+            if isinstance(term, exp.EQ):
+                for side, other in ((term.left, term.right), (term.right, term.left)):
+                    if isinstance(side, exp.Column):
+                        value = _literal_value(other)
+                        if value is not None:
+                            col = side
+                            break
+            elif (
+                isinstance(term, exp.In)
+                and isinstance(term.this, exp.Column)
+                and not term.args.get("query")
+                and len(term.expressions) == 1
+            ):
+                value = _literal_value(term.expressions[0])
+                if value is not None:
+                    col = term.this
+            if col is None or value is None or isinstance(value, bool):
+                continue
+            if not isinstance(scope.sources.get(col.table), exp.Table):
+                continue
+            phys = _trace(scope, col)
+            if phys is not None:
+                out[phys] = value
+    return out
+
+
+def pinned_literal_scopes(tree: exp.Expression) -> list[dict[PhysicalColumn, Any]]:
+    """The pinned literals of each SELECT scope of *tree* (see :func:`_pinned_literals`)."""
+    try:
+        scopes = traverse_scope(tree)
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[dict[PhysicalColumn, Any]] = []
+    for scope in scopes:
+        select = scope.expression
+        if isinstance(select, exp.Select):
+            values = _pinned_literals(scope, select)
+            if values:
+                out.append(values)
+    return out
+
+
 def _pinned_columns(scope: Scope, select: exp.Select) -> list[PhysicalColumn]:
     """Columns of a table read directly in this scope that a WHERE or JOIN ON condition fixes to
     one value: ``col = 1`` or ``col IN (1)``. Ranges, longer IN lists, BETWEEN and conditions under
