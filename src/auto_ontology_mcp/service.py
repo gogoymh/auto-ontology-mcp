@@ -12,7 +12,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
 import yaml
 from sqlglot import exp
@@ -35,7 +35,7 @@ from .datasources import (
 from .errors import KnowledgeError, OntologyError  # noqa: F401 (re-exported)
 from .graph import JoinGraph, key_holder, shared_parents
 from .inference import detect_table_families, join_pair, names_own_table
-from .knowledge import KNOWLEDGE_DS, ONTOLOGY_KEYS, SOURCES_TABLE, Knowledge, is_builtin, ontology_meta
+from .knowledge import KNOWLEDGE_DS, ONTOLOGY_KEYS, RETIRED_STATUSES, SOURCES_TABLE, Knowledge, is_builtin, ontology_meta
 from .naming import clean_label, compact, find_term, id_base, to_label
 from .profiling import is_numeric_type
 from .search import KINDS as SEARCH_DOC_KINDS, NAME_SUFFIX, Doc, build_docs, doc_text, name_text, search
@@ -2418,6 +2418,22 @@ class OntologyService:
                     f"Entity '{d['entity']}' ({d['table']}) has {d['disputed_count']} disputed record(s) "
                     f"({d['open_conflicts']} open conflict(s)); review with list_conflicts or filter with _status = 'authorized' (or run_sql(..., authorized=true))."
                 )
+            retired = []
+            for name, h in self.knowledge.history_counts(ds, list(queried_tables)).items():
+                v = queried_tables.get(name)
+                if v is None or not h.retired:
+                    continue
+                if h.superseded:
+                    v["superseded_records"] = h.superseded
+                if h.retracted:
+                    v["retracted_records"] = h.retracted
+                retired.append(f"{name} ({h.superseded} superseded, {h.retracted} retracted)")
+            if retired and not authorized:
+                context_warnings.append(
+                    "Old versions and withdrawn facts stay in their tables: " + ", ".join(retired) + ". "
+                    "For what is true now, add _status NOT IN ('superseded', 'retracted') for each of these tables, "
+                    "or pass current=true to run_sql."
+                )
 
         g = self._graph(ds)
         hops, unreachable = g.connect(table_ids)
@@ -2567,6 +2583,7 @@ class OntologyService:
             sql_attributes=self.store.sql_attributes_for_datasource(ds["id"]),
             run=lambda q: self._run(ds, q, max_rows=1000),
             builtin_tables=builtin_sources(ds.get("dialect")),
+            history=self.knowledge.history_probe(ds),
         )
 
     def validate_sql(self, sql: str, datasource: str | None = None, question: str | None = None) -> dict[str, Any]:
@@ -2587,6 +2604,27 @@ class OntologyService:
     @staticmethod
     def _rewrite_sql_authorized(tree: exp.Expression, fact_tables: dict[str, str], dialect: str | None) -> str:
         """Scope every queried knowledge fact table to authorized rows via inline subquery."""
+        return OntologyService._rewrite_sql_scoped(
+            tree, fact_tables, dialect,
+            lambda col: exp.EQ(this=col, expression=exp.Literal.string("authorized")),
+        )
+
+    @staticmethod
+    def _rewrite_sql_current(tree: exp.Expression, fact_tables: dict[str, str], dialect: str | None) -> str:
+        """Scope every queried knowledge fact table to rows that are not superseded or retracted."""
+        return OntologyService._rewrite_sql_scoped(
+            tree, fact_tables, dialect,
+            lambda col: exp.Not(this=exp.In(this=col, expressions=[exp.Literal.string(s) for s in RETIRED_STATUSES])),
+        )
+
+    @staticmethod
+    def _rewrite_sql_scoped(
+        tree: exp.Expression,
+        fact_tables: dict[str, str],
+        dialect: str | None,
+        keep: Callable[[exp.Expression], exp.Expression],
+    ) -> str:
+        """Replace every queried knowledge fact table with an inline subquery of the rows *keep* admits."""
         cloned = tree.copy()
         cte_names = {c.alias_or_name.casefold() for c in cloned.find_all(exp.CTE) if c.alias_or_name}
         lower_map = {k.casefold(): (k, v) for k, v in fact_tables.items()}
@@ -2602,7 +2640,7 @@ class OntologyService:
             inner = (
                 exp.select(exp.Star())
                 .from_(exp.Table(this=exp.to_identifier(real_name, quoted=True)))
-                .where(exp.EQ(this=exp.column(status_col, quoted=True), expression=exp.Literal.string("authorized")))
+                .where(keep(exp.column(status_col, quoted=True)))
             )
             subq = exp.Subquery(this=inner, alias=exp.TableAlias(this=exp.to_identifier(alias_name, quoted=True)))
             tbl.replace(subq)
@@ -2703,6 +2741,7 @@ class OntologyService:
         authorized: bool = False,
         policy: str | None = None,
         principal: str | None = None,
+        current: bool = False,
     ) -> dict[str, Any]:
         eff_policy = (policy or getattr(self.settings, "execution_policy", None) or "explore").strip().lower()
         if eff_policy not in ("explore", "verify", "report"):
@@ -2722,7 +2761,12 @@ class OntologyService:
         validator = self._validator(ds)
         # Percent-vs-fraction checks run here too (two cheap min/max probes per compared column): a model
         # that skips validate_sql still hears that 0.18 against a 0-1 rate column is 18%, not 0.18%.
-        static = validator.validate(sql, probe=(eff_policy in ("verify", "report")), scale=True, question=question)
+        # current and authorized both run on rows that are not superseded or retracted.
+        current = bool(current) and self.knowledge.is_knowledge(ds)
+        settled = current or (authorized and self.knowledge.is_knowledge(ds))
+        static = validator.validate(
+            sql, probe=(eff_policy in ("verify", "report")), scale=True, question=question, current=settled
+        )
         qid = new_id("q")
         # The query runs as written; the log keeps it without the values compared with PII columns.
         masked = mask_pii_literals(sql, self._query_columns(ds), dialect)
@@ -2773,6 +2817,10 @@ class OntologyService:
                 if ftables:
                     exec_sql = self._rewrite_sql_authorized(tree, ftables, dialect)
             else:
+                if current:
+                    ftables = self.knowledge.fact_tables(ds)
+                    if ftables:
+                        exec_sql = self._rewrite_sql_current(tree, ftables, dialect)
                 for d in self.knowledge.disputed_summary(ds, ref_tables):
                     disputed_warnings.append(
                         f"Table '{d['table']}' ({d['entity']}) has {d['disputed_count']} disputed record(s) "
@@ -2810,7 +2858,7 @@ class OntologyService:
             and structure.is_aggregate_over_nothing(tree, result.rows)
         )
         if static.get("valid") and (is_empty or is_empty_agg):
-            literal_check = validator.validate(sql, probe=True)
+            literal_check = validator.validate(sql, probe=True, current=settled)
             warnings += [w for w in literal_check["warnings"] if w not in warnings]
             if is_empty_agg or tree.find(exp.Where, exp.Having) is not None:
                 empty_warnings = validator.diagnose_empty_result(
@@ -2846,6 +2894,8 @@ class OntologyService:
             out["pii_masked_columns"] = pii_masked_cols
         if authorized:
             out["authorized_only"] = True
+        if current:
+            out["current_only"] = True
         if disputed_warnings:
             out["disputed_warnings"] = disputed_warnings
         if result.truncated:

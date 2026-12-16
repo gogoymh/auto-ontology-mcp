@@ -85,7 +85,11 @@ for an admin reviewer, not for whoever ingested the source. \
 When sources may disagree, add_records(on_conflict="flag") keeps both values instead of overwriting; \
 list_conflicts shows them and resolve_conflict settles them, by source priority or as the user decides. \
 When run_sql warns of disputed records, say so in the answer, or pass authorized=true to count only \
-approved facts.
+approved facts. Superseded and retracted rows stay in their tables (edit_records keeps the old \
+version and the withdrawn fact), so a plain SUM or COUNT counts them: for what is true now, add \
+_status NOT IN ('superseded', 'retracted') (status on term_relations and passages) or pass \
+current=true to run_sql; for a past date, filter _valid_from and _valid_until. validate_sql warns \
+when a query reads them with neither.
 
 """
 _SHARE = """\

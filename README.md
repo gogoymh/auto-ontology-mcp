@@ -91,6 +91,7 @@ Text-to-SQL fails quietly. The query runs, a number comes back, and nothing says
 | Writes `WHERE id NOT IN (SELECT manager_id FROM employees)` and gets no rows, because the CEO has no manager | `validate_sql` says 25% of `manager_id` is NULL, so `NOT IN` is never true, and gives the `NOT EXISTS` form |
 | Writes "1 shipment of 587 units" beside rows that hold 17,999 and 9,550,743 | `check_answer` flags 587 as a figure the rows do not hold, before the answer is sent |
 | Answers "return on ad spend" with whatever revenue column it finds | Hears from `check_answerable` that nothing covers ad spend, and says so |
+| Sums expenses after rent was corrected from 1,000 to 1,200 and a taxi fare withdrawn, and reports 2,550 | Is told the old rent row and the withdrawn fare are still in the table, and gets the SQL that answers 1,500 (or runs it with `run_sql(current=true)`) |
 
 ## See it in action
 
@@ -563,6 +564,8 @@ Model   27,500 KRW, from two receipts in IMG_2041.jpg.
 ```
 
 If a record in a batch is wrong (a date written as "last tuesday", an amount as "12%", an unknown column), nothing in the batch is saved and every problem is listed, so the model fixes and retries. Records that other records reference cannot be deleted, an entity with records is only dropped with `force`, and column types cannot change.
+
+Facts keep their history. `edit_records(..., "supersede")` keeps the old row as `superseded` next to the new one, `"retract"` keeps a withdrawn fact as `retracted`, and relations and passages do the same, so a plain `SUM` or `COUNT` would count them. `validate_sql` and `run_sql` warn when a query reads such a table with no condition on `_status` or `_valid_until`, with the row counts and the query rewritten for current facts (or for the date the question names). `run_sql` takes `current=true` to answer with what is true now, `authorized=true` to count only approved facts, and `policy="report"` for strict validation over authorized facts.
 
 ### Using it as an LLM Wiki
 
