@@ -737,7 +737,10 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
     @tool(READ_DB, title="Check an answer's figures against its query rows")
     def check_answer(
         answer: Annotated[str, Field(description="The answer text you are about to send to the user, as written.")],
-        query_id: Annotated[str | None, Field(description="The query_id run_sql returned for the query this answer reports.")] = None,
+        query_id: Annotated[
+            str | None,
+            Field(description="The query_id run_sql returned for the query this answer reports. Omit it and sql for an answer written from search, fetch or search_text: only the knowledge store's superseded and retracted facts are checked then."),
+        ] = None,
         sql: Annotated[
             str | None,
             Field(description="The SQL the answer reports, run again when query_id is missing or no longer kept."),
@@ -749,7 +752,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         ] = None,
         datasource: DatasourceArg = None,
     ) -> dict[str, Any]:
-        """Validate the figures a written answer cites against the rows of the query it reports, before replying. Call after run_sql with its query_id. A figure is backed when it matches a cell, the row count, a column sum or mean, or a difference, ratio or share of the rows (K/M/B, 만/억, % understood). Years, dates, ranks, small counts and numbers in the question or SQL are skipped. Returns ok=false with flagged figures when the answer describes a different query, an empty result, or an earlier draft."""
+        """Validate the figures a written answer cites against the rows of the query it reports, before replying. Call after run_sql with its query_id. A figure is backed by a cell, the row count, a column sum or mean, or a difference, ratio or share (K/M/B, 만/억, % understood); years, dates, ranks, small counts and numbers in the question or SQL are skipped. ok=false flags a different query, an empty result or an earlier draft, and verdict retired flags figures or quotes of superseded or retracted knowledge facts with what replaced them. Without query_id and sql only that check runs, for answers from search or fetch."""
         return svc.check_answer(answer, query_id, sql, question, earlier, datasource)
 
     @tool(WRITE_DB, title="Save a verified example SQL query")

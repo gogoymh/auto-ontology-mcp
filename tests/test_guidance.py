@@ -18,3 +18,10 @@ def test_a_client_that_only_answers_is_not_sent_the_other_groups_tools():
     text = server_instructions({"answer"})
     for other in ("list_conflicts", "stage_changes", "add_datasource"):
         assert other not in text
+
+
+def test_answers_from_search_results_are_checked_too():
+    """An answer written from search or fetch still goes through check_answer, for retired facts (issue #226)."""
+    for toolsets in (None, {"answer"}):
+        text = server_instructions(toolsets)
+        assert "check_answer(answer) too, without query_id" in text and "verdict retired" in text

@@ -17,6 +17,11 @@ Not checked, so a false alarm stays rare: years, days of a month, times, ranks a
 (top 5, 3위, 2번째), small whole numbers (a count of items listed), numbers inside identifiers
 (WWI-321-A, #587), code spans, and any number the question or the SQL states.
 
+Answers that cite facts the knowledge store has retired are caught too (``retired_citations``): a
+figure that only a superseded or retracted record, or an old value in a record's value history,
+holds exactly, and a quote (8 characters or more) of a superseded or retracted passage. The
+service puts verdict ``retired`` ahead of every verdict below.
+
 Verdicts, strongest first: ``stale`` (a figure from *earlier* text the rows do not hold exactly),
 ``empty_result`` (no rows, yet the answer cites figures), ``contradicted`` (the rows hold numbers,
 none of the checked figures is backed and the answer cites none of the rows' own values),
@@ -236,6 +241,18 @@ def _stated(texts: Iterable[str]) -> set[float]:
     return {v for t in texts for f in figures(t) for v, _ in f.readings}
 
 
+def checked_figures(answer: str, *, question: str = "", sql: str = "", dialect: str | None = None) -> list[Figure]:
+    """The figures of *answer* worth checking: not a year, date, rank, small count or a number the question or SQL states."""
+    stated = _stated([question]) | sql_numbers(sql, dialect)
+    return [
+        f
+        for f in figures(_prose(answer))
+        if not f.skip
+        and not (f.whole and any(abs(v) <= SMALL_INT for v, _ in f.readings))
+        and not any(v in stated for v, _ in f.readings)
+    ]
+
+
 def check_answer_numbers(
     answer: str,
     rows: list[list[Any]],
@@ -247,14 +264,8 @@ def check_answer_numbers(
     truncated: bool = False,
 ) -> dict[str, Any]:
     """Which figures of *answer* its *rows* back; see the module docstring for the verdicts."""
-    stated = _stated([question]) | sql_numbers(sql, dialect)
     cited = [f for f in figures(_prose(answer)) if not f.skip]
-    checked = [
-        f
-        for f in cited
-        if not (f.whole and any(abs(v) <= SMALL_INT for v, _ in f.readings))
-        and not any(v in stated for v, _ in f.readings)
-    ]
+    checked = checked_figures(answer, question=question, sql=sql, dialect=dialect)
     backing = _backing(rows, truncated)
     flags = [_backed(f, backing) for f in checked]
     backed = [f.text for f, ok in zip(checked, flags) if ok]
@@ -282,3 +293,115 @@ def check_answer_numbers(
         if not cites_rows:
             return {**out, "ok": False, "verdict": "contradicted", "flagged": unbacked}
     return {**out, "verdict": "partly_backed" if unbacked else "backed"}
+
+
+# ---------------------------------------------------------------- retired facts
+MIN_QUOTE = 8
+# Quotation marks an answer quotes a source with: curly and straight double quotes, and the CJK corner brackets.
+_QUOTE = re.compile(r"“([^”]+)”|\"([^\"\n]+)\"|「([^」]+)」|『([^』]+)』")
+_QUOTE_EDGE = " \t.,;:!?。、…'"
+# Retired facts reported per figure or quote when nothing in the answer says which record it means.
+_PER_CITATION = 3
+
+
+def quotes(text: str) -> list[str]:
+    """Quoted passages of *text* at least MIN_QUOTE characters long, whitespace collapsed, in order."""
+    out: list[str] = []
+    for m in _QUOTE.finditer(_CODE.sub(" ", text or "")):
+        quote = " ".join(next(g for g in m.groups() if g is not None).split()).strip(_QUOTE_EDGE)
+        if len(quote) >= MIN_QUOTE and quote not in out:
+            out.append(quote)
+    return out
+
+
+def _mentions(text: str, label: Any) -> bool:
+    """Whether *text* (casefolded) names *label*: as a word for a Latin label, anywhere for others."""
+    name = str(label or "").strip().casefold()
+    if len(name) < 2:
+        return False
+    if name.isascii():
+        return re.search(rf"(?<![0-9a-z]){re.escape(name)}(?![0-9a-z])", text) is not None
+    return name in text
+
+
+def _item(cited: dict[str, Any], fact: dict[str, Any]) -> dict[str, Any]:
+    keys = ("table", "record_id", "label", "field", "status", "current", "superseded_by", "retracted_reason", "changed_at", "source")
+    item = {**cited, **{k: fact.get(k) for k in keys}}
+    if isinstance(item.get("current"), float) and item["current"].is_integer():
+        item["current"] = int(item["current"])
+    return {k: v for k, v in item.items() if v is not None}
+
+
+def retired_citations(
+    answer: str,
+    facts: dict[str, list[dict[str, Any]]],
+    *,
+    question: str = "",
+    sql: str = "",
+    dialect: str | None = None,
+    rows: list[list[Any]] | None = None,
+    truncated: bool = False,
+) -> list[dict[str, Any]]:
+    """Figures and quotes of *answer* that only a superseded or retracted fact holds, exactly.
+
+    *facts* is what ``Knowledge.retired_matches`` found for the answer's figures and quotes. A
+    figure is not flagged when a live fact holds the same value: when the answer or question names
+    the record (its label), only a live fact with a named label counts, and otherwise any live fact
+    or a value the query rows back does. A quote a live passage also contains is not flagged."""
+    said = f"{answer or ''}\n{question or ''}".casefold()
+    records = facts.get("records") or []
+    live = facts.get("current") or []
+    backing = _backing(rows or [], truncated) if rows else None
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for f in checked_figures(answer, question=question, sql=sql, dialect=dialect):
+        values = {v for v, _ in f.readings}
+        matches = [r for r in records if r.get("value") in values]
+        if not matches:
+            continue
+        holders = [c for c in live if c.get("value") in values]
+        named = [r for r in matches if _mentions(said, r.get("label"))]
+        if named:
+            if any(_mentions(said, c.get("label")) for c in holders):
+                continue
+            matches = named
+        elif holders or (backing is not None and _backed(f, backing, 0)):
+            continue
+        for r in matches[:_PER_CITATION]:
+            key = (f.text, r.get("table"), r.get("record_id"), r.get("field"))
+            if key not in seen:
+                seen.add(key)
+                out.append(_item({"figure": f.text}, r))
+    stated = set(quotes(question))
+    current_quotes = set(facts.get("current_quotes") or [])
+    for quote in quotes(answer):
+        if quote in stated or quote in current_quotes:
+            continue
+        for p in [p for p in facts.get("passages") or [] if p.get("quote") == quote][:_PER_CITATION]:
+            out.append(_item({"quote": quote}, p))
+    logger.debug("retired_citations: %d flagged", len(out))
+    return out
+
+
+def retired_message(items: list[dict[str, Any]]) -> str:
+    """What to replace, one sentence per flagged figure or quote."""
+    parts: list[str] = []
+    for it in items:
+        where = f"{it.get('table')} #{it.get('record_id')}" + (f" ({it['label']})" if it.get("label") else "")
+        if "quote" in it:
+            src = it.get("source") or {}
+            at = ", ".join(str(src[k]) for k in ("title", "locator") if src.get(k))
+            parts.append(
+                f"The quote \u201c{it['quote']}\u201d is from a {it.get('status')} passage ({where}{', ' + at if at else ''}): "
+                + ("it was withdrawn; drop it." if it.get("status") == "retracted" else "quote the current text instead.")
+            )
+            continue
+        what = f"The cited {it['figure']} is an old value ({it.get('status')}) of {where}'s {it.get('field')}."
+        if it.get("status") == "retracted":
+            reason = it.get("retracted_reason")
+            parts.append(f"The cited {it['figure']} is {where}'s {it.get('field')}, which was retracted" + (f": {reason}." if reason else ".") + " Drop it.")
+        elif it.get("current") is not None:
+            parts.append(f"{what} Use the current value {it['current']}.")
+        else:
+            parts.append(f"{what} No current value replaces it; drop it.")
+    return " ".join(parts)

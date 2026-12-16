@@ -2926,10 +2926,15 @@ class OntologyService:
         datasource: str | None = None,
         principal: str | None = None,
     ) -> dict[str, Any]:
-        """Hold the figures of a written answer against the rows of the query it reports (answers.py)."""
+        """Hold the figures of a written answer against the rows of the query it reports (answers.py),
+        and its figures and quotes against the knowledge store's superseded and retracted facts.
+
+        Without query_id and sql only the knowledge store is checked: an answer written from
+        search, fetch or search_text results."""
         if not (answer or "").strip():
             raise OntologyError("answer is required: pass the text you are about to send to the user.")
         qid = (query_id or "").strip()
+        hit: dict[str, Any] | None = None
         if qid:
             with self._recent_lock:
                 hit = self._recent.get(qid)
@@ -2941,27 +2946,28 @@ class OntologyService:
                     )
             else:
                 self._authorize_ds("check_answer", hit["datasource"], principal=principal)
-        else:
-            hit = None
-        if hit is None:
-            if not (sql or "").strip():
-                raise OntologyError("Pass the query_id run_sql returned, or the sql the answer reports.")
+        if hit is None and (sql or "").strip():
             ran = self.run_sql(sql, question, self.settings.max_rows, datasource, principal=principal)
             if ran.get("blocked"):
                 raise OntologyError("The query was blocked by validation: " + "; ".join(ran.get("errors") or []))
             qid = ran["query_id"]
             with self._recent_lock:
                 hit = self._recent[qid]
-        report = answers.check_answer_numbers(
-            answer,
-            hit["rows"],
-            question=question if question is not None else hit["question"],
-            sql=hit["sql"],
-            dialect=hit["dialect"],
-            earlier=earlier or "",
-            truncated=hit["truncated"],
-        )
-        report = {"query_id": qid, "row_count": len(hit["rows"]), **report}
+        if hit is not None:
+            asked = question if question is not None else hit["question"]
+            report = answers.check_answer_numbers(
+                answer,
+                hit["rows"],
+                question=asked,
+                sql=hit["sql"],
+                dialect=hit["dialect"],
+                earlier=earlier or "",
+                truncated=hit["truncated"],
+            )
+            report = {"query_id": qid, "row_count": len(hit["rows"]), **report}
+        else:
+            asked = question
+            report = {"query_id": None, "row_count": 0, "ok": True, "verdict": "nothing_to_check", "backed": [], "unbacked": []}
         message = {
             "stale": "The answer cites {f}, which an earlier text states and these rows do not hold. Replace them with the rows' values.",
             "empty_result": "The query returned no rows, yet the answer cites {f}. Say that nothing matched, or find the query that holds them.",
@@ -2974,12 +2980,56 @@ class OntologyService:
                 f"Not found in the rows or their sums, means, differences or ratios: {', '.join(report['unbacked'])}. "
                 "Keep them only if you computed them yourself, and say how."
             )
-        if hit["truncated"]:
+        if hit is not None and hit["truncated"]:
             report["note"] = "The result was truncated, so its row count and column totals were not used as backing."
+        retired = self._retired_citations(answer, asked or "", hit, principal)
+        if retired is None and hit is None:
+            # The same words whether there is no knowledge store or the caller may not read it.
+            raise OntologyError(
+                "Pass the query_id run_sql returned, or the sql the answer reports. Without them only an answer "
+                "from the knowledge store can be checked, and there is none this caller can read."
+            )
+        if retired:
+            row_message = report.get("message")
+            report = {**report, "ok": False, "verdict": "retired", "row_verdict": report["verdict"], "retired": retired}
+            report["message"] = answers.retired_message(retired) + (f" {row_message}" if row_message else "")
         logger.info(
-            "check_answer %s: verdict=%s backed=%d unbacked=%d", qid, report["verdict"], len(report["backed"]), len(report["unbacked"])
+            "check_answer %s: retired=%d verdict=%s backed=%d unbacked=%d",
+            qid or "knowledge", len(retired or []), report["verdict"], len(report["backed"]), len(report["unbacked"]),
         )
         return report
+
+    def _retired_citations(
+        self, answer: str, question: str, hit: dict[str, Any] | None, principal: str | None
+    ) -> list[dict[str, Any]] | None:
+        """Figures and quotes of *answer* that only superseded or retracted knowledge facts hold.
+
+        None when there is no knowledge store or the caller may not read it: then nothing about
+        its retired facts is returned. PII columns are neither matched nor shown."""
+        kds = self.knowledge.ds(create=False)
+        if kds is None or not self.knowledge.path.exists():
+            return None
+        try:
+            self._check_access(principal=principal, datasource=kds["name"], tool="check_answer")
+        except OntologyError:
+            logger.info("check_answer: retired facts not checked, the caller may not read %s", kds["name"])
+            return None
+        sql, dialect = (hit["sql"], hit["dialect"]) if hit else ("", None)
+        figs = answers.checked_figures(answer, question=question, sql=sql, dialect=dialect)
+        cited_quotes = answers.quotes(answer)
+        if not figs and not cited_quotes:
+            return []
+        withheld = frozenset(
+            (str(c["table_name"]).casefold(), str(c["name"]).casefold())
+            for c in self.store.columns_for_datasource(kds["id"]) if c.get("pii")
+        )
+        facts = self.knowledge.retired_matches(
+            [v for f in figs for v, _ in f.readings], cited_quotes, withheld=withheld
+        )
+        return answers.retired_citations(
+            answer, facts, question=question, sql=sql, dialect=dialect,
+            rows=hit["rows"] if hit else None, truncated=bool(hit and hit["truncated"]),
+        )
 
     def save_example_query(self, question: str, sql: str, note: str | None = None, datasource: str | None = None) -> dict[str, Any]:
         ds = self._authorize_ds("save_example_query", datasource)
