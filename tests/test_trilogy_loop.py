@@ -156,6 +156,23 @@ async def test_known_entities_cut_is_noted(settings):
     assert out["known_entities_truncated"]["total"] == 12
 
 
+def test_known_entities_keep_their_shape_after_a_fact_is_superseded(settings):
+    """Ontology Anything reads known_entities as current entities: a superseded version must not be
+    listed beside its successor, and the item shape stays {type, name, aliases, keys} (issue #226)."""
+    svc = OntologyService(settings)
+    k = svc.knowledge
+    k.define_entity("Company", [{"name": "name", "type": "text", "required": True}, {"name": "ceo", "type": "text"}], keys=["name"])
+    old = k.add_records("Company", [{"name": "Acme", "ceo": "Alice"}])["inserted"][0]
+    k.edit_records("Company", "supersede", [old], values={"ceo": "Bob"})
+    doc = json.loads(svc.export_ontology("knowledge", "json", known_entities=True)["document"])
+    assert doc["known_entities"] == [{"type": "Company", "name": "Acme", "aliases": [], "keys": {"name": "Acme"}}]
+    assert [(e["name"], e["status"], e["superseded_by"]) for e in doc["retired_entities"]] == [
+        ("Acme", "superseded", {"name": "Acme", "keys": {"name": "Acme"}})
+    ]
+    # Loading the same entity again keeps working once one of its facts has a newer version.
+    assert k.add_records("Company", [{"name": "Acme", "ceo": "Bob"}])["unchanged"]
+
+
 # Argument schemas as Meta Ontology Lean (save_concept, set_relationship) and Ontology Anything (its
 # five tools) copy them into their contract tests, taken before known_entities and enum_values came in.
 CONTRACT = json.loads((DATA / "contract_schemas.json").read_text(encoding="utf-8"))

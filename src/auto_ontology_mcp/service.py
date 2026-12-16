@@ -3058,13 +3058,21 @@ class OntologyService:
     # ======================================================== export / import
     def export_ontology(
         self, datasource: str | None = None, fmt: str = "yaml", known_entities: bool = False,
-        known_entities_limit: int = KNOWN_ENTITIES_LIMIT,
+        known_entities_limit: int = KNOWN_ENTITIES_LIMIT, records: bool = False,
     ) -> dict[str, Any]:
         ds = self._authorize_ds("export_ontology", datasource)
         tables = self.store.tables(ds["id"])
         known: dict[str, Any] = {}
         if known_entities:
             known = self.knowledge.known_entities(ds, max(0, known_entities_limit))
+        rows: dict[str, Any] = {}
+        if records:
+            # Tagged PII columns stay out of exported rows, as run_sql and check_answer withhold them.
+            withheld = frozenset(
+                (str(c["table_name"]).casefold(), str(c["name"]).casefold())
+                for c in self.store.columns_for_datasource(ds["id"]) if c.get("pii")
+            )
+            rows = self.knowledge.export_records(ds, max(0, known_entities_limit), withheld)
         doc = {
             **known,
             "format": "auto-ontology-mcp/v1",
@@ -3088,6 +3096,7 @@ class OntologyService:
             "glossary": [{"name": g["name"], "definition": g["definition"]} for g in self.store.glossary(ds["id"])],
             "example_queries": [{"question": e["question"], "sql": e["sql"], "note": e.get("note")} for e in self.store.examples(ds["id"])],
         }
+        doc.update(rows)
         for t in self.store.terms(ds["id"]):
             doc["terms"].append(
                 {
@@ -3129,7 +3138,15 @@ class OntologyService:
             out["known_entities"] = len(known["known_entities"])
             if known.get("known_entities_truncated"):
                 out["known_entities_truncated"] = known["known_entities_truncated"]
-            logger.info("Exported %d known entities of %s%s", out["known_entities"], ds["name"], " (truncated)" if "known_entities_truncated" in out else "")
+            out["retired_entities"] = len(known.get("retired_entities") or [])
+            logger.info(
+                "Exported %d known and %d retired entities of %s%s", out["known_entities"], out["retired_entities"], ds["name"],
+                " (truncated)" if "known_entities_truncated" in out else "",
+            )
+        if records:
+            out["records"] = sum(len(v) for v in rows["records"].values())
+            if rows.get("records_truncated"):
+                out["records_truncated"] = rows["records_truncated"]
         return out
 
     def import_ontology(self, document: str, datasource: str | None = None) -> dict[str, Any]:

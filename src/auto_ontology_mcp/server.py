@@ -773,14 +773,22 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         known_entities: Annotated[
             bool,
             Field(
-                description="Set true to put a known_entities list first in the document: one {type, name, aliases, keys} item per stored record, "
+                description="Set true to put a known_entities list first in the document: one {type, name, aliases, keys} item per current record, "
                 "as Ontology Anything's --known-entities reads it, so the same file serves --schema and --known-entities. "
+                "Superseded and retracted records go to retired_entities with their status and successor. "
                 f"Lists at most {KNOWN_ENTITIES_LIMIT} records and notes a cut in known_entities_truncated."
             ),
         ] = False,
+        records: Annotated[
+            bool,
+            Field(
+                description="Set true to add records: {Entity: [rows]} with each row's _status, _superseded_by (by keys), valid time, "
+                "retraction reason and _value_history, as ingest_ontology_anything takes them back. PII columns are left out."
+            ),
+        ] = False,
     ) -> dict[str, Any]:
-        """Serialize one datasource's entire semantic layer as a single YAML or JSON document containing tables, relationships, Terms with column mappings, SQL attributes, concepts, typed relations, glossary entries, and example queries. Use for backup, review, version control, or migrating via import_ontology; use export_wiki to render Obsidian markdown pages instead. Does not include structured record rows unless known_entities=true lists their names and keys."""
-        return svc.export_ontology(datasource, format, known_entities)
+        """Serialize one datasource's entire semantic layer as a single YAML or JSON document containing tables, relationships, Terms with column mappings, SQL attributes, concepts, typed relations, glossary entries, and example queries. Use for backup, review, version control, or migrating via import_ontology; use export_wiki to render Obsidian markdown pages instead. Record rows are left out unless known_entities=true lists current names and keys (retired ones apart) or records=true carries every row with its fact status and history for a lossless move."""
+        return svc.export_ontology(datasource, format, known_entities, records=records)
 
     @tool(WRITE_DESTRUCTIVE, title="Import semantic layer document")
     def import_ontology(
@@ -920,7 +928,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
     def ingest_ontology_anything(
         payload: Annotated[str, Field(description="JSON printed by 'ontology-anything -f auto_ontology_mcp': source, entities, records, concepts, passages, glossary, held.")],
     ) -> dict[str, Any]:
-        """Import Ontology Anything's extraction into the knowledge store: defines entities, upserts records, saves concepts and replaces the source's passages. Re-sending the same document is deduplicated; a revised one records a change event (then call revalidate_impacted with its source_id). Returns what was stored, held facts and the rule audit."""
+        """Import Ontology Anything's extraction into the knowledge store: defines entities, upserts records, saves concepts and replaces the source's passages. Re-sending the same document is deduplicated; a revised one records a change event (then call revalidate_impacted with its source_id). Keys match the current record, not superseded or retracted ones; an older value is never written back over it but listed in stale_facts (apply a real change with edit_records supersede). Returns what was stored, held facts and the rule audit."""
         return trilogy.ingest_ontology_anything(svc, trilogy.parse_payload(payload, "ontology_anything"))
 
     @tool(WRITE_DB, title="Apply Meta Ontology Lean mappings")
