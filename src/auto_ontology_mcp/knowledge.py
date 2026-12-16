@@ -23,9 +23,10 @@ import re
 import sqlite3
 import unicodedata
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from . import vault
 from .errors import KnowledgeError
@@ -53,6 +54,45 @@ SOURCES_TABLE = "sources"
 CONFLICTS_TABLE = "conflicts"
 MAX_RECORDS = 500
 FACT_STATUSES = ("unverified", "disputed", "authorized", "superseded", "retracted")
+# Statuses of facts that stay in their table but are no longer true: an old version and a withdrawn one.
+RETIRED_STATUSES = ("superseded", "retracted")
+# The one place that knows which columns hold a fact's status and history, by status column:
+# entity tables use the underscore names, term_relations and passages the plain ones.
+_HISTORY_COLUMNS: dict[str, dict[str, str]] = {
+    "_status": {
+        "valid_from": "_valid_from", "valid_until": "_valid_until", "superseded_by": "_superseded_by",
+        "retracted_reason": "_retracted_reason", "value_history": "_value_history",
+    },
+    "status": {
+        "valid_from": "valid_from", "valid_until": "valid_until", "superseded_by": "superseded_by",
+        "retracted_reason": "retracted_reason", "value_history": "value_history",
+    },
+}
+
+
+@dataclass(frozen=True)
+class FactHistory:
+    """How many retired rows a knowledge fact table keeps, and the columns that tell them apart.
+
+    A column is None when the table does not have it (passages have no valid time)."""
+
+    table: str
+    status: str
+    valid_from: str | None
+    valid_until: str | None
+    superseded_by: str | None
+    history: tuple[str, ...]
+    superseded: int
+    retracted: int
+
+    @property
+    def retired(self) -> int:
+        return self.superseded + self.retracted
+
+    @property
+    def filters(self) -> frozenset[str]:
+        """Columns whose use in a query shows it chose which version of a fact to read."""
+        return frozenset(c.casefold() for c in (self.status, self.valid_until, *self.history) if c)
 AUTHORITY_RANKS: dict[str, float] = {
     "official": 5.0,
     "authoritative": 5.0,
@@ -2737,6 +2777,55 @@ class Knowledge:
             if spec and not is_builtin(t):
                 out[spec["table"]] = "_status"
         return out
+
+    def history_counts(self, ds: dict[str, Any], tables: set[str] | list[str]) -> dict[str, FactHistory]:
+        """Superseded and retracted row counts of the queried knowledge fact tables, one COUNT each."""
+        if not self.is_knowledge(ds) or not self.path.exists() or not tables:
+            return {}
+        by_name = {name.casefold(): (name, col) for name, col in self.fact_tables(ds).items()}
+        wanted = {by_name[t.casefold()] for t in tables if t and t.casefold() in by_name}
+        found: dict[str, FactHistory] = {}
+        if not wanted:
+            return found
+        with self._write() as con:
+            for tname, status_col in sorted(wanted):
+                try:
+                    cols = {r[1].casefold(): r[1] for r in con.execute(f"PRAGMA table_info({q(tname)})")}
+                    if status_col.casefold() not in cols:
+                        continue
+                    row = con.execute(
+                        f"SELECT COUNT(CASE WHEN {q(status_col)} = 'superseded' THEN 1 END), "
+                        f"COUNT(CASE WHEN {q(status_col)} = 'retracted' THEN 1 END) FROM {q(tname)} "
+                        f"WHERE {q(status_col)} IN ('superseded', 'retracted')"
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    continue
+                names = {key: cols.get(col.casefold()) for key, col in _HISTORY_COLUMNS[status_col].items()}
+                found[tname] = FactHistory(
+                    table=tname,
+                    status=cols[status_col.casefold()],
+                    valid_from=names["valid_from"],
+                    valid_until=names["valid_until"],
+                    superseded_by=names["superseded_by"],
+                    history=tuple(c for c in (names["superseded_by"], names["retracted_reason"], names["value_history"]) if c),
+                    superseded=int(row[0] or 0),
+                    retracted=int(row[1] or 0),
+                )
+        return found
+
+    def history_probe(self, ds: dict[str, Any]) -> Callable[[str], FactHistory | None] | None:
+        """A per-call lookup of one table's FactHistory that probes each table at most once."""
+        if not self.is_knowledge(ds):
+            return None
+        cache: dict[str, FactHistory | None] = {}
+
+        def probe(table: str) -> FactHistory | None:
+            key = table.casefold()
+            if key not in cache:
+                cache[key] = next(iter(self.history_counts(ds, [table]).values()), None)
+            return cache[key]
+
+        return probe
 
     def disputed_summary(self, ds: dict[str, Any], tables: set[str] | list[str]) -> list[dict[str, Any]]:
         """Return disputed fact counts for any queried knowledge fact tables."""

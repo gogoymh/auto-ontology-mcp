@@ -124,9 +124,9 @@ def test_aggregate_over_nothing_skips_probe_when_count_is_nonzero(svc, monkeypat
         v = real_validator(ds)
         real_validate = v.validate
 
-        def wrapped(sql, *, probe=True, scale=False, question=None):
+        def wrapped(sql, *, probe=True, scale=False, question=None, current=False):
             calls.append(probe)
-            return real_validate(sql, probe=probe, scale=scale, question=question)
+            return real_validate(sql, probe=probe, scale=scale, question=question, current=current)
 
         v.validate = wrapped
         return v

@@ -8,7 +8,7 @@ from auto_ontology_mcp.guidance import server_instructions
 def test_conflicts_staging_and_files_are_explained():
     text = server_instructions()
     for needed in (
-        'on_conflict="flag"', "list_conflicts", "resolve_conflict", "authorized=true", "disputed",
+        'on_conflict="flag"', "list_conflicts", "resolve_conflict", "authorized=true", "disputed", "current=true", "superseded",
         "save_golden_query", "stage_changes", "CSV", "XLSX", "scan_datasource",
     ):
         assert needed in text, needed
