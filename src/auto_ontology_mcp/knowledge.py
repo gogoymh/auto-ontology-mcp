@@ -150,6 +150,7 @@ RECORD_META_KEYS = {
     "_valid_until",
     "_superseded_by",
     "_retracted_reason",
+    "_value_history",
 }
 TYPES = {"text": "TEXT", "integer": "INTEGER", "number": "REAL", "date": "TEXT", "datetime": "TEXT", "boolean": "INTEGER"}
 SUGGESTED_RELATIONS = (
@@ -531,6 +532,70 @@ def _append_history(current_json: Any, entry: dict[str, Any]) -> str:
             pass
     items.append(entry)
     return json.dumps(items, ensure_ascii=False, default=str)
+
+
+_HISTORY_EXAMPLE = '[{"at": "2026-01-05", "action": "update", "previous_values": {"ceo": "Alice"}}]'
+# Longest _superseded_by chain followed from a retired row to the current one (guards against cycles).
+_MAX_CHAIN = 32
+
+
+def _portable_history(raw: Any) -> list[dict[str, Any]]:
+    """A record's ``_value_history`` as given to add_records: a list of objects, each with at and action."""
+    items = raw
+    if isinstance(raw, str):
+        try:
+            items = json.loads(raw)
+        except ValueError:
+            items = None
+    if not isinstance(items, list) or not all(
+        isinstance(e, dict) and str(e.get("at") or "").strip() and str(e.get("action") or "").strip() for e in items
+    ):
+        raise KnowledgeError(f"_value_history must be a list of objects, each with 'at' and 'action', e.g. {_HISTORY_EXAMPLE}")
+    return json.loads(json.dumps(items, ensure_ascii=False, default=str))
+
+
+def _merge_history(current_json: Any, incoming: list[dict[str, Any]]) -> str | None:
+    """Stored history joined with *incoming* entries it lacks, in time order; None when nothing is new.
+
+    An entry's superseded_by is a local id here and keys after export_ontology(records=true), so it
+    does not tell entries apart."""
+    def canon(e: dict[str, Any]) -> str:
+        return json.dumps({k: v for k, v in e.items() if k != "superseded_by"}, sort_keys=True, ensure_ascii=False, default=str)
+
+    merged = _parse_history(current_json)
+    seen = {canon(e) for e in merged}
+    added = False
+    for entry in incoming:
+        c = canon(entry)
+        if c not in seen:
+            seen.add(c)
+            merged.append(entry)
+            added = True
+    if not added:
+        return None
+    merged.sort(key=lambda e: str(e.get("at") or ""))
+    return json.dumps(merged, ensure_ascii=False, default=str)
+
+
+def _same_value(a: Any, b: Any) -> bool:
+    """Whether two stored values say the same thing: text ignores case and outer spaces."""
+    if isinstance(a, str) and isinstance(b, str):
+        return a.strip().casefold() == b.strip().casefold()
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a == b
+    return a == b
+
+
+@dataclass(frozen=True)
+class _Found:
+    """The row a record's keys lead to and the retired rows that share them.
+
+    ``current`` is False when only retired rows match and no successor is current: ``id`` is then the
+    latest retired row, which callers must not overwrite with an older document's values."""
+
+    id: int | None
+    retired: tuple[dict[str, Any], ...] = ()
+    current: bool = True
 
 
 def _as_float(value: Any) -> float | None:
@@ -1269,6 +1334,7 @@ class Knowledge:
     def _resolve_ref(
         self, con: sqlite3.Connection, ds: dict[str, Any], column: dict[str, Any], value: Any,
         create: bool, source_id: int | None, created: dict[str, list[str]],
+        retired_refs: list[dict[str, Any]] | None = None,
     ) -> int | None:
         if value is None or value == "":
             return None
@@ -1288,9 +1354,14 @@ class Knowledge:
             if not label:
                 raise KnowledgeError(f"{target['name']} has no text column to match {value!r}; pass its id")
             fields = {label: value}
-        existing = self._match(con, target, self._coerce_fields(target, fields, strict=False))
-        if existing is not None:
-            return existing
+        found = self._find(con, target, self._coerce_fields(target, fields, strict=False))
+        if found.id is not None:
+            if not found.current:
+                status = next((r["_status"] for r in found.retired if r["id"] == found.id), None)
+                logger.info("reference to %s %r links retired id %s (%s): no current record", target["name"], value, found.id, status)
+                if retired_refs is not None:
+                    retired_refs.append({"entity": target["name"], "value": value, "id": found.id, "status": status})
+            return found.id
         if not create:
             raise KnowledgeError(f"no {target['name']} matches {value!r} (set create_missing_refs to add it)")
         values = self._coerce_fields(target, fields, strict=True)
@@ -1314,19 +1385,21 @@ class Knowledge:
             out[name] = value if col["type"] == "ref" else coerce(value, col["type"])
         return out
 
-    def _match(self, con: sqlite3.Connection, term: dict[str, Any], values: dict[str, Any]) -> int | None:
-        """Existing row with the same keys (or, without keys, the same label / all given values)."""
+    @staticmethod
+    def _probe(term: dict[str, Any], values: dict[str, Any]) -> dict[str, Any] | None:
+        """Columns that identify a record: its keys (or, without keys, the label / all given values)."""
         spec = term["spec"]
-        table = spec["table"]
         keys = spec.get("keys") or []
         if keys and all(values.get(k) is not None for k in keys):
-            probe = {k: values[k] for k in keys}
-        elif not keys and spec.get("label") and set(values) == {spec["label"]}:
-            probe = {spec["label"]: values[spec["label"]]}
-        elif not keys and values and all(not isinstance(v, dict) for v in values.values()):
-            probe = {k: v for k, v in values.items() if not isinstance(v, (dict, list))}
-        else:
-            return None
+            return {k: values[k] for k in keys}
+        if not keys and spec.get("label") and set(values) == {spec["label"]}:
+            return {spec["label"]: values[spec["label"]]}
+        if not keys and values and all(not isinstance(v, dict) for v in values.values()):
+            return {k: v for k, v in values.items() if not isinstance(v, (dict, list))}
+        return None
+
+    def _probe_rows(self, con: sqlite3.Connection, table: str, probe: dict[str, Any], extra: str = "") -> list[dict[str, Any]]:
+        self._ensure_entity_columns(con, table)
         conds, params = [], []
         for k, v in probe.items():
             if v is None:
@@ -1337,10 +1410,139 @@ class Knowledge:
             else:
                 conds.append(f"{q(k)} = ?")
                 params.append(v)
-        rows = con.execute(f"SELECT id FROM {q(table)} WHERE {' AND '.join(conds)} LIMIT 2", params).fetchall()
-        if len(rows) > 1 and keys:
-            raise KnowledgeError(f"keys {keys} match several {term['name']} records")
-        return int(rows[0]["id"]) if rows else None
+        where = " AND ".join(conds) + extra
+        return [dict(r) for r in con.execute(f"SELECT * FROM {q(table)} WHERE {where} ORDER BY id LIMIT 200", params)]
+
+    @staticmethod
+    def _chain_end(con: sqlite3.Connection, table: str, row: dict[str, Any]) -> dict[str, Any] | None:
+        """The current row a retired row's _superseded_by chain ends in; None for a dead end or a cycle."""
+        seen = {row["id"]}
+        nxt = row.get("_superseded_by")
+        for _ in range(_MAX_CHAIN):
+            if nxt is None or nxt in seen:
+                return None
+            r = con.execute(f"SELECT * FROM {q(table)} WHERE id = ?", (nxt,)).fetchone()
+            if r is None:
+                return None
+            r = dict(r)
+            if r.get("_status") not in RETIRED_STATUSES:
+                return r
+            seen.add(r["id"])
+            nxt = r.get("_superseded_by")
+        return None
+
+    def _find(self, con: sqlite3.Connection, term: dict[str, Any], values: dict[str, Any]) -> _Found:
+        """The record *values* identify, preferring the current one over superseded or retracted rows.
+
+        Exactly one current row wins; with only retired rows the _superseded_by chain leads to the current
+        one; with none current the latest retired row comes back with ``current=False``. Two current rows
+        sharing the keys stay an error."""
+        probe = self._probe(term, values)
+        if probe is None:
+            return _Found(None)
+        table, keys = term["spec"]["table"], term["spec"].get("keys") or []
+        rows = self._probe_rows(con, table, probe)
+        if not rows:
+            return _Found(None)
+        current = [r for r in rows if r.get("_status") not in RETIRED_STATUSES]
+        retired = tuple(r for r in rows if r.get("_status") in RETIRED_STATUSES)
+        if len(current) > 1 and keys:
+            raise KnowledgeError(
+                f"keys {keys} match several current {term['name']} records (ids {[r['id'] for r in current]}); "
+                "keep one and retire the others with edit_records supersede or retract"
+            )
+        if current:
+            return _Found(int(current[0]["id"]), retired)
+        ends = {}
+        for r in sorted(retired, key=lambda r: -r["id"]):
+            end = self._chain_end(con, table, r)
+            if end is not None:
+                ends[int(end["id"])] = end
+        if len(ends) > 1 and keys:
+            raise KnowledgeError(f"keys {keys} lead to several current {term['name']} records (ids {sorted(ends)}) through _superseded_by")
+        if ends:
+            end_id = min(ends)
+            logger.info("match %s %s: followed _superseded_by to current id %s", term["name"], probe, end_id)
+            return _Found(end_id, retired)
+        return _Found(int(retired[-1]["id"]), retired, current=False)
+
+    def _match(self, con: sqlite3.Connection, term: dict[str, Any], values: dict[str, Any]) -> int | None:
+        """Id of the existing row *values* identify (see _find)."""
+        return self._find(con, term, values).id
+
+    def _match_retired(self, con: sqlite3.Connection, term: dict[str, Any], values: dict[str, Any]) -> int | None:
+        """A retired row with the same keys and the same given values: where a retired record lands again."""
+        probe = self._probe(term, values)
+        if probe is None:
+            return None
+        for r in self._probe_rows(con, term["spec"]["table"], probe):
+            if r.get("_status") in RETIRED_STATUSES and all(
+                _same_value(r.get(k), v) for k, v in values.items() if not isinstance(v, (dict, list))
+            ):
+                return int(r["id"])
+        return None
+
+    def _portable_ref(self, con: sqlite3.Connection, term: dict[str, Any], rid: Any) -> dict[str, Any] | str | int | None:
+        """How another store finds row *rid*: its keys as {column: value}, else its label, else the id."""
+        if rid is None:
+            return None
+        spec = term["spec"]
+        row = con.execute(f"SELECT * FROM {q(spec['table'])} WHERE id = ?", (rid,)).fetchone()
+        if row is None:
+            return rid
+        row = dict(row)
+        keys, label = spec.get("keys") or [], spec.get("label")
+        if keys and all(row.get(k) is not None for k in keys):
+            return {k: row[k] for k in keys}
+        if label and row.get(label) is not None:
+            return str(row[label])
+        return rid
+
+    @staticmethod
+    def _superseded_ref(term: dict[str, Any], raw: Any) -> tuple[str, Any]:
+        """A record's _superseded_by as ('id', n), ('keys', {...}) or ('label', text), checked before writing."""
+        label = term["spec"].get("label")
+        fix = (
+            f"_superseded_by must name the newer {term['name']} record: its id, its label such as 'Acme', "
+            f"or {{\"keys\": {{column: value}}}} (got {raw!r})"
+        )
+        if isinstance(raw, bool):
+            raise KnowledgeError(fix)
+        if isinstance(raw, int):
+            return ("id", raw)
+        if isinstance(raw, dict):
+            keys = raw.get("keys")
+            if isinstance(keys, dict) and keys:
+                return ("keys", keys)
+            if isinstance(raw.get("name"), str) and raw["name"].strip() and label:
+                return ("label", raw["name"].strip())
+            raise KnowledgeError(fix)
+        if isinstance(raw, str) and raw.strip():
+            if raw.strip().isdigit() and not label:
+                return ("id", int(raw.strip()))
+            if not label:
+                raise KnowledgeError(f"{term['name']} has no text label column; give _superseded_by as {{\"keys\": {{column: value}}}} or an id")
+            return ("label", raw.strip())
+        raise KnowledgeError(fix)
+
+    def _resolve_superseded(self, con: sqlite3.Connection, term: dict[str, Any], ref: tuple[str, Any], own_id: int) -> int:
+        kind, val = ref
+        table = term["spec"]["table"]
+        if kind == "id":
+            if not con.execute(f"SELECT 1 FROM {q(table)} WHERE id = ?", (val,)).fetchone():
+                raise KnowledgeError(f"_superseded_by {val}: no {term['name']} record has that id; give the newer record's keys instead")
+            target: int | None = int(val)
+        else:
+            fields = val if kind == "keys" else {term["spec"]["label"]: val}
+            target = self._find(con, term, self._coerce_fields(term, fields, strict=True)).id
+            if target is None:
+                raise KnowledgeError(
+                    f"_superseded_by {val!r} matches no {term['name']} record; put the newer record in the same "
+                    "payload or add it first"
+                )
+        if target == own_id:
+            raise KnowledgeError(f"_superseded_by {val!r} points at the record itself; name the newer {term['name']} record")
+        return target
 
     @staticmethod
     def _extract_record_meta(rec: dict[str, Any]) -> dict[str, Any]:
@@ -1419,7 +1621,9 @@ class Knowledge:
                 continue
             values, refs = {}, {}
             try:
-                rec_meta = self._extract_record_meta(rec)
+                rec_meta = self._extract_record_meta({k: v for k, v in rec.items() if k not in ("_superseded_by", "_value_history")})
+                sup_ref = self._superseded_ref(term, rec["_superseded_by"]) if rec.get("_superseded_by") is not None else None
+                history = _portable_history(rec["_value_history"]) if rec.get("_value_history") is not None else None
             except (KnowledgeError, ValueError) as exc:
                 problems.append(f"record {i}: {exc}")
                 continue
@@ -1438,7 +1642,7 @@ class Knowledge:
                     values[name] = coerce(value, col["type"])
                 except KnowledgeError as exc:
                     problems.append(f"record {i}: {key}: {exc}")
-            prepared.append((i, rec, values, refs, rec_meta))
+            prepared.append((i, rec, values, refs, rec_meta, sup_ref, history))
         if problems:
             raise KnowledgeError("Nothing was saved. Fix these and call add_records again:\n- " + "\n- ".join(problems[:40]))
 
@@ -1446,6 +1650,10 @@ class Knowledge:
         flagged: list[int] = []
         conflict_ids: list[int] = []
         created_refs: dict[str, list[str]] = {}
+        retired_refs: list[dict[str, Any]] = []
+        stale: list[dict[str, Any]] = []
+        # Successors named by _superseded_by, resolved once every row of the payload is written.
+        pending: list[tuple[int, int, tuple[str, Any]]] = []
         touched = {table}
         replaced: list[dict[str, Any]] = []
         with self._write() as con:
@@ -1454,25 +1662,49 @@ class Knowledge:
             batch_source = self._source_id(con, source, replaced)
             if batch_source is not None:
                 touched.add(SOURCES_TABLE)
-            for i, rec, values, refs, rec_meta in prepared:
+            for i, rec, values, refs, rec_meta, sup_ref, history in prepared:
                 try:
                     sid = self._source_id(con, rec["_source"], replaced) if rec.get("_source") is not None else batch_source
                     for name, value in refs.items():
-                        values[name] = self._resolve_ref(con, ds, cols[name], value, create_missing_refs, sid, created_refs)
+                        values[name] = self._resolve_ref(con, ds, cols[name], value, create_missing_refs, sid, created_refs, retired_refs)
                         touched.add(cols[name]["ref_table"])
+                    found = _Found(None)
                     if rec.get("id") is not None:
                         rid = int(rec["id"])
                         if not con.execute(f"SELECT 1 FROM {q(table)} WHERE id = ?", (rid,)).fetchone():
                             raise KnowledgeError(f"no {term['name']} with id {rid}")
+                    elif rec_meta.get("_status") in RETIRED_STATUSES:
+                        # A retired record lands on the retired row it describes, never on the current one.
+                        rid = self._match_retired(con, term, values) if values else None
                     else:
-                        rid = self._match(con, term, values) if values else None
+                        found = self._find(con, term, values) if values else _Found(None)
+                        rid = found.id
+                        if rid is not None and not found.current:
+                            old = next(r for r in found.retired if r["id"] == rid)
+                            if self._intended(rec, rec_meta, old, found.retired):
+                                logger.info("add_records %s: retired id %s (%s) gets a new current record", term["name"], rid, old["_status"])
+                                rid = None
+                            else:
+                                stale.extend(self._stale_retired(term, values, old))
+                                logger.info(
+                                    "add_records %s: kept retired id %s (%s) as it is; the record has no newer _valid_from or _status",
+                                    term["name"], rid, old["_status"],
+                                )
+                                continue
                     if rid is None:
                         missing = [c for c, s in cols.items() if s.get("required") and values.get(c) is None]
                         if missing:
                             raise KnowledgeError(f"required {missing} missing")
-                        rid = self._insert(con, table, values, sid, rec.get("_locator"), rec.get("_evidence"), rec.get("_note"), extra=rec_meta)
+                        extra = dict(rec_meta)
+                        if history:
+                            extra["_value_history"] = json.dumps(history, ensure_ascii=False, default=str)
+                        rid = self._insert(con, table, values, sid, rec.get("_locator"), rec.get("_evidence"), rec.get("_note"), extra=extra)
                         result["inserted"].append(rid)
+                        if sup_ref is not None:
+                            pending.append((i, rid, sup_ref))
                         continue
+                    if sup_ref is not None:
+                        pending.append((i, rid, sup_ref))
                     if rec.get("id") is None and on_conflict == "error":
                         raise KnowledgeError(f"matches existing {term['name']} id {rid}")
                     if rec.get("id") is None and on_conflict == "skip":
@@ -1480,12 +1712,27 @@ class Knowledge:
                         continue
                     current = dict(con.execute(f"SELECT * FROM {q(table)} WHERE id = ?", (rid,)).fetchone())
                     changes = {k: v for k, v in values.items() if current.get(k) != v}
+                    blocked: list[dict[str, Any]] = []
+                    if (
+                        changes and rec.get("id") is None and on_conflict == "update" and found.id == rid
+                        and not self._intended(rec, rec_meta, current, found.retired)
+                    ):
+                        blocked = self._stale_current(con, term, current, changes, found.retired)
+                        for s in blocked:
+                            changes.pop(s["field"], None)
+                        stale.extend(blocked)
                     meta_updates = {k: v for k, v in rec_meta.items() if current.get(k) != v}
+                    merged_history = _merge_history(current.get("_value_history"), history) if history else None
+                    if merged_history is not None:
+                        meta_updates["_value_history"] = merged_history
                     meta_changed = (
                         any(rec.get(k) is not None for k in ("_locator", "_evidence", "_note"))
                         or (sid is not None and current.get("_source_id") != sid)
                         or bool(meta_updates)
                     )
+                    if blocked and not changes and not meta_updates:
+                        # The record only repeats older values: its source must not replace the current one's.
+                        continue
                     if rec.get("id") is None and on_conflict == "flag":
                         if not changes:
                             result["unchanged"].append(rid)
@@ -1535,7 +1782,7 @@ class Knowledge:
                     if changes:
                         prev_vals = {k: current.get(k) for k in changes}
                         extra_update["_value_history"] = _append_history(
-                            current.get("_value_history"),
+                            extra_update.get("_value_history") or current.get("_value_history"),
                             {
                                 "at": now(),
                                 "action": "update",
@@ -1549,6 +1796,18 @@ class Knowledge:
                     result["updated"].append(rid)
                 except (KnowledgeError, sqlite3.Error) as exc:
                     raise KnowledgeError(f"Nothing was saved. record {i}: {exc}") from exc
+            # Second pass: a successor may come after the row it replaces in the same payload.
+            for i, rid, ref in pending:
+                try:
+                    target = self._resolve_superseded(con, term, ref, rid)
+                except (KnowledgeError, sqlite3.Error) as exc:
+                    raise KnowledgeError(f"Nothing was saved. record {i}: {exc}") from exc
+                row = con.execute(f"SELECT _superseded_by FROM {q(table)} WHERE id = ?", (rid,)).fetchone()
+                if row is not None and row[0] != target:
+                    con.execute(f"UPDATE {q(table)} SET _superseded_by = ?, _updated_at = ? WHERE id = ?", (target, now(), rid))
+                    if rid in result["unchanged"]:
+                        result["unchanged"].remove(rid)
+                        result["updated"].append(rid)
         self._refresh(ds, tuple(touched))
         if self.svc.staging._state() is not None:
             written_ids = list(result["inserted"]) + list(result["updated"])
@@ -1570,6 +1829,9 @@ class Knowledge:
         log_counts = {k: len(v) for k, v in result.items()}
         if flagged:
             log_counts["flagged"] = len(flagged)
+        if stale:
+            log_counts["stale"] = len(stale)
+            logger.info("add_records %s: %d older values kept out of current records", term["name"], len(stale))
         self.store.log("knowledge_records", term["id"], "add", log_counts)
         self.index.sync()
         out: dict[str, Any] = {
@@ -1584,7 +1846,76 @@ class Knowledge:
         if flagged or on_conflict == "flag":
             out["flagged"] = flagged
             out["conflict_ids"] = conflict_ids
+        if stale:
+            out["stale"] = stale
+        if retired_refs:
+            out["retired_references"] = retired_refs
         return out
+
+    @staticmethod
+    def _intended(rec: dict[str, Any], rec_meta: dict[str, Any], row: dict[str, Any], retired: Iterable[dict[str, Any]]) -> bool:
+        """Whether a record means to change *row* even back to an older value: it states _status, or a
+        _valid_from later than the row's own (else the end of the version it replaced, else its last write)."""
+        if rec.get("_status") is not None:
+            return True
+        incoming = rec_meta.get("_valid_from")
+        if not incoming:
+            return False
+        base = row.get("_valid_from") or max((r.get("_valid_until") or "" for r in retired), default="") or row.get("_updated_at") or ""
+        return str(incoming) > str(base)
+
+    def _stale_current(
+        self, con: sqlite3.Connection, term: dict[str, Any], current: dict[str, Any], changes: dict[str, Any],
+        retired: Iterable[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Fields of *changes* whose incoming value this record already left behind: the value of a
+        superseded or retracted row with the same keys or one replaced by it, or a previous value in its
+        own history. Checked newest first, so the same input always gives the same answer."""
+        table = term["spec"]["table"]
+        olds = {r["id"]: r for r in retired}
+        for r in con.execute(f"SELECT * FROM {q(table)} WHERE _superseded_by = ?", (current["id"],)):
+            if r["_status"] in RETIRED_STATUSES:
+                olds.setdefault(r["id"], dict(r))
+        older = sorted(olds.values(), key=lambda r: -r["id"])
+        history = [e for e in reversed(_parse_history(current.get("_value_history"))) if isinstance(e.get("previous_values"), dict)]
+        out: list[dict[str, Any]] = []
+        for field in sorted(changes):
+            incoming = changes[field]
+            if incoming is None:
+                continue
+            hit = next((r for r in older if r.get(field) is not None and _same_value(r[field], incoming)), None)
+            from_history = hit is None and any(
+                field in e["previous_values"] and _same_value(e["previous_values"][field], incoming) for e in history
+            )
+            if hit is None and not from_history:
+                continue
+            out.append({
+                "entity": term["name"], "id": current["id"], "field": field, "incoming": incoming,
+                "current": current.get(field),
+                "retired_id": hit["id"] if hit else None,
+                "retired_status": hit["_status"] if hit else None,
+                "retracted_reason": hit.get("_retracted_reason") if hit else None,
+            })
+            logger.info(
+                "add_records %s: kept id %s %s=%r; incoming %r is %s",
+                term["name"], current["id"], field, current.get(field), incoming,
+                f"the value of {hit['_status']} id {hit['id']}" if hit else "a previous value in its history",
+            )
+        return out
+
+    @staticmethod
+    def _stale_retired(term: dict[str, Any], values: dict[str, Any], old: dict[str, Any]) -> list[dict[str, Any]]:
+        """Stale entries for a record whose keys match only a retired row that no current row replaced."""
+        keys = set(term["spec"].get("keys") or [])
+        fields = sorted(k for k in values if k not in keys) or [None]
+        return [
+            {
+                "entity": term["name"], "id": None, "field": f, "incoming": values.get(f) if f else None,
+                "current": None, "retired_id": old["id"], "retired_status": old["_status"],
+                "retracted_reason": old.get("_retracted_reason"),
+            }
+            for f in fields
+        ]
 
     def edit_records(self, entity: str, action: str, ids: list[int], values: dict[str, Any] | None = None, source: Any = None) -> dict[str, Any]:
         self.svc.staging.check_write_access()
@@ -2531,56 +2862,159 @@ class Knowledge:
             out["originals_replaced"] = replaced
         return out
 
+    def _record_entities(self, ds: dict[str, Any]) -> list[dict[str, Any]]:
+        return sorted(
+            (t for t in self.store.terms(ds["id"]) if t.get("spec") and not is_builtin(t)), key=lambda t: t["name"].casefold()
+        )
+
+    @staticmethod
+    def _status_filter(con: sqlite3.Connection, table: str, retired: bool) -> str:
+        """WHERE clause choosing current (or retired) rows; tables made before fact status hold only current rows."""
+        if "_status" not in {r[1] for r in con.execute(f"PRAGMA table_info({q(table)})")}:
+            return "WHERE 0" if retired else ""
+        marks = ", ".join(f"'{s}'" for s in RETIRED_STATUSES)
+        return f"WHERE _status {'IN' if retired else 'NOT IN'} ({marks})"
+
     def known_entities(self, ds: dict[str, Any], limit: int) -> dict[str, Any]:
-        """Stored records as Ontology Anything's ``--known-entities`` reads them: one item per row,
-        ``{"type", "name", "aliases", "keys"}``, at most ``limit`` rows; a cut is noted with the total."""
+        """Stored records as Ontology Anything's ``--known-entities`` reads them: one item per current row,
+        ``{"type", "name", "aliases", "keys"}``, at most ``limit`` rows; a cut is noted with the total.
+
+        Superseded and retracted rows go to ``retired_entities`` instead, each with its status and the
+        name and keys of the record that replaced it, so the extractor never takes an old version as current."""
         items: list[dict[str, Any]] = []
+        retired_items: list[dict[str, Any]] = []
         total = 0
         if not self.is_knowledge(ds) or not self.path.exists():
             return {"known_entities": items}
         terms = self.store.terms(ds["id"])
-        entities = sorted((t for t in terms if t.get("spec") and not is_builtin(t)), key=lambda t: t["name"].casefold())
         aliases: dict[str, list[str]] = {}
         for t in terms:
             if (t.get("kind") or "entity") == "concept" and t.get("synonyms"):
                 aliases.setdefault(term_key(t["name"]), []).extend(t["synonyms"])
         with self._write() as con:
-            for t in entities:
+            for t in self._record_entities(ds):
                 spec = t["spec"]
                 label = spec.get("label")
                 keys = [k for k in spec.get("keys") or [] if k != label]
                 if not label and not keys:
                     continue
                 cols = list(dict.fromkeys([c for c in (label, *keys) if c]))
-                try:
-                    total += con.execute(f"SELECT COUNT(*) FROM {q(spec['table'])}").fetchone()[0]
-                    room = limit - len(items)
-                    if room <= 0:
-                        continue
-                    rows = con.execute(
-                        f"SELECT {', '.join(q(c) for c in cols)} FROM {q(spec['table'])} ORDER BY id LIMIT ?", (room,)
-                    ).fetchall()
-                except sqlite3.OperationalError as exc:
-                    logger.warning("known_entities: skipped %s: %s", spec["table"], exc)
-                    continue
-                for row in rows:
-                    vals = dict(zip(cols, row))
+                kind = spec.get("defined_as") or t["name"]
+
+                def entry(vals: dict[str, Any]) -> dict[str, Any] | None:
                     name = vals.get(label) if label else None
                     if name is None or not str(name).strip():
                         name = next((vals[k] for k in keys if vals.get(k) is not None), None)
                     if name is None or not str(name).strip():
+                        return None
+                    return {"name": str(name), "keys": {k: vals[k] for k in spec.get("keys") or [] if vals.get(k) is not None}}
+
+                try:
+                    live = self._status_filter(con, spec["table"], retired=False)
+                    total += con.execute(f"SELECT COUNT(*) FROM {q(spec['table'])} {live}").fetchone()[0]
+                    room = limit - len(items)
+                    rows = con.execute(
+                        f"SELECT {', '.join(q(c) for c in cols)} FROM {q(spec['table'])} {live} ORDER BY id LIMIT ?", (max(room, 0),)
+                    ).fetchall()
+                    old_room = limit - len(retired_items)
+                    old_rows = con.execute(
+                        f"SELECT id, _status, _superseded_by, _retracted_reason, _valid_until, {', '.join(q(c) for c in cols)} "
+                        f"FROM {q(spec['table'])} {self._status_filter(con, spec['table'], retired=True)} ORDER BY id LIMIT ?",
+                        (old_room,),
+                    ).fetchall() if old_room > 0 and live else []
+                except sqlite3.OperationalError as exc:
+                    logger.warning("known_entities: skipped %s: %s", spec["table"], exc)
+                    continue
+                for row in rows:
+                    e = entry(dict(zip(cols, row)))
+                    if e is None:
                         total -= 1
                         continue
-                    item: dict[str, Any] = {
-                        "type": spec.get("defined_as") or t["name"],
-                        "name": str(name),
-                        "aliases": list(dict.fromkeys(aliases.get(term_key(str(name)), []))),
-                        "keys": {k: vals[k] for k in spec.get("keys") or [] if vals.get(k) is not None},
-                    }
-                    items.append(item)
+                    items.append({
+                        "type": kind,
+                        "name": e["name"],
+                        "aliases": list(dict.fromkeys(aliases.get(term_key(e["name"]), []))),
+                        "keys": e["keys"],
+                    })
+                for row in old_rows:
+                    e = entry({c: row[c] for c in cols})
+                    if e is None:
+                        continue
+                    successor = None
+                    if row["_superseded_by"] is not None:
+                        nxt = con.execute(
+                            f"SELECT {', '.join(q(c) for c in cols)} FROM {q(spec['table'])} WHERE id = ?", (row["_superseded_by"],)
+                        ).fetchone()
+                        successor = entry(dict(zip(cols, nxt))) if nxt else None
+                    retired_items.append({
+                        "type": kind, "name": e["name"], "keys": e["keys"], "status": row["_status"],
+                        "superseded_by": successor, "retracted_reason": row["_retracted_reason"],
+                        "valid_until": row["_valid_until"],
+                    })
         out: dict[str, Any] = {"known_entities": items}
+        if retired_items:
+            out["retired_entities"] = retired_items
         if total > len(items):
             out["known_entities_truncated"] = {"limit": limit, "listed": len(items), "total": total}
+        return out
+
+    def export_records(self, ds: dict[str, Any], limit: int, withheld: frozenset[tuple[str, str]] = frozenset()) -> dict[str, Any]:
+        """Every entity's rows as ``{"records": {Entity: [row]}}``, the form ingest_ontology_anything and
+        add_records take back: fact status, valid time, authorization, retraction reason and value history
+        ride along, and _superseded_by and references name their target by keys (or label) rather than a
+        local id, so the rows land the same in another store. Columns in *withheld* (PII) are left out,
+        also from the history. At most *limit* rows; a cut is noted with the total."""
+        records: dict[str, list[dict[str, Any]]] = {}
+        listed = total = 0
+        if not self.is_knowledge(ds) or not self.path.exists():
+            return {"records": records}
+        with self._write() as con:
+            for t in self._record_entities(ds):
+                spec, table = t["spec"], t["spec"]["table"]
+                shown = [c for c in spec["columns"] if (table.casefold(), c["name"].casefold()) not in withheld]
+                hidden = {c["name"] for c in spec["columns"]} - {c["name"] for c in shown}
+                targets = {c["name"]: self.entity(ds, c["ref"]) for c in shown if c["type"] == "ref" and c.get("ref")}
+                try:
+                    self._ensure_entity_columns(con, table)
+                    total += con.execute(f"SELECT COUNT(*) FROM {q(table)}").fetchone()[0]
+                    rows = con.execute(f"SELECT * FROM {q(table)} ORDER BY id LIMIT ?", (max(limit - listed, 0),)).fetchall()
+                except sqlite3.OperationalError as exc:
+                    logger.warning("export_records: skipped %s: %s", table, exc)
+                    continue
+                out_rows = []
+                for row in map(dict, rows):
+                    rec: dict[str, Any] = {}
+                    for c in shown:
+                        v = row.get(c["name"])
+                        if v is None:
+                            continue
+                        rec[c["name"]] = self._portable_ref(con, targets[c["name"]], v) if c["name"] in targets else v
+                    rec["_status"] = row.get("_status") or "unverified"
+                    if row.get("_superseded_by") is not None:
+                        ref = self._portable_ref(con, t, row["_superseded_by"])
+                        rec["_superseded_by"] = {"keys": ref} if isinstance(ref, dict) else ref
+                    for k in ("_valid_from", "_valid_until", "_retracted_reason", "_authorized_by", "_authorized_at"):
+                        if row.get(k) is not None:
+                            rec[k] = row[k]
+                    history = []
+                    for e in _parse_history(row.get("_value_history")):
+                        e = dict(e)
+                        if isinstance(e.get("previous_values"), dict) and hidden:
+                            e["previous_values"] = {k: v for k, v in e["previous_values"].items() if k not in hidden}
+                        if isinstance(e.get("superseded_by"), int) and not isinstance(e["superseded_by"], bool):
+                            ref = self._portable_ref(con, t, e["superseded_by"])
+                            e["superseded_by"] = {"keys": ref} if isinstance(ref, dict) else ref
+                        history.append(e)
+                    if history:
+                        rec["_value_history"] = history
+                    out_rows.append(rec)
+                listed += len(out_rows)
+                if out_rows:
+                    records[t["name"]] = out_rows
+        out: dict[str, Any] = {"records": records}
+        if total > listed:
+            out["records_truncated"] = {"limit": limit, "listed": listed, "total": total}
+        logger.info("export_records: %d rows of %d entities%s", listed, len(records), " (truncated)" if total > listed else "")
         return out
 
     # ------------------------------------------------------------- passages

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from .errors import OntologyError
 from .impact import ingest_document_revision
+from .knowledge import MAX_RECORDS, RETIRED_STATUSES
 
 if TYPE_CHECKING:  # pragma: no cover
     from .service import OntologyService
@@ -106,6 +107,15 @@ def parse_payload(text: str | dict[str, Any], kind: str) -> dict[str, Any]:
     return data
 
 
+def _record_chunks(rows: list[Any]) -> list[list[Any]]:
+    """Rows in add_records-sized calls. Over one call, current rows go first so a retired row's
+    _superseded_by (named by keys) finds its successor already stored in an earlier call."""
+    if len(rows) <= MAX_RECORDS:
+        return [rows]
+    ordered = sorted(rows, key=lambda r: isinstance(r, dict) and str(r.get("_status") or "").strip().lower() in RETIRED_STATUSES)
+    return [ordered[i:i + MAX_RECORDS] for i in range(0, len(ordered), MAX_RECORDS)]
+
+
 def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) -> dict[str, Any]:
     """Ingest an ``ontology-anything -f auto_ontology_mcp`` JSON payload with deduplication and rule audit."""
     k = svc.knowledge
@@ -149,21 +159,25 @@ def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) ->
             )
             for entry in raw_records
         ]
+    stale_facts: list[dict[str, Any]] = []
     for ent_name, rows, on_conflict, create_missing_refs in items:
         if not rows:
             continue
-        res = k.add_records(
-            ent_name,
-            rows,
-            source=source_id or source,
-            on_conflict=on_conflict,
-            create_missing_refs=create_missing_refs,
-        )
-        records_summary[ent_name] = {
-            "inserted": len(res.get("inserted", [])),
-            "updated": len(res.get("updated", [])),
-            "unchanged": len(res.get("unchanged", [])),
-        }
+        summary = records_summary.setdefault(ent_name, {"inserted": 0, "updated": 0, "unchanged": 0, "stale": 0})
+        for chunk in _record_chunks(rows):
+            res = k.add_records(
+                ent_name,
+                chunk,
+                source=source_id or source,
+                on_conflict=on_conflict,
+                create_missing_refs=create_missing_refs,
+            )
+            for key in ("inserted", "updated", "unchanged"):
+                summary[key] += len(res.get(key, []))
+            summary["stale"] += len(res.get("stale", []))
+            stale_facts.extend(res.get("stale", []))
+    if stale_facts:
+        logger.info("trilogy: %d incoming values were older than the stored current facts and were not applied", len(stale_facts))
 
     concepts_saved: list[str] = []
     for c in payload.get("concepts") or []:
@@ -197,6 +211,7 @@ def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) ->
         "passages_count": len(passages),
         "held_facts_count": len(held),
         "held_facts": held,
+        "stale_facts": stale_facts,
         "rule_audit": {
             "enforced_rules": rule_audit["enforced_rules"],
             "stored_only_rules": rule_audit["stored_only_rules"],
