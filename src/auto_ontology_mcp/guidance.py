@@ -31,7 +31,9 @@ unverified joins, percent-vs-fraction, NOT IN over a column with NULLs, filters 
 a LEFT JOIN inner).
 7. run_sql with the user's question. Check the rows against the question before you answer, \
 show the SQL, and mention truncation and any uncertified (draft) Terms you relied on.
-8. If the user confirms the answer is right, save_example_query so the next answer reuses it.
+8. check_answer(answer, query_id) with the answer you drafted: when it returns ok=false, the answer \
+cites figures the rows do not hold; rewrite it from the rows.
+9. If the user confirms the answer is right, save_example_query so the next answer reuses it.
 
 """
 _BUILDING = """\
@@ -246,6 +248,8 @@ preserve each one the question asked for?
 - Joins use approved keys and roles; no one-to-many fan-out under SUM/AVG.
 - Rows: recompute simple totals when you can; empty or NULL is not zero; a truncated result \
 cannot prove a complete list, ranking or total.
+- Every figure you cite comes from the rows you just ran (check_answer), not from an earlier \
+query or your assumptions.
 - Lead with what the rows say, then the SQL. Say which Terms were draft (not certified).
 - If a material constraint cannot be verified, report the gap instead of a stronger claim.
 """

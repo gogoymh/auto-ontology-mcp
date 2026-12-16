@@ -48,6 +48,7 @@ READONLY_TOOLS = frozenset({
     "lookup_values",
     "validate_sql",
     "run_sql",
+    "check_answer",
     "search",
     "fetch",
     "search_text",
