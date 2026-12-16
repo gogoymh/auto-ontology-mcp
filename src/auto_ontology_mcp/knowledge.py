@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import sqlite3
 import unicodedata
@@ -26,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 
 from . import vault
 from .errors import KnowledgeError
@@ -56,6 +57,8 @@ MAX_RECORDS = 500
 FACT_STATUSES = ("unverified", "disputed", "authorized", "superseded", "retracted")
 # Statuses of facts that stay in their table but are no longer true: an old version and a withdrawn one.
 RETIRED_STATUSES = ("superseded", "retracted")
+# Most figures or quotes of one answer held against retired facts in one call.
+_MAX_MATCH_VALUES = 200
 # The one place that knows which columns hold a fact's status and history, by status column:
 # entity tables use the underscore names, term_relations and passages the plain ones.
 _HISTORY_COLUMNS: dict[str, dict[str, str]] = {
@@ -528,6 +531,17 @@ def _append_history(current_json: Any, entry: dict[str, Any]) -> str:
             pass
     items.append(entry)
     return json.dumps(items, ensure_ascii=False, default=str)
+
+
+def _as_float(value: Any) -> float | None:
+    """A stored or history value as a float to compare with an answer's figure; None when not a number."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
 
 
 def _parse_history(raw: Any) -> list[dict[str, Any]]:
@@ -2826,6 +2840,168 @@ class Knowledge:
             return cache[key]
 
         return probe
+
+    def retired_matches(
+        self,
+        values: Iterable[float],
+        quotes: Iterable[str] = (),
+        *,
+        withheld: frozenset[tuple[str, str]] = frozenset(),
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Superseded and retracted facts that hold one of *values* or contain one of *quotes*.
+
+        Returns ``records`` (retired entity rows and old values kept in their value history, with
+        the value that replaced them), ``current`` (live rows holding one of the values, so a
+        figure that is still true somewhere is not called old), ``passages`` (retired passages
+        containing a quote, with their source) and ``current_quotes`` (quotes a live passage also
+        contains). Every read is narrowed in SQL by the values or the quote. *withheld* holds
+        ``(table, column)`` pairs, casefolded, of PII columns: their values are never matched and
+        a withheld label is left out."""
+        out: dict[str, list[Any]] = {"records": [], "current": [], "passages": [], "current_quotes": []}
+        ds = self.ds(create=False)
+        if ds is None or not self.path.exists():
+            return out
+        nums = sorted({float(v) for v in values if isinstance(v, (int, float)) and math.isfinite(v)})[:_MAX_MATCH_VALUES]
+        texts = list(dict.fromkeys(" ".join(str(t).split()) for t in quotes if t and str(t).strip()))[:_MAX_MATCH_VALUES]
+        if not nums and not texts:
+            return out
+        status_of = self.fact_tables(ds)
+        retired = list(RETIRED_STATUSES)
+        marks = ", ".join("?" for _ in retired)
+        with self._write() as con:
+            if nums:
+                for t in self.store.terms(ds["id"]):
+                    spec = t.get("spec")
+                    if not spec or is_builtin(t) or spec["table"] not in status_of:
+                        continue
+                    try:
+                        self._retired_values(con, spec, status_of[spec["table"]], nums, withheld, out)
+                    except sqlite3.OperationalError as exc:
+                        logger.warning("retired_matches: skipped %s: %s", spec["table"], exc)
+            pstatus = status_of.get("passages")
+            if texts and pstatus and ("passages", "text") not in withheld:
+                body = "replace(replace(replace(p.text, char(13), ' '), char(10), ' '), char(9), ' ')"
+                for text in texts:
+                    try:
+                        rows = con.execute(
+                            f"SELECT p.id, p.{q(pstatus)}, p.heading, p.locator, s.id, s.title, s.uri, s.original "
+                            f"FROM passages p LEFT JOIN {SOURCES_TABLE} s ON s.id = p.source_id "
+                            f"WHERE p.{q(pstatus)} IN ({marks}) AND instr(lower({body}), lower(?)) > 0 ORDER BY p.id LIMIT 5",
+                            (*retired, text),
+                        ).fetchall()
+                        live = con.execute(
+                            f"SELECT 1 FROM passages p WHERE COALESCE(p.{q(pstatus)}, '') NOT IN ({marks}) "
+                            f"AND instr(lower({body}), lower(?)) > 0 LIMIT 1",
+                            (*retired, text),
+                        ).fetchone()
+                    except sqlite3.OperationalError as exc:
+                        logger.warning("retired_matches: passages skipped: %s", exc)
+                        break
+                    if live:
+                        out["current_quotes"].append(text)
+                    for pid, status, heading, locator, sid, title, uri, original in rows:
+                        source = {"id": sid, "title": title, "uri": uri, "original": original, "passage_id": pid,
+                                  "heading": heading, "locator": locator}
+                        out["passages"].append({
+                            "quote": text, "table": "passages", "record_id": pid, "status": status,
+                            "source": {k: v for k, v in source.items() if v is not None},
+                        })
+        logger.info(
+            "retired_matches: values=%d quotes=%d -> records=%d current=%d passages=%d",
+            len(nums), len(texts), len(out["records"]), len(out["current"]), len(out["passages"]),
+        )
+        return out
+
+    @staticmethod
+    def _retired_values(
+        con: sqlite3.Connection,
+        spec: dict[str, Any],
+        status_col: str,
+        nums: list[float],
+        withheld: frozenset[tuple[str, str]],
+        out: dict[str, list[Any]],
+    ) -> None:
+        """One entity table's part of retired_matches: three reads, each filtered by *nums*."""
+        table = spec["table"]
+        tkey = table.casefold()
+        fields = [
+            c["name"] for c in spec["columns"]
+            if c.get("type") in ("integer", "number") and (tkey, c["name"].casefold()) not in withheld
+        ]
+        if not fields:
+            return
+        names = _HISTORY_COLUMNS[status_col]
+        by, why, hist = names["superseded_by"], names["retracted_reason"], names["value_history"]
+        label = spec.get("label")
+        if label and (tkey, label.casefold()) in withheld:
+            label = None
+        retired = list(RETIRED_STATUSES)
+        smarks = ", ".join("?" for _ in retired)
+        vmarks = ", ".join("?" for _ in nums)
+        hit = " OR ".join(f"{q(f)} IN ({vmarks})" for f in fields)
+        hit_args = [v for _ in fields for v in nums]
+        wanted = set(nums)
+        cols = f"id, {q(label) if label else 'NULL'}, {q(status_col)}, {q(by)}, {q(why)}, " + ", ".join(q(f) for f in fields)
+
+        def current_of(rid: int, field: str) -> Any:
+            """The value of *field* in the live record that replaced *rid*, following the chain."""
+            seen: set[int] = set()
+            while rid is not None and rid not in seen and len(seen) < 20:
+                seen.add(rid)
+                row = con.execute(f"SELECT {q(status_col)}, {q(by)}, {q(field)} FROM {q(table)} WHERE id = ?", (rid,)).fetchone()
+                if row is None:
+                    return None
+                if row[0] not in RETIRED_STATUSES:
+                    return row[2]
+                if row[0] != "superseded" or row[1] is None:
+                    return None
+                rid = int(row[1])
+            return None
+
+        def record(row: tuple, field: str, value: float, **extra: Any) -> dict[str, Any]:
+            rid, lab, status, sup, reason = row[:5]
+            item = {"table": table, "record_id": rid, "label": lab, "field": field, "value": value, "status": status,
+                    "superseded_by": sup, "retracted_reason": reason, **extra}
+            if "current" not in item and status == "superseded" and sup is not None:
+                item["current"] = current_of(int(sup), field)
+            return item
+
+        for row in con.execute(
+            f"SELECT {cols} FROM {q(table)} WHERE {q(status_col)} IN ({smarks}) AND ({hit})", (*retired, *hit_args)
+        ):
+            for f, v in zip(fields, row[5:]):
+                if _as_float(v) in wanted:
+                    out["records"].append(record(row, f, _as_float(v)))
+        for row in con.execute(
+            f"SELECT {cols} FROM {q(table)} WHERE COALESCE({q(status_col)}, '') NOT IN ({smarks}) AND ({hit})",
+            (*retired, *hit_args),
+        ):
+            for f, v in zip(fields, row[5:]):
+                if _as_float(v) in wanted:
+                    out["current"].append({"table": table, "record_id": row[0], "label": row[1], "field": f, "value": _as_float(v)})
+        old = " OR ".join(f"json_extract(j.value, '$.previous_values.{f}') IN ({vmarks})" for f in fields)
+        for row in con.execute(
+            f"SELECT {cols}, {q(hist)} FROM {q(table)} WHERE {q(hist)} IS NOT NULL "
+            f"AND EXISTS (SELECT 1 FROM json_each({q(table)}.{q(hist)}) j WHERE {old})",
+            hit_args,
+        ):
+            live = row[2] not in RETIRED_STATUSES
+            now_vals = dict(zip(fields, row[5:-1]))
+            for entry in _parse_history(row[-1]):
+                prev = entry.get("previous_values") if isinstance(entry, dict) else None
+                if not isinstance(prev, dict):
+                    continue
+                for f in fields:
+                    v = _as_float(prev.get(f))
+                    # A value the record holds again (1000 -> 1200 -> 1000) is not old.
+                    if v not in wanted or v == _as_float(now_vals.get(f)):
+                        continue
+                    if live:
+                        item = record(row, f, v, current=now_vals.get(f), changed_at=entry.get("at"))
+                        item["status"] = "superseded"
+                    else:
+                        item = record(row, f, v, changed_at=entry.get("at"))
+                    out["records"].append(item)
 
     def disputed_summary(self, ds: dict[str, Any], tables: set[str] | list[str]) -> list[dict[str, Any]]:
         """Return disputed fact counts for any queried knowledge fact tables."""

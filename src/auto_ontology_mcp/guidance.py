@@ -32,7 +32,9 @@ a LEFT JOIN inner).
 7. run_sql with the user's question. Check the rows against the question before you answer, \
 show the SQL, and mention truncation and any uncertified (draft) Terms you relied on.
 8. check_answer(answer, query_id) with the answer you drafted: when it returns ok=false, the answer \
-cites figures the rows do not hold; rewrite it from the rows.
+cites figures the rows do not hold; rewrite it from the rows. An answer written from search, fetch or \
+search_text results goes through check_answer(answer) too, without query_id: verdict retired names a figure \
+or quote of a superseded or retracted fact and what to write instead.
 9. If the user confirms the answer is right, save_example_query so the next answer reuses it.
 
 """
