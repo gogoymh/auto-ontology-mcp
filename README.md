@@ -520,7 +520,7 @@ WHERE passages_fts MATCH '"간격"*' AND r.relation = 'is_a' AND r.to_term = 'Le
 ORDER BY bm25(passages_fts);
 ```
 
-`validate_sql` knows these tables, their joins and the FTS functions, so these queries get the same checks as any other. The Term tables mirror the ontology and are read-only; change Terms through `save_concept`, `define_entity` and `update_term`.
+`validate_sql` knows these tables, their joins and the FTS functions, so these queries get the same checks as any other. It warns, and still accepts the query, when a MATCH on `passages_fts`, `terms_fts` or `sources_fts` is not the `"word"*` form (a Korean particle or an Arabic prefix is missed), when that MATCH returns no row while the same stem sits inside a compound (use `LIKE` or `search_text`), and when a `WITH RECURSIVE` walk of `term_relations` has no numeric depth bound such as `depth < 5` and no condition that drops an already visited path. The Term tables mirror the ontology and are read-only; change Terms through `save_concept`, `define_entity` and `update_term`.
 
 The indexes follow each write row by row: triggers reindex the passages and sources that changed, and only Terms that changed are copied to the mirror. A write therefore costs about the same in a large store as in a small one. With 20,000 passages, adding a record took about 20 ms and saving a passage about 40 ms (Apple M4 Pro, median of five writes).
 

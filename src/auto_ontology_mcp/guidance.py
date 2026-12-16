@@ -71,7 +71,11 @@ and search_text (passages); for totals, counts and comparisons, use SQL as for a
 SQL also reads the concept graph and the text: terms, term_relations (walk chains with WITH \
 RECURSIVE), term_sources, passages, passage_terms, and the full-text indexes passages_fts, \
 terms_fts and sources_fts (MATCH '"word"*', ORDER BY bm25(...)), so one query can combine a text \
-search with relations and records. Cite sources (get_source, or join _source_id = sources.id) and \
+search with relations and records. validate_sql warns but still accepts the query when that MATCH \
+is not the "word"* form (a Korean particle or an Arabic prefix is missed), when it returns no row \
+while the same stem sits inside a compound (use LIKE or search_text), or when a WITH RECURSIVE \
+walk of term_relations has no numeric depth bound and no visited-path exclusion. Cite sources \
+(get_source, or join _source_id = sources.id) and \
 give the [[link]] to the original. When an answer is worth keeping, file it back: append it to a \
 concept's body or save_example_query. export_wiki writes the store as Obsidian pages next to the \
 originals. audit_rules lists records that break an entity's rules; verify_source_authority is \
