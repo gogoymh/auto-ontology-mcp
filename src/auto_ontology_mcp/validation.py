@@ -90,8 +90,11 @@ class Validator:
         sql_attributes: list[dict[str, Any]],
         run: Callable[[str], list[list[Any]]],
         builtin_tables: list[tuple[str, str]] | None = None,
+        history: Callable[[str], Any] | None = None,
     ) -> None:
         self.dialect = dialect
+        # The knowledge store's retired-row counts per table (one probe each, cached per call).
+        self.history = history
         self.catalog_columns = catalog_columns
         self.cols = {
             ((c.get("schema_name") or "").casefold(), c["table_name"].casefold(), c["name"].casefold()): c
@@ -190,11 +193,15 @@ class Validator:
         return None
 
     # ------------------------------------------------------------------- main
-    def validate(self, sql: str, *, probe: bool = True, scale: bool = False, question: str | None = None) -> dict[str, Any]:
+    def validate(
+        self, sql: str, *, probe: bool = True, scale: bool = False, question: str | None = None, current: bool = False
+    ) -> dict[str, Any]:
         """Check *sql*. probe runs every data probe (literals, scale, dry run); scale runs only the
         min/max probes behind the percent-vs-fraction checks; question lets those checks compare the
         percentages the question states with the numbers in the query, and warns when the query
-        shows no sign of a year, window, top-N, ordering, share, scale or distinctness it states."""
+        shows no sign of a year, window, top-N, ordering, share, scale or distinctness it states.
+        current says the query will run on current facts only, so superseded and retracted
+        knowledge rows are not warned about."""
         errors: list[str] = []
         warnings: list[str] = []
         notes: list[str] = []
@@ -249,6 +256,7 @@ class Validator:
             found = pitfalls.check(pitfalls.Query(
                 analysis.tree, self.dialect, self._col, question or "",
                 probe=self._probe if probe else None, hint=self._join_hint,
+                history=None if current else self.history, raw=tree,
             ))
             errors += found[0]
             warnings += found[1]

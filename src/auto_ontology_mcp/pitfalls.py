@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import UTC, datetime
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, Callable, Iterable, Iterator
@@ -77,6 +78,10 @@ class Query:
     probe: Callable[[exp.Expression], list[list[Any]]] | None = None
     hint: Callable[[str, str], str | None] | None = None
     scopes: list[Scope] = field(default_factory=list)
+    # The knowledge store's FactHistory of a table (retired row counts and history columns), or None.
+    history: Callable[[str], Any] | None = None
+    # The query as written, before qualification: suggested SQL is rendered from it.
+    raw: exp.Expression | None = None
 
     def sql(self, node: exp.Expression) -> str:
         return node.sql(dialect=self.dialect)
@@ -1535,6 +1540,242 @@ def term_relation_cycle(q: Query) -> Iterator[Finding]:
         )
 
 
+# ------------------------------------------------------------------ superseded and retracted facts
+_RETIRED = ("superseded", "retracted")
+_YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})-(\d{2})-(\d{2})(?!\d)")
+
+
+@dataclass
+class _Read:
+    """One SELECT scope reading a knowledge fact table that keeps retired rows."""
+
+    scope: Scope
+    alias: str
+    table: exp.Table
+    info: Any
+    index: int
+    filtered: bool = False  # a <> or NOT IN on the status column drops some retired rows, not all
+    kept: tuple[str, ...] = ()  # the retired statuses whose rows the read still returns
+
+
+def _projected(column: exp.Column, select: exp.Expression) -> bool:
+    node: exp.Expression = column
+    if isinstance(node.parent, exp.Alias):
+        node = node.parent
+    return node.parent is select and node.arg_key == "expressions"
+
+
+def _root_selects(q: Query) -> set[int]:
+    """ids of the SELECTs whose projections are the query's output."""
+    out: set[int] = set()
+
+    def walk(node: exp.Expression) -> None:
+        node = _as_select(node)
+        if isinstance(node, exp.SetOperation):
+            walk(node.this)
+            walk(node.expression)
+        elif isinstance(node, exp.Select):
+            out.add(id(node))
+
+    walk(q.tree)
+    return out
+
+
+def _raw_star(q: Query) -> bool:
+    """The output was written as ``*``: its history columns were not asked for."""
+    if q.raw is None:
+        return False
+    stack = [q.raw]
+    while stack:
+        node = _as_select(stack.pop())
+        if isinstance(node, exp.SetOperation):
+            stack += [node.this, node.expression]
+        elif isinstance(node, exp.Select) and any(
+            isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+            for p in node.expressions
+        ):
+            return True
+    return False
+
+
+def _excluded_statuses(columns: list[exp.Column], status: str) -> set[str] | None:
+    """Statuses that ``<>`` and ``NOT IN`` conjuncts on the status column drop, when that is all the
+    query does with it. None when the column is used any other way (the version was chosen)."""
+    excluded: set[str] = set()
+    for column in columns:
+        if column.name.casefold() != status.casefold():
+            return None
+        parent = column.parent
+        if isinstance(parent, exp.NEQ):
+            value = _literal(parent.expression if parent.this is column else parent.this)
+            if not isinstance(value, str):
+                return None
+            excluded.add(value)
+            test: exp.Expression = parent
+        elif isinstance(parent, exp.In) and parent.this is column and isinstance(parent.parent, exp.Not):
+            values = [_literal(v) for v in parent.expressions]
+            if not values or not all(isinstance(v, str) for v in values):
+                return None
+            excluded.update(values)
+            test = parent.parent
+        else:
+            return None
+        node = test.parent
+        while isinstance(node, (exp.And, exp.Paren)):
+            node = node.parent
+        if not isinstance(node, (exp.Where, exp.Join)):
+            return None
+    return excluded
+
+
+def _stale_reads(q: Query) -> list[_Read]:
+    tables = list(q.tree.find_all(exp.Table))
+    position = {id(t): i for i, t in enumerate(tables)}
+    reads: list[_Read] = []
+    for scope in q.scopes:
+        if not isinstance(scope.expression, exp.Select):
+            continue
+        for alias, source in scope.sources.items():
+            if not isinstance(source, exp.Table) or not source.name:
+                continue
+            info = q.history(source.name)
+            if info is not None and info.retired:
+                reads.append(_Read(scope, alias, source, info, position.get(id(source), -1)))
+    if not reads:
+        return []
+    roots = _root_selects(q)
+    star = _raw_star(q)
+    by_read: dict[tuple[int, str], list[exp.Column]] = {}
+    through: set[str] = set()  # tables whose history columns a CTE or subquery passes up to a filter
+    watched = {r.info.table.casefold(): r.info for r in reads}
+    for scope in q.scopes:
+        select = scope.expression
+        for column in scope.columns:
+            if _projected(column, select) and (id(select) not in roots or star):
+                continue
+            phys = _trace(scope, column)
+            info = watched.get(phys.table.casefold()) if phys else None
+            if info is None or column.name.casefold() not in info.filters:
+                continue
+            if isinstance(scope.sources.get(column.table), exp.Table):
+                by_read.setdefault((id(scope), column.table.casefold()), []).append(column)
+            else:
+                through.add(info.table.casefold())
+    stale = []
+    for read in reads:
+        if read.info.table.casefold() in through:
+            continue
+        counts = {"superseded": read.info.superseded, "retracted": read.info.retracted}
+        uses = by_read.get((id(read.scope), read.alias.casefold()), [])
+        excluded = _excluded_statuses(uses, read.info.status) if uses else set()
+        if excluded is None:
+            continue
+        read.kept = tuple(s for s in _RETIRED if counts[s] and s not in excluded)
+        if not read.kept:
+            continue
+        read.filtered = bool(uses)
+        stale.append(read)
+    return stale
+
+
+def _as_of(question: str) -> str | None:
+    """The past moment the question names: a date, else the end of a year, as an ISO timestamp."""
+    today = datetime.now(UTC).date().isoformat()
+    for match in _DATE.finditer(question or ""):
+        day = match.group(0)
+        if day < today:
+            return f"{day}T23:59:59"
+    for match in _YEAR.finditer(question or ""):
+        year = match.group(1)
+        if year < today[:4]:
+            return f"{year}-12-31T23:59:59"
+    return None
+
+
+def _current_condition(alias: str, info: Any, as_of: str | None, dialect: str | None) -> str:
+    def col(name: str) -> str:
+        return f"{exp.to_identifier(alias).sql(dialect=dialect)}.{exp.to_identifier(name).sql(dialect=dialect)}"
+
+    status = col(info.status)
+    if as_of is None or not (info.valid_from and info.valid_until and info.superseded_by):
+        return f"{status} NOT IN ('superseded', 'retracted')"
+    stamp = f"'{as_of}'"
+    until, by = info.valid_until, info.superseded_by
+    table = exp.to_identifier(info.table).sql(dialect=dialect)
+    return (
+        f"{status} <> 'retracted' AND ({col(info.valid_from)} IS NULL OR {col(info.valid_from)} <= {stamp}) "
+        f"AND ({col(until)} IS NULL OR {col(until)} > {stamp}) "
+        f"AND {col('id')} NOT IN (SELECT {by} FROM {table} WHERE {by} IS NOT NULL AND ({until} IS NULL OR {until} > {stamp}))"
+    )
+
+
+def _fixed_sql(q: Query, reads: list[_Read], as_of: str | None) -> str:
+    """The query with each stale read limited to current facts (or to facts valid at *as_of*)."""
+    # The written query reads more naturally; its tables line up with the qualified ones by position.
+    tree = q.raw.copy() if q.raw is not None else q.tree.copy()
+    tables = list(tree.find_all(exp.Table))
+    if len(tables) != sum(1 for _ in q.tree.find_all(exp.Table)):
+        tree = q.tree.copy()
+        tables = list(tree.find_all(exp.Table))
+    conditions: dict[str, str] = {}
+    for n, read in enumerate(reads):
+        if not 0 <= read.index < len(tables):
+            continue
+        table = tables[read.index]
+        alias = table.alias_or_name
+        marker = f"aoq_current_{n}_"
+        conditions[marker] = _current_condition(alias, read.info, as_of, q.dialect)
+        cond = exp.column(marker)
+        join = table.parent if isinstance(table.parent, exp.Join) else None
+        if join is not None and join.args.get("on") is not None:
+            join.set("on", exp.and_(join.args["on"], cond))
+            continue
+        select = table.find_ancestor(exp.Select)
+        if select is not None:
+            select.where(cond, copy=False)
+    sql = tree.sql(dialect=q.dialect)
+    for marker, condition in conditions.items():
+        sql = sql.replace(marker, condition)
+    return sql
+
+
+def stale_facts(q: Query) -> Iterator[Finding]:
+    """A knowledge fact table keeps superseded and retracted rows, and the query reads them as current."""
+    if q.history is None:
+        return
+    reads = _stale_reads(q)
+    if not reads:
+        return
+    tables: dict[str, tuple[Any, set[str], bool]] = {}
+    for read in reads:
+        info, kept, filtered = tables.get(read.info.table, (read.info, set(), True))
+        tables[read.info.table] = (info, kept | set(read.kept), filtered and read.filtered)
+    as_of = _as_of(q.question)
+    parts = []
+    for info, kept, filtered in tables.values():
+        counts = {"superseded": info.superseded, "retracted": info.retracted}
+        rows = " and ".join(f"{counts[s]} {s} row{'' if counts[s] == 1 else 's'}" for s in _RETIRED if s in kept)
+        if filtered:
+            missed = " or ".join(f"'{s}'" for s in _RETIRED if s in kept)
+            how = f"its {info.status} condition does not exclude {missed}"
+        else:
+            how = "it has no condition on " + " or ".join(c for c in (info.status, info.valid_until) if c)
+        parts.append(f"{info.table} keeps {rows} next to the current ones, and this query reads them: {how}")
+    logger.info("stale facts read without a current-fact filter: %s", ", ".join(sorted(tables)))
+    when = (
+        f"The question names a past date, so the SQL keeps the facts that were valid on {as_of[:10]}; "
+        "drop that window to read today's. "
+        if as_of
+        else ""
+    )
+    yield Finding(
+        "stale_facts",
+        "; ".join(parts) + ", so sums, counts and lookups include old versions and withdrawn facts. "
+        f"{when}Read current facts only: {_fixed_sql(q, reads, as_of)} (or pass current=true to run_sql).",
+    )
+
+
 CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     null_comparison,
     contradiction,
@@ -1559,4 +1800,5 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     fts_match_prefix,
     fts_compound_substring,
     term_relation_cycle,
+    stale_facts,
 )

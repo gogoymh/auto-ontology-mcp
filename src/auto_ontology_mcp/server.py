@@ -726,9 +726,13 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             Literal["explore", "verify", "report"] | None,
             Field(description="Execution policy: 'explore' (warn only), 'verify' (block on validation errors), or 'report' (strict validation + authorized knowledge facts + review metadata)."),
         ] = None,
+        current: Annotated[
+            bool,
+            Field(description="Set true to answer with what is true now: knowledge-store entity tables, term_relations and passages in the query are limited to rows that are not superseded or retracted (old versions and withdrawn facts stay in the tables otherwise). Unverified and disputed rows stay; authorized=true is stricter. Ignored on other datasources."),
+        ] = False,
     ) -> dict[str, Any]:
         """Execute one read-only SELECT query against a registered datasource and return columns, rows, row_count, truncated flag, relied-on Terms (with draft/certified status), and warnings. Call after validate_sql passes; use lookup_values to inspect single-column values instead. Refuses writes, DDL, multiple statements, and uncataloged tables on a read-only connection, and logs the query with question for provenance."""
-        return svc.run_sql(sql, question, max_rows, datasource, authorized=authorized, policy=policy)
+        return svc.run_sql(sql, question, max_rows, datasource, authorized=authorized, policy=policy, current=current)
 
     @tool(READ_DB, title="Check an answer's figures against its query rows")
     def check_answer(

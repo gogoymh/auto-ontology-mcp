@@ -7,10 +7,11 @@ scored as precision and recall, and both must stay at 100%.
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
+from auto_ontology_mcp.config import Settings
 from auto_ontology_mcp.service import OntologyService
 
 KB = "knowledge"
@@ -19,10 +20,13 @@ CURRENT_TOTAL = 1700.0  # rent 1200 (the new version) + food 500; taxi is retrac
 RAW_TOTAL = 2750.0  # rent 1000 + rent 1200 + food 500 + taxi 50
 
 
-@pytest.fixture
-def kb(settings) -> OntologyService:
+def _seed(home) -> OntologyService:
     """Expense with one superseded and one retracted row, Vendor and Budget without history,
-    Payment with a superseded row only, relations and passages with retired rows."""
+    Payment with a superseded row only, relations and passages with retired rows. Semantic search is
+    off: these checks are lexical and the embedder only slows the seeding down."""
+    settings = replace(
+        Settings.from_env(), home=home, store_path=home / "ontology.db", token=None, vault=None, semantic_search=False
+    )
     svc = OntologyService(settings)
     k = svc.knowledge
     k.define_entity("Vendor", columns=[{"name": "name", "type": "text", "required": True}], keys=["name"])
@@ -78,6 +82,12 @@ def kb(settings) -> OntologyService:
         source={"title": "notes", "kind": "note"},
     )
     return svc
+
+
+@pytest.fixture(scope="module")
+def kb(tmp_path_factory) -> OntologyService:
+    """One seeded store for the read-only tests; a test that writes seeds its own."""
+    return _seed(tmp_path_factory.mktemp("stale"))
 
 
 _WALK = """
@@ -271,7 +281,8 @@ def test_run_sql_current_answers_with_current_facts(kb):
     assert joined["rows"] == [["Acme", 1200.0], ["Beta", 500.0]]
 
 
-def test_current_keeps_disputed_rows_and_authorized_keeps_its_meaning(kb):
+def test_current_keeps_disputed_rows_and_authorized_keeps_its_meaning(tmp_path):
+    kb = _seed(tmp_path)
     k = kb.knowledge
     k.add_records("Budget", [{"month": "2025-01", "amount": 2500}], source={"title": "memo"}, on_conflict="flag")
     current = kb.run_sql("SELECT COUNT(*) FROM budget", datasource=KB, current=True)
