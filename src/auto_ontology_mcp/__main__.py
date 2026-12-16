@@ -296,9 +296,11 @@ def cmd_remove(args: argparse.Namespace) -> None:
 
 
 def cmd_export(args: argparse.Namespace) -> None:
-    out = _service().export_ontology(args.name, args.format, args.known_entities)
+    out = _service().export_ontology(args.name, args.format, args.known_entities, records=args.records)
     if out.get("known_entities_truncated"):
         print(f"known_entities cut: {out['known_entities_truncated']}", file=sys.stderr)
+    if out.get("records_truncated"):
+        print(f"records cut: {out['records_truncated']}", file=sys.stderr)
     if args.output:
         Path(args.output).write_text(out["document"], encoding="utf-8")
         print(f"Wrote {args.output}", file=sys.stderr)
@@ -457,6 +459,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--known-entities", action="store_true",
         help="list stored records first as known_entities, for Ontology Anything's --schema and --known-entities",
+    )
+    p.add_argument(
+        "--records", action="store_true",
+        help="add every record row with its fact status and history, as ingest_ontology_anything takes them back",
     )
     p.set_defaults(func=cmd_export)
 

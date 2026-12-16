@@ -41,7 +41,7 @@
 > auto-ontology-mcp trilogy ingest demo.json
 > ```
 >
-> Send what the store already knows back the other way: export it with `--known-entities` and give the one file to both flags, so the next extraction uses your entity and relation types and reuses the names and keys you saved.
+> Send what the store already knows back the other way: export it with `--known-entities` and give the one file to both flags, so the next extraction uses your entity and relation types and reuses the names and keys you saved. Only current records are listed there; superseded and retracted ones go to `retired_entities` with their successor, and a re-extracted old value comes back in `stale_facts` instead of overwriting the current fact. Add `--records` to carry every row with its status and history to another store through `trilogy ingest`.
 >
 > ```bash
 > auto-ontology-mcp export knowledge --format json --known-entities -o store.json
@@ -565,7 +565,7 @@ Model   27,500 KRW, from two receipts in IMG_2041.jpg.
 
 If a record in a batch is wrong (a date written as "last tuesday", an amount as "12%", an unknown column), nothing in the batch is saved and every problem is listed, so the model fixes and retries. Records that other records reference cannot be deleted, an entity with records is only dropped with `force`, and column types cannot change.
 
-Facts keep their history. `edit_records(..., "supersede")` keeps the old row as `superseded` next to the new one, `"retract"` keeps a withdrawn fact as `retracted`, and relations and passages do the same, so a plain `SUM` or `COUNT` would count them. `validate_sql` and `run_sql` warn when a query reads such a table with no condition on `_status` or `_valid_until`, with the row counts and the query rewritten for current facts (or for the date the question names). `run_sql` takes `current=true` to answer with what is true now, `authorized=true` to count only approved facts, and `policy="report"` for strict validation over authorized facts.
+Facts keep their history. `edit_records(..., "supersede")` keeps the old row as `superseded` next to the new one, `"retract"` keeps a withdrawn fact as `retracted`, and relations and passages do the same, so a plain `SUM` or `COUNT` would count them. `validate_sql` and `run_sql` warn when a query reads such a table with no condition on `_status` or `_valid_until`, with the row counts and the query rewritten for current facts (or for the date the question names). `run_sql` takes `current=true` to answer with what is true now, `authorized=true` to count only approved facts, and `policy="report"` for strict validation over authorized facts. Reloading a record matches its current version, and a value the record already left behind (an old row's or one in its history) is reported as `stale` instead of written back, unless the record names a later `_valid_from` or a `_status`. `export_ontology(records=true)` carries status, successors (by keys, not ids) and history to another store.
 
 ### Using it as an LLM Wiki
 
