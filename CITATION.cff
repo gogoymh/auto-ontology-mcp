@@ -4,7 +4,7 @@ cff-version: 1.2.0
 message: "If you use Auto Ontology MCP, please cite it as below."
 type: software
 title: "Auto Ontology MCP: A semantic layer your AI assistant builds and queries"
-abstract: "A semantic layer and personal knowledge base as an MCP server for Claude, ChatGPT and other MCP clients. Chapter III of the Ontology Trilogy, with Ontology Anything (I) and Meta Ontology Lean (II)."
+abstract: "NVIDIA Auto Ontology's semantic layer and a personal knowledge base as an MCP server for Claude, ChatGPT and other MCP clients. Chapter III of the Ontology Trilogy, with Ontology Anything (I) and Meta Ontology Lean (II)."
 authors:
   - family-names: "Yu"
     given-names: "Minhyeong"
@@ -18,11 +18,14 @@ keywords:
   - ontology
   - semantic-layer
   - text-to-sql
+  - claude
+  - chatgpt
 references:
   - type: software
     title: "Auto Ontology"
     authors:
-      - name: "NVIDIA Corporation"
+      - name: "NVIDIA CORPORATION & AFFILIATES"
     license: Apache-2.0
     url: "https://github.com/NVIDIA/auto-ontology"
     repository-code: "https://github.com/NVIDIA/auto-ontology"
+    notes: "Auto Ontology MCP is a derivative work of NVIDIA Auto Ontology; NOTICE lists the adapted files."
