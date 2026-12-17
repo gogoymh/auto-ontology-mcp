@@ -191,3 +191,66 @@ async def test_a_rejected_relation_fails_the_save(settings, monkeypatch, relatio
     async with Client(build_server(settings, OntologyService(settings))) as client:
         with pytest.raises(ToolError):
             await client.call_tool("save_concept", {"name": "Person", "relations": [{"relation": relation, "target": "Employee"}]})
+
+
+def _derived_export(*, counts: dict[str, int] | None = None) -> dict:
+    """An export of 'meta-ontology export --to auto-ontology-mcp' since MOL-114: the lists plus derived_from."""
+    relation = {"name": "Person", "relation": "same_as", "target": "Employee",
+                "description": "Checked by meta-ontology: match.", "evidence": "Same staff.", "proof_id": "check_sound"}
+    join = {"source": "persons.name", "target": "employees.name", "description": "Same things.", "proof_id": "check_sound"}
+    skipped = {"source": "Person", "target": "Staff", "reason": "no shared key column"}
+    return {
+        "save_concept": [{"name": "Person", "relations": [{k: relation[k] for k in ("relation", "target", "description", "evidence")}]}],
+        "set_relationship": [{"action": "add", **{k: join[k] for k in ("source", "target", "description")}}],
+        "term_relations": [relation],
+        "relationships": [join],
+        "skipped": [skipped],
+        "fact_conflicts": [],
+        "derived_from": {
+            "derived": True,
+            "tool": "meta-ontology 0.9.0",
+            "from": {"file": "out/report.json", "sha256": "ab" * 32},
+            "sources": [{"file": "groupA/people.ttl", "sha256": "cd" * 32}, {"file": "groupB/staff.ttl", "sha256": "ef" * 32}],
+            "counts": counts or {"report_mappings": 2, "save_concept": 1, "set_relationship": 1, "skipped": 1},
+        },
+    }
+
+
+async def test_apply_lean_mappings_derived_from_comes_back(settings):
+    """MOL-114 labels every export with what it was made from; the apply result keeps that label and the skipped joins."""
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        await _groups(client)
+        res = (await client.call_tool("apply_lean_mappings", {"mappings": json.dumps(_derived_export())})).data
+    derived = res["derived_from"]
+    assert derived["tool"] == "meta-ontology 0.9.0"
+    assert derived["report"] == {"file": "out/report.json", "sha256": "ab" * 32}
+    assert derived["sources"] == [{"file": "groupA/people.ttl", "sha256": "cd" * 32},
+                                  {"file": "groupB/staff.ttl", "sha256": "ef" * 32}]
+    assert derived["counts_match"] is True
+    assert res["joins_skipped"] == [{"source": "Person", "target": "Staff", "reason": "no shared key column"}]
+    assert not res.get("warnings"), res.get("warnings")
+    assert len(res["mapping_verification"]["relations_applied"]) == 1
+
+
+async def test_apply_lean_mappings_warns_when_counts_disagree(settings):
+    """An export edited or cut after meta-ontology wrote it no longer matches its own counts: say so, name the list."""
+    export = _derived_export(counts={"report_mappings": 3, "save_concept": 2, "set_relationship": 1, "skipped": 1})
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        await _groups(client)
+        res = (await client.call_tool("apply_lean_mappings", {"mappings": json.dumps(export)})).data
+    assert res["derived_from"]["counts_match"] is False
+    warnings = res["warnings"]
+    assert len(warnings) == 1, warnings
+    assert "save_concept" in warnings[0] and "2" in warnings[0] and "1" in warnings[0]
+    assert "meta-ontology provenance" in warnings[0]
+
+
+async def test_apply_lean_mappings_without_derived_from_is_unchanged(settings):
+    """Exports from before MOL-114 carry no derived_from: no label, no warning."""
+    export = _derived_export()
+    del export["derived_from"]
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        await _groups(client)
+        res = (await client.call_tool("apply_lean_mappings", {"mappings": json.dumps(export)})).data
+    assert "derived_from" not in res
+    assert not res.get("warnings")

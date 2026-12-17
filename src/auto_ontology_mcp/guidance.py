@@ -103,7 +103,8 @@ _SHARE = """\
 Ontology Trilogy: ingest_ontology_anything takes the JSON of 'ontology-anything -f \
 auto_ontology_mcp' as is (a same document is deduplicated, a revised one returns its source_id \
 for revalidate_impacted); apply_lean_mappings takes the mappings proved in Meta Ontology Lean \
-and reports mapping and live-data verification apart. Records match the current version of a \
+and reports mapping and live-data verification apart, with the report and source files the \
+export was made from (derived_from) and a warning when the export was changed after it. Records match the current version of a \
 superseded or retracted fact, and an older value from an old document is not written back: it \
 comes back in stale_facts. When it is a real change, apply it with edit_records supersede (or \
 send it with a later _valid_from). export_ontology(records=true) moves records with their status \
