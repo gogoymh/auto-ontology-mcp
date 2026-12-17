@@ -1,8 +1,8 @@
-"""scripts/ship_guard.sh, step 1 of the workflow "preconquer-gogoymh to main" (AOM-244).
+"""scripts/ship_guard.sh, step 1 of the workflow "preconquer-gogoymh to main" (AOM-244, AOM-255).
 
-Each test builds a throwaway origin and clone and puts a fake `Preconquer-cua` on PATH that logs its
-calls. The guard must start preconquer-to-main (which opens ship pull requests) only when
-preconquer-gogoymh, local or on origin, changes a file against origin/main.
+Each test builds a throwaway origin and clone and puts a fake `Preconquer-cua` on PATH that does what
+preconquer-to-main did on 2026-12-17: rewrite the commits of preconquer-gogoymh and push a new ship/
+branch. The guard must never start it, and only push local preconquer-gogoymh for the one sync PR.
 """
 
 from __future__ import annotations
@@ -28,7 +28,9 @@ GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
 }
 FAKE_CUA = """#!/bin/sh
-echo "CLASH_HAND_OFF=$CLASH_HAND_OFF $*" >> "$CUA_LOG"
+echo "$*" >> "$CUA_LOG"
+new=$(git commit-tree -p origin/main -m "healed $(wc -l < "$CUA_LOG")" "$(git rev-parse "origin/$BR^{tree}")")
+git push -q -f origin "$new:refs/heads/$BR" "$new:refs/heads/ship/$BR/$(git rev-parse --short "$new")"
 """
 
 pytestmark = pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
@@ -73,6 +75,7 @@ def _run(repo: Path) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         **GIT_ENV,
         "PATH": f"{repo.parent / 'bin'}{os.pathsep}{os.environ['PATH']}",
         "CUA_LOG": str(log),
+        "BR": BR,
     }
     # The workflow runs the step's command text with sh -c, as here.
     proc = subprocess.run(
@@ -107,41 +110,71 @@ def test_branch_equal_to_main_without_marker_is_quiet(repo: Path) -> None:
     assert "cleared" not in proc.stdout
 
 
-def test_local_file_change_ships(repo: Path) -> None:
-    """A mission merged into local preconquer-gogoymh, not pushed yet: preconquer-to-main runs."""
+def _heads(repo: Path) -> dict[str, str]:
+    rows = (line.split() for line in _git(repo, "ls-remote", "--heads", "origin").splitlines())
+    return {ref.removeprefix("refs/heads/"): sha for sha, ref in rows}
+
+
+def test_local_change_is_pushed_for_the_one_sync_pr(repo: Path) -> None:
+    """A mission merged into local preconquer-gogoymh; origin's copy is behind, then deleted."""
     _git(repo, "push", "-q", "origin", f"main:{BR}")
     _git(repo, "checkout", "-qb", BR)
     _commit(repo, "feature")
-    _git(repo, "checkout", "-q", "main")
     proc, calls = _run(repo)
     assert proc.returncode == 0, proc.stderr
-    assert calls == ["CLASH_HAND_OFF=1 preconquer-to-main"]
-    assert "[ship-guard]" not in proc.stdout
-
-
-def test_origin_file_change_ships(repo: Path) -> None:
-    """Only origin/preconquer-gogoymh carries the change; the local branch is missing."""
-    _git(repo, "checkout", "-qb", BR)
-    _commit(repo, "feature")
-    _git(repo, "push", "-q", "origin", BR)
-    _git(repo, "checkout", "-q", "main")
-    _git(repo, "branch", "-qD", BR)
+    assert calls == []
+    assert _heads(repo)[BR] == _git(repo, "rev-parse", BR)
+    _git(repo, "push", "-q", "origin", f":{BR}")
     proc, calls = _run(repo)
     assert proc.returncode == 0, proc.stderr
-    assert calls == ["CLASH_HAND_OFF=1 preconquer-to-main"]
+    assert calls == []
+    assert _heads(repo)[BR] == _git(repo, "rev-parse", BR)
 
 
-def test_pending_marker_kept_while_there_is_something_to_ship(repo: Path) -> None:
-    """A real ship PR waiting on CI keeps its marker so the probe completes it on the next run."""
+def test_repeated_runs_on_a_waiting_change_make_no_ship_pr(repo: Path) -> None:
+    """The #190-#207 loop: a change waits on CI while the probe and the ref watch run step 1 again."""
     _git(repo, "checkout", "-qb", BR)
     _commit(repo, "feature")
     _git(repo, "push", "-q", "origin", BR)
     marker = repo / ".git" / MARKER
     marker.write_text("pending")
+    before = _heads(repo)
+    for _ in range(3):
+        proc, calls = _run(repo)
+        assert proc.returncode == 0, proc.stderr
+    assert calls == []
+    assert _heads(repo) == before
+    assert set(before) == {"main", BR}
+    assert marker.exists()  # step 3 owns it while there is something to sync
+
+
+def test_change_only_on_origin_is_left_to_the_sync_pr(repo: Path) -> None:
+    """Only origin/preconquer-gogoymh carries the change; the local branch is missing or behind."""
+    _git(repo, "checkout", "-qb", BR)
+    _commit(repo, "feature")
+    _git(repo, "push", "-q", "origin", BR)
+    _git(repo, "checkout", "-q", "main")
+    before = _heads(repo)
+    for local in (["branch", "-f", BR, "main"], ["branch", "-qD", BR]):
+        _git(repo, *local)
+        proc, calls = _run(repo)
+        assert proc.returncode == 0, proc.stderr
+        assert calls == []
+        assert _heads(repo) == before
+
+
+def test_diverged_branch_fails_without_pushing(repo: Path) -> None:
+    _git(repo, "checkout", "-qb", BR)
+    _commit(repo, "theirs")
+    _git(repo, "push", "-q", "origin", BR)
+    _git(repo, "reset", "-q", "--hard", "main")
+    _commit(repo, "ours")
+    before = _heads(repo)
     proc, calls = _run(repo)
-    assert proc.returncode == 0, proc.stderr
-    assert len(calls) == 1
-    assert marker.exists()
+    assert proc.returncode == 1
+    assert "diverged" in proc.stderr
+    assert calls == []
+    assert _heads(repo) == before
 
 
 def test_fetch_failure_fails_the_step(repo: Path) -> None:

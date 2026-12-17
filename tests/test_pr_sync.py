@@ -2,6 +2,7 @@
 
 Each test builds a throwaway origin and clone and puts a fake `gh` on PATH that logs its calls and,
 like GitHub, refuses `pr create` when the head branch is missing or has no commits ahead of main.
+GH_OPEN_PR, GH_STATE and GH_CHECKS set the open pull request, its merge state and its check buckets.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "pr_sync.sh"
 BR = "preconquer-gogoymh"
+MARKER = f"preconquer-pending-sync-{BR}"
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "t",
     "GIT_AUTHOR_EMAIL": "t@t",
@@ -28,7 +30,7 @@ GIT_ENV = {
 FAKE_GH = """#!/bin/sh
 echo "$*" >> "$GH_LOG"
 case "$1 $2" in
-  "pr list") exit 0 ;;
+  "pr list") [ -z "$GH_OPEN_PR" ] || echo "$GH_OPEN_PR" ;;
   "pr create")
     if ! git rev-parse -q --verify "refs/remotes/origin/$PR_SYNC_BRANCH" >/dev/null \\
        || [ "$(git rev-list --count origin/main..origin/$PR_SYNC_BRANCH)" -eq 0 ]; then
@@ -36,7 +38,9 @@ case "$1 $2" in
       exit 1
     fi
     echo "https://example.invalid/pull/1" ;;
-  "pr view") echo BLOCKED ;;
+  "pr view") echo "${GH_STATE:-BLOCKED}" ;;
+  "pr checks") echo "$GH_CHECKS" ;;
+  "pr merge") git push -q origin "origin/$PR_SYNC_BRANCH:main" && git push -q origin ":$PR_SYNC_BRANCH" ;;
 esac
 """
 
@@ -72,7 +76,7 @@ def repo(tmp_path: Path) -> Path:
     return clone
 
 
-def _run(repo: Path) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _run(repo: Path, **gh: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     log = repo.parent / "gh.log"
     env = {
         **os.environ,
@@ -80,6 +84,7 @@ def _run(repo: Path) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         "PATH": f"{repo.parent / 'bin'}{os.pathsep}{os.environ['PATH']}",
         "GH_LOG": str(log),
         "PR_SYNC_BRANCH": BR,
+        **gh,
     }
     proc = subprocess.run(
         ["bash", str(SCRIPT)], cwd=repo, env=env, capture_output=True, text=True, timeout=60
@@ -121,3 +126,69 @@ def test_branch_ahead_of_main_opens_pull_request(repo: Path) -> None:
     assert "[pr-sync] opened PR: https://example.invalid/pull/1" in proc.stdout
     assert any(c.startswith(f"pr create --base main --head {BR}") for c in calls)
     assert "is BLOCKED" in proc.stdout
+
+
+@pytest.fixture
+def waiting(repo: Path) -> Path:
+    """A clone whose origin/preconquer-gogoymh carries one change that main lacks."""
+    _git(repo, "checkout", "-qb", BR)
+    _commit(repo, "c")
+    _git(repo, "push", "-q", "origin", BR)
+    return repo
+
+
+def test_waiting_pull_request_is_reused_and_marked_pending(waiting: Path) -> None:
+    """AOM-255: runs while CI is busy reuse the one pull request; the marker brings the next run."""
+    marker = waiting / ".git" / MARKER
+    for _ in range(3):
+        proc, calls = _run(waiting, GH_OPEN_PR="7", GH_CHECKS="pass pending")
+        assert proc.returncode == 0, proc.stderr
+        assert "PR #7 already open" in proc.stdout
+        assert "sync pull request #7 into main waits on required checks" in marker.read_text()
+    assert not any(c.startswith(("pr create", "pr merge")) for c in calls)
+
+
+@pytest.mark.parametrize("gh", [{"GH_CHECKS": "fail pass"}, {"GH_CHECKS": "cancel"}, {"GH_STATE": "DIRTY"}])
+def test_failed_checks_clear_the_marker(waiting: Path, gh: dict[str, str]) -> None:
+    marker = waiting / ".git" / MARKER
+    marker.write_text("pending")
+    proc, calls = _run(waiting, GH_OPEN_PR="7", **gh)
+    assert proc.returncode == 0, proc.stderr
+    assert "left open, not retried" in proc.stdout
+    assert not marker.exists()
+    assert not any(c.startswith("pr merge") for c in calls)
+
+
+def test_pull_request_without_running_checks_is_retried_once(waiting: Path) -> None:
+    """CI needs a moment to register; a pull request no check ever reports on must not loop."""
+    marker = waiting / ".git" / MARKER
+    _run(waiting, GH_OPEN_PR="7", GH_CHECKS="")
+    assert marker.exists()
+    proc, _ = _run(waiting, GH_OPEN_PR="7", GH_CHECKS="")
+    assert proc.returncode == 0, proc.stderr
+    assert not marker.exists()
+
+
+def test_clean_pull_request_merges_and_clears_the_marker(waiting: Path) -> None:
+    marker = waiting / ".git" / MARKER
+    marker.write_text("pending")
+    proc, calls = _run(waiting, GH_OPEN_PR="7", GH_STATE="CLEAN")
+    assert proc.returncode == 0, proc.stderr
+    assert "pr merge 7 --merge" in calls
+    assert not marker.exists()
+    assert (waiting / "c").read_text() == "c"
+    assert "c" in _git(waiting, "ls-tree", "--name-only", "origin/main").split()
+
+
+def test_branch_main_has_passed_is_fast_forwarded(repo: Path) -> None:
+    """A pull request merged straight into main reaches local and origin preconquer-gogoymh."""
+    _git(repo, "push", "-q", "origin", f"main:{BR}")
+    _commit(repo, "b")
+    _git(repo, "push", "-q", "origin", "main")
+    _git(repo, "checkout", "-q", "-B", BR, f"origin/{BR}")
+    proc, calls = _run(repo)
+    assert proc.returncode == 0, proc.stderr
+    main = _git(repo, "rev-parse", "origin/main")
+    assert _git(repo, "rev-parse", BR) == main
+    assert _git(repo, "ls-remote", "origin", f"refs/heads/{BR}").split()[0] == main
+    assert not any(c.startswith("pr create") for c in calls)
