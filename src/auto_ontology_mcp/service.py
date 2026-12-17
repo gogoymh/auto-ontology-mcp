@@ -181,6 +181,8 @@ class OntologyService:
         # Documents are rebuilt per search today; one entry per datasource, keyed on the store's
         # revision, removes the rebuild without ever serving a stale set.
         self._docs_cache: dict[str, tuple[int, list[Any]]] = {}
+        # validate_sql's catalog rows per datasource, keyed on the same revision.
+        self._validator_cache: dict[str, tuple[int, tuple[list[dict[str, Any]], ...]]] = {}
         # The last RECENT_RESULTS run_sql results as the client saw them (PII masked), so check_answer
         # can hold an answer against its query_id without running the query again.
         self._recent: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -2574,13 +2576,36 @@ class OntologyService:
         """Every table and view a query on *ds* can read."""
         return self.store.tables(ds["id"]) + builtin_tables(ds.get("dialect"))
 
+    def _validator_inputs(self, ds: dict[str, Any]) -> tuple[list[dict[str, Any]], ...]:
+        """The catalog rows a Validator reads, cached per store revision as _docs is.
+
+        Reading them took four store connections per validate_sql, about half its time. The revision
+        moves with every committed write, so a cached set is never stale; the knowledge datasource
+        also reads the knowledge store, which the revision does not track, so it is read anew.
+        """
+        cacheable = not self.knowledge.is_knowledge(ds)
+        revision = self.store.revision() if cacheable else 0
+        cached = self._validator_cache.get(ds["id"]) if cacheable else None
+        if cached is not None and cached[0] == revision:
+            return cached[1]
+        inputs = (
+            self._query_columns(ds),
+            self.store.relationships(ds["id"], ("accepted", "proposed", "rejected")),
+            self.store.attributes_for_datasource(ds["id"]),
+            self.store.sql_attributes_for_datasource(ds["id"]),
+        )
+        if cacheable:
+            self._validator_cache[ds["id"]] = (revision, inputs)
+        return inputs
+
     def _validator(self, ds: dict[str, Any]) -> Validator:
+        columns, relationships, attributes, sql_attributes = self._validator_inputs(ds)
         return Validator(
             dialect=self.dialect(ds),
-            catalog_columns=self._query_columns(ds),
-            relationships=self.store.relationships(ds["id"], ("accepted", "proposed", "rejected")),
-            attributes=self.store.attributes_for_datasource(ds["id"]),
-            sql_attributes=self.store.sql_attributes_for_datasource(ds["id"]),
+            catalog_columns=columns,
+            relationships=relationships,
+            attributes=attributes,
+            sql_attributes=sql_attributes,
             run=lambda q: self._run(ds, q, max_rows=1000),
             builtin_tables=builtin_sources(ds.get("dialect")),
             history=self.knowledge.history_probe(ds),
