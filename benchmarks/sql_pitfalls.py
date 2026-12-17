@@ -33,7 +33,7 @@ from auto_ontology_mcp.demo import build_demo_database
 from auto_ontology_mcp.service import OntologyService
 
 ITEMS_PATH = Path(__file__).resolve().parent / "sql_pitfalls.json"
-SETS = ("dev", "holdout", "blind")
+SETS = ("dev", "holdout", "blind", "blind2")
 
 # Joins a person reviews once per database, as the benchmark of the demo does (tasks.json "setup").
 DEMO_REVIEW: tuple[dict[str, Any], ...] = (

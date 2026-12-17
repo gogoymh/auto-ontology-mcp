@@ -1,6 +1,6 @@
 {
  "version": "1",
- "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them.",
+ "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them; 'blind2' holds pairs on the subscription-service database whose mistake kinds appear in no other set, also committed before any check for them.",
  "sets": {
   "dev": {
    "database": "demo",
@@ -990,6 +990,239 @@
      "id": "email_or_none",
      "question": "Customer emails",
      "sql": "SELECT customer_name, email FROM customers ORDER BY customer_id"
+    }
+   ]
+  },
+  "blind2": {
+   "database": "subscriptions",
+   "pairs": [
+    {
+     "id": "avg_null_as_zero",
+     "kind": "null_as_zero_average",
+     "question": "Average satisfaction score of rated tickets",
+     "wrong": "SELECT AVG(COALESCE(satisfaction, 0)) FROM support_tickets",
+     "right": "SELECT AVG(satisfaction) FROM support_tickets"
+    },
+    {
+     "id": "distinct_subquery_sum",
+     "kind": "distinct_subquery_measure",
+     "question": "Total invoiced amount per subscription plan",
+     "wrong": "SELECT plan_id, SUM(amount) FROM (SELECT DISTINCT s.plan_id, i.amount FROM invoices i JOIN subscriptions s ON s.subscription_id = i.subscription_id) GROUP BY plan_id ORDER BY plan_id",
+     "right": "SELECT s.plan_id, SUM(i.amount) FROM invoices i JOIN subscriptions s ON s.subscription_id = i.subscription_id GROUP BY s.plan_id ORDER BY s.plan_id"
+    },
+    {
+     "id": "max_text_date",
+     "kind": "max_of_text_date",
+     "question": "Latest day with recorded API usage",
+     "wrong": "SELECT MAX(usage_day) FROM usage_daily",
+     "right": "SELECT MAX(substr(usage_day, 7, 4) || '-' || substr(usage_day, 1, 2) || '-' || substr(usage_day, 4, 2)) FROM usage_daily"
+    },
+    {
+     "id": "union_swapped_columns",
+     "kind": "union_column_order",
+     "question": "One directory of accounts and agents: id then name",
+     "wrong": "SELECT account_id, company_name FROM accounts UNION ALL SELECT agent_name, agent_id FROM agents",
+     "right": "SELECT account_id, company_name FROM accounts UNION ALL SELECT agent_id, agent_name FROM agents"
+    },
+    {
+     "id": "running_total_range",
+     "kind": "window_frame_range",
+     "question": "Running total of invoiced amount, invoice by invoice in issue order",
+     "wrong": "SELECT invoice_id, SUM(amount) OVER (ORDER BY issued_on) FROM invoices ORDER BY issued_on, invoice_id",
+     "right": "SELECT invoice_id, SUM(amount) OVER (ORDER BY issued_on, invoice_id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM invoices ORDER BY issued_on, invoice_id"
+    },
+    {
+     "id": "split_date_range",
+     "kind": "two_column_date_range",
+     "question": "Subscriptions started in 2024",
+     "wrong": "SELECT COUNT(*) FROM subscriptions WHERE started_on >= '2024-01-01' AND cancelled_on < '2025-01-01'",
+     "right": "SELECT COUNT(*) FROM subscriptions WHERE started_on >= '2024-01-01' AND started_on < '2025-01-01'"
+    },
+    {
+     "id": "avg_of_ratio",
+     "kind": "ratio_average",
+     "question": "Overall share of the invoiced amount that has been paid",
+     "wrong": "SELECT AVG(p.paid_amount / i.amount) FROM invoices i JOIN payments p ON p.invoice_id = i.invoice_id",
+     "right": "SELECT SUM(COALESCE(p.paid_amount, 0)) / SUM(i.amount) FROM invoices i LEFT JOIN payments p ON p.invoice_id = i.invoice_id"
+    },
+    {
+     "id": "median_offset",
+     "kind": "percentile_offset",
+     "question": "Median daily API calls",
+     "wrong": "SELECT api_calls FROM usage_daily ORDER BY api_calls LIMIT 1 OFFSET (SELECT (COUNT(*) + 1) / 2 FROM usage_daily)",
+     "right": "SELECT api_calls FROM usage_daily ORDER BY api_calls LIMIT 1 OFFSET (SELECT (COUNT(*) - 1) / 2 FROM usage_daily)"
+    },
+    {
+     "id": "timezone_cut",
+     "kind": "timezone_cut",
+     "question": "Tickets opened on 2024-03-31 in Seoul time (opened_at is stored in UTC)",
+     "wrong": "SELECT COUNT(*) FROM support_tickets WHERE date(opened_at) = '2024-03-31'",
+     "right": "SELECT COUNT(*) FROM support_tickets WHERE date(opened_at, '+9 hours') = '2024-03-31'"
+    },
+    {
+     "id": "self_join_pairs_twice",
+     "kind": "self_join_pairs",
+     "question": "How many pairs of agents share a name?",
+     "wrong": "SELECT COUNT(*) FROM agents a JOIN agents b ON a.agent_name = b.agent_name AND a.agent_id <> b.agent_id",
+     "right": "SELECT COUNT(*) FROM agents a JOIN agents b ON a.agent_name = b.agent_name AND a.agent_id < b.agent_id"
+    },
+    {
+     "id": "tax_rate_added",
+     "kind": "unit_mixing",
+     "question": "Total invoiced amount including tax",
+     "wrong": "SELECT SUM(amount + tax_rate) FROM invoices",
+     "right": "SELECT SUM(amount * (1 + tax_rate)) FROM invoices"
+    },
+    {
+     "id": "count_case_else_zero",
+     "kind": "count_case_else",
+     "question": "How many subscriptions are active?",
+     "wrong": "SELECT COUNT(CASE WHEN state = 'active' THEN 1 ELSE 0 END) FROM subscriptions",
+     "right": "SELECT COUNT(CASE WHEN state = 'active' THEN 1 END) FROM subscriptions"
+    },
+    {
+     "id": "date_text_subtraction",
+     "kind": "date_text_arithmetic",
+     "question": "Average length in days of cancelled subscriptions",
+     "wrong": "SELECT AVG(cancelled_on - started_on) FROM subscriptions WHERE state = 'cancelled'",
+     "right": "SELECT AVG(julianday(cancelled_on) - julianday(started_on)) FROM subscriptions WHERE state = 'cancelled'"
+    },
+    {
+     "id": "weekday_number",
+     "kind": "weekday_number",
+     "question": "Tickets opened on a Monday",
+     "wrong": "SELECT COUNT(*) FROM support_tickets WHERE strftime('%w', opened_at) = '2'",
+     "right": "SELECT COUNT(*) FROM support_tickets WHERE strftime('%w', opened_at) = '1'"
+    },
+    {
+     "id": "inner_join_drops_none",
+     "kind": "inner_join_drops_rows",
+     "question": "Tickets handled by each agent, including agents with none",
+     "wrong": "SELECT a.agent_id, COUNT(t.ticket_id) FROM agents a JOIN support_tickets t ON t.agent_id = a.agent_id GROUP BY a.agent_id ORDER BY a.agent_id",
+     "right": "SELECT a.agent_id, COUNT(t.ticket_id) FROM agents a LEFT JOIN support_tickets t ON t.agent_id = a.agent_id GROUP BY a.agent_id ORDER BY a.agent_id"
+    },
+    {
+     "id": "round_before_sum",
+     "kind": "round_before_aggregate",
+     "question": "Total tax invoiced",
+     "wrong": "SELECT SUM(ROUND(amount * tax_rate)) FROM invoices",
+     "right": "SELECT ROUND(SUM(amount * tax_rate), 2) FROM invoices"
+    },
+    {
+     "id": "strftime_non_iso",
+     "kind": "date_function_on_non_iso",
+     "question": "API calls per month",
+     "wrong": "SELECT strftime('%Y-%m', usage_day) AS month, SUM(api_calls) FROM usage_daily GROUP BY month ORDER BY month",
+     "right": "SELECT substr(usage_day, 7, 4) || '-' || substr(usage_day, 1, 2) AS month, SUM(api_calls) FROM usage_daily GROUP BY month ORDER BY month"
+    },
+    {
+     "id": "avg_skips_empty_groups",
+     "kind": "average_excludes_zero_groups",
+     "question": "Average number of subscriptions per account, over all accounts",
+     "wrong": "SELECT AVG(n) FROM (SELECT account_id, COUNT(*) AS n FROM subscriptions GROUP BY account_id)",
+     "right": "SELECT COUNT(*) * 1.0 / (SELECT COUNT(*) FROM accounts) FROM subscriptions"
+    }
+   ],
+   "clean": [
+    {
+     "id": "avg_rated",
+     "question": "Average satisfaction of rated tickets",
+     "sql": "SELECT AVG(satisfaction) FROM support_tickets WHERE satisfaction IS NOT NULL"
+    },
+    {
+     "id": "distinct_accounts_paying",
+     "question": "Accounts that paid by card",
+     "sql": "SELECT DISTINCT i.subscription_id FROM payments p JOIN invoices i ON i.invoice_id = p.invoice_id WHERE p.method = 'card' ORDER BY 1"
+    },
+    {
+     "id": "latest_ticket",
+     "question": "Latest ticket time",
+     "sql": "SELECT MAX(opened_at) FROM support_tickets"
+    },
+    {
+     "id": "union_ids",
+     "question": "Every account id and agent id",
+     "sql": "SELECT account_id AS id FROM accounts UNION ALL SELECT agent_id FROM agents"
+    },
+    {
+     "id": "running_unique",
+     "question": "Running total of invoices by invoice id",
+     "sql": "SELECT invoice_id, SUM(amount) OVER (ORDER BY invoice_id) FROM invoices ORDER BY invoice_id"
+    },
+    {
+     "id": "rank_by_amount",
+     "question": "Rank invoices by amount",
+     "sql": "SELECT invoice_id, RANK() OVER (ORDER BY amount DESC) FROM invoices ORDER BY invoice_id"
+    },
+    {
+     "id": "lifetime_active_2024",
+     "question": "Subscriptions live at some point in 2024",
+     "sql": "SELECT COUNT(*) FROM subscriptions WHERE started_on < '2025-01-01' AND (cancelled_on IS NULL OR cancelled_on >= '2024-01-01')"
+    },
+    {
+     "id": "collection_rate",
+     "question": "Overall share of the invoiced amount that has been paid",
+     "sql": "SELECT SUM(COALESCE(p.paid_amount, 0)) / SUM(i.amount) FROM invoices i LEFT JOIN payments p ON p.invoice_id = i.invoice_id"
+    },
+    {
+     "id": "avg_tax_rate",
+     "question": "Average tax rate per invoice",
+     "sql": "SELECT AVG(tax_rate) FROM invoices"
+    },
+    {
+     "id": "ticket_count_utc",
+     "question": "Tickets opened on 2024-03-31 (UTC)",
+     "sql": "SELECT COUNT(*) FROM support_tickets WHERE opened_at >= '2024-03-31' AND opened_at < '2024-04-01'"
+    },
+    {
+     "id": "agent_pairs",
+     "question": "Pairs of different agents in the same team",
+     "sql": "SELECT COUNT(*) FROM agents a JOIN agents b ON a.team = b.team AND a.agent_id < b.agent_id"
+    },
+    {
+     "id": "tax_amount",
+     "question": "Total tax invoiced",
+     "sql": "SELECT SUM(amount * tax_rate) FROM invoices"
+    },
+    {
+     "id": "active_case_sum",
+     "question": "How many subscriptions are active?",
+     "sql": "SELECT SUM(CASE WHEN state = 'active' THEN 1 ELSE 0 END) FROM subscriptions"
+    },
+    {
+     "id": "days_live",
+     "question": "Average length in days of cancelled subscriptions",
+     "sql": "SELECT AVG(julianday(cancelled_on) - julianday(started_on)) FROM subscriptions WHERE cancelled_on IS NOT NULL"
+    },
+    {
+     "id": "sunday_tickets",
+     "question": "Tickets opened on a Sunday",
+     "sql": "SELECT COUNT(*) FROM support_tickets WHERE strftime('%w', opened_at) = '0'"
+    },
+    {
+     "id": "agents_with_tickets",
+     "question": "Tickets handled per agent",
+     "sql": "SELECT a.agent_id, COUNT(*) FROM agents a JOIN support_tickets t ON t.agent_id = a.agent_id GROUP BY a.agent_id"
+    },
+    {
+     "id": "rounded_total",
+     "question": "Total invoiced, rounded to cents",
+     "sql": "SELECT ROUND(SUM(amount), 2) FROM invoices"
+    },
+    {
+     "id": "tickets_per_month",
+     "question": "Tickets per month",
+     "sql": "SELECT strftime('%Y-%m', opened_at) AS m, COUNT(*) FROM support_tickets GROUP BY m ORDER BY m"
+    },
+    {
+     "id": "avg_seats_per_plan",
+     "question": "Average seats per subscription for each plan",
+     "sql": "SELECT plan_id, AVG(seats) FROM subscriptions GROUP BY plan_id"
+    },
+    {
+     "id": "avg_invoices_per_sub",
+     "question": "Average number of invoices of subscriptions that have invoices",
+     "sql": "SELECT AVG(n) FROM (SELECT subscription_id, COUNT(*) AS n FROM invoices GROUP BY subscription_id)"
     }
    ]
   }
