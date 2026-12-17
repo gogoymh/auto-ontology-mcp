@@ -22,6 +22,10 @@ logger = logging.getLogger(__name__)
 
 OA_KEYS = ("source", "entities", "records", "concepts", "passages", "glossary", "held")
 LEAN_KEYS = ("term_relations", "relationships", "joins")
+# derived_from.counts of a Meta Ontology Lean export (MOL-114) -> the lists of the export that hold that many items
+LEAN_COUNTED = {"save_concept": ("save_concept", "term_relations"),
+                "set_relationship": ("set_relationship", "relationships"),
+                "skipped": ("skipped",)}
 
 
 def _need(items: Any, where: str, keys: tuple[str, ...], fix: str) -> None:
@@ -66,6 +70,8 @@ def parse_payload(text: str | dict[str, Any], kind: str) -> dict[str, Any]:
                 raise OntologyError(f"term_relations[{i}] is missing name (the source Term).")
         _need(data.get("relationships"), "relationships", ("source", "target"), "Each needs source and target as 'table.column'.")
         _need(data.get("joins"), "joins", ("source", "target"), "Each needs source and target as 'table.column'.")
+        if data.get("derived_from") is not None and not isinstance(data["derived_from"], dict):
+            raise OntologyError("derived_from must be an object, as 'meta-ontology export' writes it. Pass the export unchanged.")
     else:
         if data.get("source") is not None and not isinstance(data["source"], dict):
             raise OntologyError("source must be an object such as {\"title\": ..., \"uri\": ...}.")
@@ -220,6 +226,47 @@ def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) ->
     }
 
 
+def _lean_derived_from(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+    """The export's derived_from label (report and source fingerprints) and a warning per count it no longer matches."""
+    label = payload.get("derived_from")
+    if not label:
+        return None, []
+    counts = label.get("counts") if isinstance(label.get("counts"), dict) else {}
+    warnings: list[str] = []
+    for key, lists in LEAN_COUNTED.items():
+        want = counts.get(key)
+        if not isinstance(want, int):
+            continue
+        held = {name: len(payload[name]) for name in lists if isinstance(payload.get(name), list)}
+        off = {name: n for name, n in held.items() if n != want}
+        if off:
+            have = ", ".join(f"{name} holds {n}" for name, n in off.items())
+            warnings.append(
+                f"derived_from counts {want} {key} entries but {have}: the export was changed after meta-ontology wrote it. "
+                "Export it again from the report, and run 'meta-ontology provenance <export> --folder <ontologies>' "
+                "to see whether a source changed."
+            )
+    report = label.get("from") if isinstance(label.get("from"), dict) else None
+    sources = [
+        {"file": s.get("file"), "sha256": s.get("sha256")}
+        for s in label.get("sources") or [] if isinstance(s, dict)
+    ]
+    derived = {
+        "tool": label.get("tool"),
+        "report": {"file": report.get("file"), "sha256": report.get("sha256")} if report else None,
+        "sources": sources,
+        "counts": counts,
+        "counts_match": not warnings,
+    }
+    logger.info(
+        "apply_lean_mappings: export of %s from %s (%d sources), counts_match=%s",
+        derived["tool"], (derived["report"] or {}).get("file"), len(sources), not warnings,
+    )
+    for w in warnings:
+        logger.warning("apply_lean_mappings: %s", w)
+    return derived, warnings
+
+
 def apply_meta_ontology_lean(
     svc: "OntologyService",
     payload: dict[str, Any],
@@ -229,6 +276,7 @@ def apply_meta_ontology_lean(
     """Apply Meta Ontology Lean checked mappings (term relations + joins) and separate mapping vs data verification."""
     k = svc.knowledge
     ds = svc.ds(datasource)
+    derived, warnings = _lean_derived_from(payload)
 
     relations_applied: list[dict[str, Any]] = []
     for rel in payload.get("term_relations") or []:
@@ -287,7 +335,7 @@ def apply_meta_ontology_lean(
             ),
         })
 
-    return {
+    result: dict[str, Any] = {
         "stage": "meta_ontology_lean_apply",
         "datasource": ds["name"],
         "mapping_verification": {
@@ -300,6 +348,14 @@ def apply_meta_ontology_lean(
             "checked_joins": data_checks,
         },
     }
+    skipped = [s for s in payload.get("skipped") or [] if isinstance(s, dict)]
+    if skipped:
+        result["joins_skipped"] = [{"source": s.get("source"), "target": s.get("target"), "reason": s.get("reason")} for s in skipped]
+    if derived is not None:
+        result["derived_from"] = derived
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def query_trilogy(
