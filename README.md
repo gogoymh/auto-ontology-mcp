@@ -464,6 +464,7 @@ The same patterns work as `tables=[...]` on the `add_datasource` and `scan_datas
 - **Growing the catalog.** Tables scanned earlier that fall outside the filter are kept, with their Terms and relationships, so you can grow the catalog area by area. A scan removes a table only when the filter covers it and the database no longer has it.
 - **What each scan touches.** Only the tables a scan reads are profiled. Join inference runs across the whole catalog.
 - **Knowledge store.** The built-in `knowledge` store is never filtered.
+- **Partitioned tables.** On PostgreSQL, MySQL/MariaDB and Oracle a scan reads each table's declared partition key. `describe_table` and `get_query_context` name it and flag its columns, so the model filters on it when the question bounds those values. PostgreSQL lists every partition as a table too (`events_2024`); a scan folds those into their parent (`partitions_folded`) instead of cataloguing near-copies.
 
 **Oracle notes.**
 - Oracle Database 12.1 or later is required. Row limits are written as `FETCH FIRST n ROWS ONLY`, which 11g does not understand, so 11g is not supported in either driver mode.

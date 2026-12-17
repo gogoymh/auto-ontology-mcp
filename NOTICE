@@ -52,6 +52,10 @@ The following parts are adapted from Auto Ontology source files:
 - Checking the figures an answer cites against the rows of its query
   (src/auto_ontology_mcp/answers.py, the check_answer tool), following
   retrieval/text_to_sql/react/answer_numbers.py, with Korean units and counters added.
+- Recording the partition key of each table and naming it to the query writer
+  (src/auto_ontology_mcp/partitions.py, read in src/auto_ontology_mcp/catalog.py: Scanner.scan),
+  following catalog/extract.py's partition columns, read from the catalogs of PostgreSQL,
+  MySQL/MariaDB and Oracle instead of Databricks, with PostgreSQL partitions folded into their table.
 
 Changes: the LLM, embedding and reranking calls were removed. The MCP client's
 model performs those steps through the tools, and the server keeps the

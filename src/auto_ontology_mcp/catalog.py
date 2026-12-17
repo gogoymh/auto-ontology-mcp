@@ -20,7 +20,7 @@ from typing import Any, Callable, Iterable
 
 import sqlalchemy as sa
 
-from . import inference
+from . import inference, partitions
 from .graph import key_holder
 from .config import split_patterns
 from .datasources import (
@@ -442,6 +442,18 @@ class Scanner:
         unread: set[tuple[str, str]] = set()
         unlisted: set[str] = set()
 
+        def where(schema: Any) -> str:
+            return native(schema) or login_schema
+
+        # Partition keys, and the partitions a database lists as tables of their own (PostgreSQL):
+        # those hold their parent's rows, so they are folded into it, not catalogued as near-copies.
+        parts = partitions.read(
+            backend,
+            lambda sql: self.connections.run_readonly(ds, sql).rows,
+            sorted({where(s) for s in schema_list} - {""}),
+        )
+        folded = 0
+
         extracted: list[dict[str, Any]] = []
         skipped = 0
         shadow: set[str] = set()
@@ -472,6 +484,9 @@ class Scanner:
             for name, kind in names:
                 listing.setdefault(native(name).casefold(), {})[name] = (schema, name, kind)
                 if backend == "sqlite" and (name.startswith("sqlite_") or name in shadow):
+                    continue
+                if parts is not None and kind == "table" and (where(schema), native(name)) in parts.children:
+                    folded += 1
                     continue
                 if tables is not None and not tables.matches(native(schema), native(name), login_schema):
                     skipped += 1
@@ -521,12 +536,15 @@ class Scanner:
                     logger.warning("Could not read the definition of view %s.%s: %s", schema or "", name, error_kind(exc))
                 if sources is None:
                     logger.info("Unknown sources of view %s.%s: errors of its queries are withheld", schema or "", name)
+            record = {
+                "schema": native(schema) or "", "name": native(name), "kind": kind, "columns": cols,
+                "view_sources": sources, "view_definition": definition,
+                "pk": native_cols(pk), "fks": fks, "comment": comment,
+            }
+            if parts is not None:  # unread keys leave the stored ones alone
+                record["partition_key"] = parts.keys.get((where(schema), native(name)), []) if kind == "table" else None
             return (
-                {
-                    "schema": native(schema) or "", "name": native(name), "kind": kind, "columns": cols,
-                    "view_sources": sources, "view_definition": definition,
-                    "pk": native_cols(pk), "fks": fks, "comment": comment,
-                },
+                record,
                 None,
                 None,
             )
@@ -625,6 +643,9 @@ class Scanner:
                 "UPDATE datasource SET scanned_at = ?, dialect = ? WHERE id = ?",
                 (now(), backend, ds["id"]),
             )
+        partitioned = sum(1 for t in extracted if t.get("partition_key"))
+        if folded:
+            logger.info("Scan of %s folded %d partition(s) into %d partitioned table(s)", ds["name"], folded, partitioned)
         self.store.log("datasource", ds["id"], "scan", {"tables": len(extracted), "warnings": warnings[:20]})
         return {
             "tables": len(extracted),
@@ -632,6 +653,8 @@ class Scanner:
             "profiled_tables": profiled,
             **{k: pii_summary[k] for k in ("pii_columns", "pii_auto_tagged", "pii_inherited") if pii_summary[k]},
             **({"table_filter": tables.patterns, "skipped_by_filter": skipped} if tables is not None else {}),
+            **({"partitioned_tables": partitioned} if partitioned else {}),
+            **({"partitions_folded": folded} if folded else {}),
             **inferred_summary,
             "warnings": warnings[:30],
         }
@@ -662,12 +685,15 @@ class Scanner:
                             "id": tid, "datasource_id": ds["id"], "schema_name": t["schema"], "name": t["name"],
                             "table_type": t["kind"], "description": t["comment"], "pk": pk, "pk_inferred": 0,
                             "view_sources": t["view_sources"],
+                            **({"partition_key": t["partition_key"]} if "partition_key" in t else {}),
                         },
                         con,
                     )
                 else:
                     tid = row["id"]
                     values: dict[str, Any] = {"table_type": t["kind"], "view_sources": t["view_sources"]}
+                    if "partition_key" in t:
+                        values["partition_key"] = t["partition_key"]
                     if t["comment"]:
                         values["description"] = t["comment"]
                     if pk or not row.get("pk_inferred"):

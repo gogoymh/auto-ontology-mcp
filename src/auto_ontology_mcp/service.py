@@ -17,7 +17,7 @@ from typing import Any, Callable
 import yaml
 from sqlglot import exp
 
-from . import __version__, answers, files, guidance, structure
+from . import __version__, answers, files, guidance, partitions, structure
 from .catalog import PiiPatterns, Scanner, TableFilter
 from .config import Settings, split_patterns
 from .datasources import (
@@ -1807,16 +1807,21 @@ class OntologyService:
         if brief:
             out["attributes"] = [a["display_name"] for a in attrs]
             return out
-        pk_col = _single_pk_column(self.store.table(t["primary_table_id"])) if t.get("primary_table_id") else None
+        table = self.store.table(t["primary_table_id"]) if t.get("primary_table_id") else None
+        pk_col = _single_pk_column(table) if table else None
+        part_key = (table or {}).get("partition_key") or []
         out["attributes"] = [
             {
                 "name": a["display_name"],
                 **({"synonyms": a["synonyms"]} if a.get("synonyms") else {}),
                 **self._column_view({**a, "name": a["column_name"], "description": a.get("description")}),
                 **({"primary_key": True} if pk_col and a["column_name"].casefold() == pk_col else {}),
+                **({"partition_key": True} if a["column_name"] in part_key else {}),
             }
             for a in attrs
         ]
+        if part_key:
+            out["partitioned_by"] = partitions.note(part_key)
         out["sql_attributes"] = [_sql_attr_view(s) for s in self.store.sql_attributes(t["id"])]
         out["related_terms"] = self._related_terms(ds, t)
         out["relations"] = self.knowledge.relations_view(t["id"])
@@ -1956,6 +1961,7 @@ class OntologyService:
                 attrs[a["column_id"]].append(f"{a['term_name']} › {a['display_name']}")
         rels = [self._relationship_view(r) for r in self.store.relationships(ds["id"], ("accepted", "proposed")) if tbl["id"] in (r["source_table_id"], r["target_table_id"])]
         terms = [t for t in self.store.terms(ds["id"]) if t.get("primary_table_id") == tbl["id"]]
+        part_key = tbl.get("partition_key") or []
         return {
             "table": _label(tbl["schema_name"], tbl["name"]),
             "qualified_name": self._qualified(ds, tbl),
@@ -1965,8 +1971,16 @@ class OntologyService:
             "primary_key": tbl.get("pk") or [],
             "primary_key_inferred": bool(tbl.get("pk_inferred")),
             "junction": tbl.get("junction_reason"),
+            **({"partition_key": part_key, "partition_note": partitions.note(part_key)} if part_key else {}),
             "terms": [{"name": t["name"], "status": t["status"], "description": t.get("description")} for t in terms],
-            "columns": [{**self._column_view(c), "attributes": attrs.get(c["id"], [])} for c in self.store.columns(tbl["id"])],
+            "columns": [
+                {
+                    **self._column_view(c),
+                    **({"partition_key": True} if c["name"] in part_key else {}),
+                    "attributes": attrs.get(c["id"], []),
+                }
+                for c in self.store.columns(tbl["id"])
+            ],
             "relationships": rels,
             "sql_attributes": [
                 {"term": t["name"], **_sql_attr_view(s)} for t in terms for s in self.store.sql_attributes(t["id"])
@@ -3375,6 +3389,8 @@ def _column_line(a: dict[str, Any]) -> str:
     flags = [a.get("type") or "?"]
     if a.get("primary_key"):
         flags.append("PRIMARY KEY")
+    if a.get("partition_key"):
+        flags.append("partition key")
     if a.get("pii"):
         flags.append("PII, values withheld")
     if a.get("unique_in_sample"):
