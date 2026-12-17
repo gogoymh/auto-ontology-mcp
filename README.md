@@ -874,6 +874,23 @@ If Auto Ontology MCP saved you from a wrong number or replaced a pile of notes, 
   <a href="https://github.com/gogoymh/auto-ontology-mcp"><img src="docs/assets/star.gif" width="380" alt="Animation: a cursor clicks the Star button and it turns into Starred"></a>
 </p>
 
+## Citation
+
+Auto Ontology MCP is chapter III of the [Ontology Trilogy](#the-ontology-trilogy); [Ontology Anything](https://github.com/gogoymh/ontology-anything) (I) and [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean) (II) are cited the same way.
+
+If you use it in your work, please cite it as below. GitHub's **Cite this repository** button gives the same entry from [`CITATION.cff`](CITATION.cff).
+
+```bibtex
+@software{autoontologymcp2026,
+  author  = {Yu, Minhyeong},
+  title   = {Auto Ontology MCP: A semantic layer your AI assistant builds and queries},
+  year    = {2026},
+  version = {0.8.0},
+  url     = {https://github.com/gogoymh/auto-ontology-mcp},
+  license = {Apache-2.0}
+}
+```
+
 ## Acknowledgements
 
 Built on the ideas and code of [NVIDIA Auto Ontology](https://github.com/NVIDIA/auto-ontology) (Apache-2.0): its modeling, relationship, SQL attribute, entity extraction and SQL rules, column profiling, expression mining and database probes. [NOTICE](NOTICE) lists what came from which file.
