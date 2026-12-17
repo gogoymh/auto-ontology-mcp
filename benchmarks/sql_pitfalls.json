@@ -1,6 +1,6 @@
 {
  "version": "1",
- "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms.",
+ "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them.",
  "sets": {
   "dev": {
    "database": "demo",
@@ -774,6 +774,222 @@
      "id": "cancelled_or_late",
      "question": "",
      "sql": "SELECT COUNT(*) FROM subscriptions WHERE state = 'cancelled' OR state = 'past_due'"
+    }
+   ]
+  },
+  "blind": {
+   "database": "demo",
+   "pairs": [
+    {
+     "id": "type_year_int",
+     "kind": "text_vs_number",
+     "question": "Orders in 2024",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE strftime('%Y', order_date) = 2024",
+     "right": "SELECT COUNT(*) FROM orders WHERE strftime('%Y', order_date) = '2024'"
+    },
+    {
+     "id": "type_month_int",
+     "kind": "text_vs_number",
+     "question": "Orders in June",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE strftime('%m', order_date) = 6",
+     "right": "SELECT COUNT(*) FROM orders WHERE strftime('%m', order_date) = '06'"
+    },
+    {
+     "id": "bool_as_text",
+     "kind": "boolean_as_text",
+     "question": "Active customers",
+     "wrong": "SELECT COUNT(*) FROM customers WHERE is_active = 'true'",
+     "right": "SELECT COUNT(*) FROM customers WHERE is_active = 1"
+    },
+    {
+     "id": "status_case",
+     "kind": "literal",
+     "question": "Delivered orders",
+     "wrong": "SELECT COUNT(*) FROM orders WHERE status = 'delivered'",
+     "right": "SELECT COUNT(*) FROM orders WHERE status = 'Delivered'"
+    },
+    {
+     "id": "bare_column_nomax",
+     "kind": "bare_column",
+     "question": "Segment and a customer",
+     "wrong": "SELECT segment, customer_name, COUNT(*) FROM customers GROUP BY segment",
+     "right": "SELECT segment, MIN(customer_name), COUNT(*) FROM customers GROUP BY segment"
+    },
+    {
+     "id": "aov_line_grain",
+     "kind": "order_grain_average",
+     "question": "Average order value",
+     "wrong": "SELECT AVG(line_total) FROM order_lines",
+     "right": "SELECT SUM(line_total)*1.0/COUNT(DISTINCT order_id) FROM order_lines"
+    },
+    {
+     "id": "catalog_price_for_revenue",
+     "kind": "catalog_price",
+     "question": "Revenue by product",
+     "wrong": "SELECT ol.product_id, SUM(p.unit_price*ol.quantity) FROM order_lines ol JOIN products p ON p.product_id=ol.product_id GROUP BY 1",
+     "right": "SELECT product_id, SUM(line_total) FROM order_lines GROUP BY 1"
+    },
+    {
+     "id": "hierarchy_flat",
+     "kind": "hierarchy_flat",
+     "question": "Products in the top category 1 including subcategories",
+     "wrong": "SELECT COUNT(*) FROM products WHERE category_id = 1",
+     "right": "WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT c.category_id FROM product_categories c JOIN t ON c.parent_category_id=t.id) SELECT COUNT(*) FROM products WHERE category_id IN (SELECT id FROM t)"
+    },
+    {
+     "id": "topn_global_not_per_group",
+     "kind": "per_group_limit",
+     "question": "Top product per category",
+     "wrong": "SELECT category_id, product_id FROM products ORDER BY unit_price DESC LIMIT 1",
+     "right": "SELECT category_id, product_id FROM (SELECT category_id, product_id, ROW_NUMBER() OVER (PARTITION BY category_id ORDER BY unit_price DESC) rn FROM products) WHERE rn=1 ORDER BY 1"
+    },
+    {
+     "id": "concat_null",
+     "kind": "concat_null",
+     "question": "Customer contact line",
+     "wrong": "SELECT customer_name || ' <' || email || '>' FROM customers ORDER BY customer_id",
+     "right": "SELECT customer_name || ' <' || COALESCE(email,'') || '>' FROM customers ORDER BY customer_id"
+    },
+    {
+     "id": "last_day_lt",
+     "kind": "month_end_cut_off",
+     "question": "Revenue in June 2024",
+     "wrong": "SELECT SUM(line_total) FROM order_lines ol JOIN orders o ON o.order_id=ol.order_id WHERE o.order_date >= '2024-06-01' AND o.order_date < '2024-06-30'",
+     "right": "SELECT SUM(line_total) FROM order_lines ol JOIN orders o ON o.order_id=ol.order_id WHERE o.order_date >= '2024-06-01' AND o.order_date < '2024-07-01'"
+    },
+    {
+     "id": "between_month_end",
+     "kind": "month_end_cut_off",
+     "question": "Revenue in Feb 2024",
+     "wrong": "SELECT SUM(line_total) FROM order_lines ol JOIN orders o ON o.order_id=ol.order_id WHERE o.order_date BETWEEN '2024-02-01' AND '2024-02-28'",
+     "right": "SELECT SUM(line_total) FROM order_lines ol JOIN orders o ON o.order_id=ol.order_id WHERE o.order_date BETWEEN '2024-02-01' AND '2024-02-29'"
+    },
+    {
+     "id": "count_distinct_missing",
+     "kind": "count_without_distinct",
+     "question": "How many customers ordered",
+     "wrong": "SELECT COUNT(customer_id) FROM orders",
+     "right": "SELECT COUNT(DISTINCT customer_id) FROM orders"
+    },
+    {
+     "id": "returned_included",
+     "kind": "missing_filter",
+     "question": "Net revenue excluding returned orders",
+     "wrong": "SELECT SUM(line_total) FROM order_lines",
+     "right": "SELECT SUM(ol.line_total) FROM order_lines ol JOIN orders o ON o.order_id=ol.order_id WHERE o.status <> 'Returned'"
+    },
+    {
+     "id": "discount_applied_twice",
+     "kind": "derived_column_recomputed",
+     "question": "Revenue after discount",
+     "wrong": "SELECT SUM(line_total*(1-discount_pct)) FROM order_lines",
+     "right": "SELECT SUM(line_total) FROM order_lines"
+    },
+    {
+     "id": "having_vs_where",
+     "kind": "missing_filter",
+     "question": "Customers with more than 5 delivered orders",
+     "wrong": "SELECT customer_id FROM orders GROUP BY customer_id HAVING COUNT(*) > 5 ORDER BY 1",
+     "right": "SELECT customer_id FROM orders WHERE status='Delivered' GROUP BY customer_id HAVING COUNT(*) > 5 ORDER BY 1"
+    },
+    {
+     "id": "substr_date_year",
+     "kind": "date_pattern",
+     "question": "Customers signed up in 2023",
+     "wrong": "SELECT COUNT(*) FROM customers WHERE signup_date LIKE '%2023'",
+     "right": "SELECT COUNT(*) FROM customers WHERE signup_date LIKE '2023%'"
+    }
+   ],
+   "clean": [
+    {
+     "id": "orders_2024_text",
+     "question": "Orders in 2024",
+     "sql": "SELECT COUNT(*) FROM orders WHERE CAST(strftime('%Y', order_date) AS INTEGER) = 2024"
+    },
+    {
+     "id": "orders_by_month",
+     "question": "Orders per month",
+     "sql": "SELECT strftime('%Y-%m', order_date) AS m, COUNT(*) FROM orders GROUP BY m ORDER BY m"
+    },
+    {
+     "id": "segment_sizes",
+     "question": "Customers per segment",
+     "sql": "SELECT segment, COUNT(*) FROM customers GROUP BY segment"
+    },
+    {
+     "id": "name_with_segment",
+     "question": "Customer label with segment",
+     "sql": "SELECT customer_name || ' (' || segment || ')' FROM customers ORDER BY customer_id"
+    },
+    {
+     "id": "first_half_june",
+     "question": "Orders in the first half of June 2024",
+     "sql": "SELECT COUNT(*) FROM orders WHERE order_date >= '2024-06-01' AND order_date < '2024-06-16'"
+    },
+    {
+     "id": "year_between",
+     "question": "Orders in 2024",
+     "sql": "SELECT COUNT(*) FROM orders WHERE order_date BETWEEN '2024-01-01' AND '2024-12-31'"
+    },
+    {
+     "id": "march_between",
+     "question": "Orders in March 2024",
+     "sql": "SELECT COUNT(*) FROM orders WHERE order_date BETWEEN '2024-03-01' AND '2024-03-31'"
+    },
+    {
+     "id": "orders_placed",
+     "question": "How many orders were placed?",
+     "sql": "SELECT COUNT(order_id) FROM orders"
+    },
+    {
+     "id": "orders_per_customer",
+     "question": "How many orders did each customer place?",
+     "sql": "SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id"
+    },
+    {
+     "id": "most_expensive",
+     "question": "The most expensive product",
+     "sql": "SELECT product_id FROM products ORDER BY unit_price DESC, product_id LIMIT 1"
+    },
+    {
+     "id": "top3_per_category",
+     "question": "Top 3 products per category by price",
+     "sql": "SELECT category_id, product_id FROM (SELECT category_id, product_id, ROW_NUMBER() OVER (PARTITION BY category_id ORDER BY unit_price DESC, product_id) rn FROM products) WHERE rn <= 3 ORDER BY 1, 2"
+    },
+    {
+     "id": "avg_line_value",
+     "question": "Average order line value",
+     "sql": "SELECT AVG(line_total) FROM order_lines"
+    },
+    {
+     "id": "leaf_category",
+     "question": "Products in category 4",
+     "sql": "SELECT COUNT(*) FROM products WHERE category_id = 4"
+    },
+    {
+     "id": "gross_before_discount",
+     "question": "List price value of the lines before discount",
+     "sql": "SELECT SUM(quantity * unit_price) FROM order_lines"
+    },
+    {
+     "id": "revenue_recomputed",
+     "question": "Revenue after discount",
+     "sql": "SELECT SUM(quantity * unit_price * (1 - discount_pct)) FROM order_lines"
+    },
+    {
+     "id": "delivered_revenue",
+     "question": "Revenue of delivered orders",
+     "sql": "SELECT SUM(ol.line_total) FROM order_lines ol JOIN orders o ON o.order_id = ol.order_id WHERE o.status = 'Delivered'"
+    },
+    {
+     "id": "busy_customers",
+     "question": "Customers with more than 5 orders",
+     "sql": "SELECT customer_id FROM orders GROUP BY customer_id HAVING COUNT(*) > 5 ORDER BY 1"
+    },
+    {
+     "id": "email_or_none",
+     "question": "Customer emails",
+     "sql": "SELECT customer_name, email FROM customers ORDER BY customer_id"
     }
    ]
   }
