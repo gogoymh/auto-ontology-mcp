@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS catalog_table (
     profiled_at TEXT,
     view_sources TEXT,
     view_lineage TEXT,
+    partition_key TEXT,
     UNIQUE (datasource_id, schema_name, name)
 );
 
@@ -379,7 +380,7 @@ WHERE view_lineage IS NOT NULL AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'l
 INSERT OR IGNORE INTO meta (key, value) VALUES ('lineage_through', 1);
 """
 
-JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "pii_from", "value_history", "ontology", "assertions", "diff", "impact"}
+JSON_FIELDS = {"schemas", "table_filter", "pii_columns", "pk", "sample_values", "evidence", "synonyms", "validation", "terms", "detail", "spec", "view_sources", "view_lineage", "partition_key", "pii_from", "value_history", "ontology", "assertions", "diff", "impact"}
 
 # Columns added after the first release; ALTER TABLE brings older stores up to date.
 _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
@@ -390,6 +391,7 @@ _MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "catalog_table": [
         ("view_sources", "TEXT"),
         ("view_lineage", "TEXT"),
+        ("partition_key", "TEXT"),
     ],
     "catalog_column": [
         ("list_separator", "TEXT"),

@@ -665,7 +665,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         table: Annotated[str, Field(description="Physical table name, schema-qualified if needed (e.g. 'sales.orders').")],
         datasource: DatasourceArg = None,
     ) -> dict[str, Any]:
-        """Inspect one physical table's complete catalog metadata: all columns (including unmapped ones), keys, junction flag, attached Terms and attributes, join relationships, and SQL attributes. Use to verify raw table structure or unmapped columns; use get_term for business meaning, get_query_context for multi-Term SQL generation, and get_source for knowledge provenance. Fails with closest table name suggestions if the table does not exist."""
+        """Inspect one physical table's complete catalog metadata: all columns (including unmapped ones), keys, partition key, junction flag, attached Terms and attributes, join relationships, and SQL attributes. Use to verify raw table structure or unmapped columns; use get_term for business meaning, get_query_context for multi-Term SQL generation, and get_source for knowledge provenance. Fails with closest table name suggestions if the table does not exist."""
         return svc.describe_table(table, datasource)
 
     @tool(READ, title="Find shortest join path between Terms")
@@ -697,7 +697,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         datasource: DatasourceArg = None,
         authorized: Annotated[bool, Field(description="Set true to filter concept relations to authorized facts and include authorized-only SQL guidance.")] = False,
     ) -> dict[str, Any]:
-        """Assemble everything needed to write SQL for a set of Terms: qualified tables, mapped columns with sample values/formats, SQL attributes, the connecting join path (with FROM/JOIN SQL and role notes), verified example queries, glossary entries, and dialect rules. Call after check_answerable instead of calling get_term, describe_table, and find_join_path separately; use lookup_values next for exact filter literals. Lists unknown inputs under unresolved with suggestions, and fails if zero Terms resolve."""
+        """Assemble everything needed to write SQL for a set of Terms: qualified tables, mapped columns with sample values/formats, partition keys, SQL attributes, the connecting join path (with FROM/JOIN SQL and role notes), verified example queries, glossary entries, and dialect rules. Call after check_answerable instead of calling get_term, describe_table, and find_join_path separately; use lookup_values next for exact filter literals. Lists unknown inputs under unresolved with suggestions, and fails if zero Terms resolve."""
         return svc.get_query_context(terms, question, datasource, authorized=authorized)
 
     @tool(READ_DB, title="Look up stored values in a column")

@@ -80,3 +80,44 @@ def test_postgres_is_read_only(pg_svc):
             pg_svc.run_sql(bad)
     with pytest.raises(Exception, match="read-only"):
         pg_svc.connections.run_readonly(pg_svc.ds(), "CREATE TABLE sales.should_fail (x int)")
+
+
+PARTITIONED_DDL = """
+DROP SCHEMA IF EXISTS parts CASCADE; CREATE SCHEMA parts;
+CREATE TABLE parts.events (event_id int, event_day date NOT NULL, region text NOT NULL, amount numeric,
+    PRIMARY KEY (event_id, event_day, region)) PARTITION BY RANGE (event_day);
+CREATE TABLE parts.events_2024 PARTITION OF parts.events FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+CREATE TABLE parts.events_2025 PARTITION OF parts.events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')
+    PARTITION BY LIST (region);
+CREATE TABLE parts.events_2025_eu PARTITION OF parts.events_2025 FOR VALUES IN ('eu');
+CREATE TABLE parts.events_2025_us PARTITION OF parts.events_2025 FOR VALUES IN ('us');
+CREATE TABLE parts.logs (log_id int, created_at timestamp NOT NULL) PARTITION BY RANGE (date_trunc('month', created_at));
+CREATE TABLE parts.logs_2024 PARTITION OF parts.logs FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+CREATE TABLE parts.plain (id int PRIMARY KEY, note text);
+INSERT INTO parts.events VALUES (1, '2024-03-01', 'eu', 10), (2, '2025-03-01', 'eu', 20), (3, '2025-04-01', 'us', 30);
+INSERT INTO parts.logs VALUES (1, '2024-05-05 10:00');
+INSERT INTO parts.plain VALUES (1, 'x');
+"""
+
+
+def test_postgres_partitions_fold_into_their_table_and_name_its_key(settings):
+    """Partitions are not catalogued as tables of their own; the partitioned table names its key."""
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(PG_URL.replace("postgresql+psycopg://", "postgresql://"), autocommit=True) as pg:
+        pg.execute(PARTITIONED_DDL)
+    svc = OntologyService(settings)
+    scan = svc.add_datasource("parts", PG_URL, schemas=["parts"])["scan"]
+    assert scan["partitions_folded"] == 5 and scan["partitioned_tables"] == 2
+    tables = {t["name"]: t for t in svc.store.tables(svc.ds("parts")["id"])}
+    assert set(tables) == {"events", "logs", "plain"}
+    assert tables["plain"]["partition_key"] == []
+
+    events = svc.describe_table("parts.events", datasource="parts")
+    assert events["partition_key"] == ["event_day"]
+    assert events["row_count"] == 3
+    assert [c["column"] for c in events["columns"] if c.get("partition_key")] == ["event_day"]
+    (logs_key,) = svc.describe_table("parts.logs", datasource="parts")["partition_key"]
+    assert "created_at" in logs_key and "month" in logs_key.lower()
+    assert "partition_key" not in svc.describe_table("parts.plain", datasource="parts")
+    with pytest.raises(OntologyError):
+        svc.describe_table("parts.events_2024", datasource="parts")
