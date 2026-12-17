@@ -39,6 +39,22 @@ gh run download <run-id> -n baseline -D benchmarks            # writes benchmark
 
 Pushing the branch as `baseline/<name>` starts the same workflow. Commit the new `benchmarks/baseline.json` and update the latency quoted in the README limits if `semantic_search` moved.
 
+## Checks for SQL that runs and is wrong
+
+`benchmarks/sql_pitfalls.json` scores `validate_sql` on pairs of a wrong and a right query for the same question, in four sets reported apart: `dev`, `holdout`, `blind` and `blind2`. In December 2026 dev and holdout read 100% and 93% while 17 new pairs on the same demo scored 18%: the checks had learned the items, not the mistakes. To keep that from coming back:
+
+1. **Items first.** A new check starts with its benchmark items, wrong/right pairs and a few correct `clean` queries that look like the mistake, committed before the check in an earlier commit. Record the score of that commit in its message. A pull request whose check arrives without earlier items is sent back.
+2. **General, not literal.** A check reads the query, the profile and the question. It never names a benchmark item id or matches the benchmark's SQL or question text; `tests/test_sql_pitfalls.py` fails when a `blind` or `blind2` id or SQL string appears under `src/`.
+3. **No false alarm.** Every right and clean query of every set stays silent, and the mean validation stays under 10 ms (`--max-mean-ms 10` locally; CI allows 50 ms for slower runners).
+4. **Name the fix.** Every warning says in one sentence which SQL shape answers the question.
+
+```bash
+uv run python benchmarks/sql_pitfalls.py --set all --verbose      # what each wrong query got
+uv run python benchmarks/sql_pitfalls.py --set blind --min-recall 0.8 --max-false-positives 0 --max-mean-ms 10
+```
+
+When a set nears 100%, add a new blind set written by someone who has not read the checks, and gate it in CI as its own step.
+
 ## Pull requests
 
 1. Fork the repository and create a branch from `main`. Name it after the change (`fix-percent-warning`, not `patch-1`).

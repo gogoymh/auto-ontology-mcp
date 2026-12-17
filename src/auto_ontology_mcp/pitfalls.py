@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any, Callable, Iterable, Iterator
@@ -49,6 +49,7 @@ from .structure import (
     _rejects,
     _from_sources,
     _unparen,
+    _wrapped,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,30 @@ class Query:
     history: Callable[[str], Any] | None = None
     # The query as written, before qualification: suggested SQL is rendered from it.
     raw: exp.Expression | None = None
+    # Every catalog column of the datasource and its relationships, for checks that look past the
+    # columns the query names (a line table's own price, a category tree, a status the question names).
+    columns: list[dict[str, Any]] = field(default_factory=list)
+    relations: list[dict[str, Any]] = field(default_factory=list)
+
+    @cached_property
+    def nodes(self) -> dict[type, list[exp.Expression]]:
+        """Every node of the tree by its type: one walk serves every check."""
+        out: dict[type, list[exp.Expression]] = {}
+        for node in self.tree.walk():
+            out.setdefault(type(node), []).append(node)
+        return out
+
+    def find(self, *types: type[exp.Expression]) -> Iterator[Any]:
+        for kind, found in self.nodes.items():
+            if issubclass(kind, types):
+                yield from found
+
+    @cached_property
+    def tables(self) -> dict[str, dict[str, dict[str, Any]]]:
+        out: dict[str, dict[str, dict[str, Any]]] = {}
+        for c in self.columns:
+            out.setdefault(c["table_name"].casefold(), {})[c["name"].casefold()] = c
+        return out
 
     def sql(self, node: exp.Expression) -> str:
         return node.sql(dialect=self.dialect)
@@ -1776,6 +1801,1038 @@ def stale_facts(q: Query) -> Iterator[Finding]:
     )
 
 
+# ------------------------------------------------------------------ what the catalog knows about tables
+def _forms(table: str) -> tuple[str, str]:
+    """``(singular, plural)`` of the thing a table holds, from the last word of its name."""
+    word = re.split(r"[^0-9a-z가-힣]+", table.casefold().strip("_"))[-1] or table.casefold()
+    if word.endswith("ies") and len(word) > 4:
+        one = word[:-3] + "y"
+    elif word.endswith(("sses", "xes", "ches", "shes")):
+        one = word[:-2]
+    elif word.endswith("s") and not word.endswith("ss"):
+        one = word[:-1]
+    else:
+        one = word
+    if one.endswith("y") and one[-2:-1] not in ("a", "e", "i", "o", "u"):
+        many = one[:-1] + "ies"
+    elif one.endswith(("s", "x", "ch", "sh")):
+        many = one + "es"
+    else:
+        many = one + "s"
+    return one, many
+
+
+def _names_thing(text: str, table: str) -> re.Match[str] | None:
+    one, many = _forms(table)
+    return re.search(rf"\b(?:{re.escape(one)}|{re.escape(many)})\b", text, re.IGNORECASE)
+
+
+def _table_columns(q: Query, table: str) -> dict[str, dict[str, Any]]:
+    return q.tables.get(table.casefold(), {})
+
+
+def _parents(q: Query, table: str) -> list[tuple[str, str, str]]:
+    """``(column, parent table, parent key)`` for each many-to-one link out of *table*."""
+    return [
+        (r["source_column"], r["target_table"], r["target_column"])
+        for r in q.relations
+        if r["source_table"].casefold() == table.casefold() and r["target_table"].casefold() != table.casefold()
+    ]
+
+
+def _self_link(q: Query, table: str) -> tuple[str, str] | None:
+    """``(parent column, key)`` when *table* points at itself (a category tree, a manager chain)."""
+    for r in q.relations:
+        if r["source_table"].casefold() == table.casefold() == r["target_table"].casefold():
+            return r["source_column"], r["target_column"]
+    return None
+
+
+def _column_meta(q: Query, node: exp.Expression) -> dict[str, Any] | None:
+    """The stored column behind *node* in its own SELECT, through CTEs and subqueries."""
+    scope = q.own_scope(node)
+    if scope is None or not isinstance(node, exp.Column):
+        return None
+    found = _origin(scope, node)
+    return q.meta(*found) if found else None
+
+
+def _has_nulls(col: dict[str, Any]) -> float | None:
+    """The NULL share a column showed, or 0.0 for an unprofiled (PII) column that allows NULL."""
+    share = _null_share(col)
+    if share:
+        return share
+    if share is None and col.get("pii") and col.get("is_nullable") not in (0, False):
+        return 0.0
+    return None
+
+
+def _is_fraction(col: dict[str, Any] | None) -> bool:
+    low, high = _number((col or {}).get("min_value")), _number((col or {}).get("max_value"))
+    return low is not None and high is not None and 0 <= low and 0 < high <= 1 and _coarse_type(col.get("data_type")) == "DOUBLE"
+
+
+def _date_notation(col: dict[str, Any] | None) -> str:
+    notation = (col or {}).get("format") or ""
+    return notation if "YYYY" in notation and "MM" in notation else ""
+
+
+# ------------------------------------------------------------------ text and numbers in SQLite
+_TEXT_WIDTH = {"Y": 4, "m": 2, "d": 2, "H": 2, "M": 2, "S": 2, "j": 3, "w": 1, "y": 2}
+
+
+def _text_width(subject: exp.Expression) -> int | None:
+    """How many characters a text function prints, when the SQL fixes it."""
+    if isinstance(subject, exp.TimeToStr):
+        fmt = subject.args.get("format")
+        codes = re.fullmatch(r"%([A-Za-z])", str(fmt.this)) if isinstance(fmt, exp.Literal) else None
+        return _TEXT_WIDTH.get(codes.group(1)) if codes else None
+    length = _literal(subject.args.get("length"))
+    return int(length) if isinstance(length, float) else None
+
+
+def text_vs_number(q: Query) -> Iterator[Finding]:
+    """SQLite never finds the text that strftime or substr returns equal to a number."""
+    if (q.dialect or "").lower() != "sqlite":
+        return
+    for node in q.find(exp.EQ, exp.NEQ, *RANGES, exp.In):
+        pairs = [(node.this, list(node.expressions))] if isinstance(node, exp.In) else [
+            (node.left, [node.right]), (node.right, [node.left])]
+        for subject, others in pairs:
+            subject = _unparen(subject)
+            if not isinstance(subject, (exp.TimeToStr, exp.Substring)):
+                continue
+            numbers = [o for o in others if isinstance(_literal(o), float)]
+            if not numbers:
+                continue
+            value = _literal(numbers[0])
+            width = _text_width(subject) or 1
+            text = str(int(value)).zfill(width) if value == int(value) else str(value)
+            yield Finding(
+                "text_vs_number",
+                f"{q.sql(subject)} returns text, and SQLite never finds text equal to the number "
+                f"{q.sql(numbers[0])}, so {q.sql(node)} keeps no row (or every row). Compare with the text "
+                f"'{text}' instead, or CAST({q.sql(subject)} AS INTEGER).",
+            )
+
+
+def date_function_on_text(q: Query) -> Iterator[Finding]:
+    """SQLite's date functions read only ISO dates: on MM/DD/YYYY text they return NULL."""
+    if (q.dialect or "").lower() != "sqlite":
+        return
+    seen: set[str] = set()
+    for node in q.find(exp.TimeToStr, exp.Date, exp.TsOrDsToDate, exp.TsOrDsToTimestamp, exp.Anonymous):
+        if isinstance(node, exp.Anonymous):
+            if str(node.this).casefold() not in ("date", "datetime", "julianday", "strftime", "unixepoch", "time"):
+                continue
+            args = list(node.expressions)
+            subject = _unparen(args[1] if str(node.this).casefold() == "strftime" and len(args) > 1 else args[0]) if args else None
+        else:
+            subject = _unparen(node.this)
+            while isinstance(subject, (exp.TsOrDsToTimestamp, exp.TsOrDsToDate)):
+                subject = _unparen(subject.this)
+        if not isinstance(subject, exp.Column) or q.sql(subject) in seen:
+            continue
+        col = _column_meta(q, subject)
+        notation = _date_notation(col)
+        if not notation or notation.startswith("YYYY-MM") or not _stored_as_text(q, col):
+            continue
+        seen.add(q.sql(subject))
+        outer = node
+        while isinstance(outer.parent, (exp.TimeToStr, exp.Date, exp.TsOrDsToDate, exp.TsOrDsToTimestamp)):
+            outer = outer.parent
+        yield Finding(
+            "date_function_on_text",
+            f"{q.sql(outer)} is NULL on every row: {_name(col)} stores dates as {notation}, which SQLite's date "
+            f"functions do not read. Rebuild an ISO date first, {_iso_rebuild(q.sql(subject), notation)}, and apply "
+            f"the function to that.",
+        )
+
+
+def _iso_rebuild(column: str, notation: str) -> str:
+    parts = [f"substr({column}, {notation.index(token) + 1}, {len(token)})" for token in ("YYYY", "MM", "DD") if token in notation]
+    return " || '-' || ".join(parts)
+
+
+def text_date_arithmetic(q: Query) -> Iterator[Finding]:
+    """Subtracting dates stored as text subtracts their leading numbers: the years."""
+    for node in q.find(exp.Sub):
+        sides = [_unparen(node.left), _unparen(node.right)]
+        metas = [_column_meta(q, s) if isinstance(s, exp.Column) else None for s in sides]
+        dated = [m for m, s in zip(metas, sides) if m and _date_notation(m) and _stored_as_text(q, m)]
+        dated += [s for s in sides if isinstance(_literal(s), str) and _ISO_DATE.fullmatch(_literal(s))]
+        if len(dated) < 2:
+            continue
+        left, right = (q.sql(s) for s in sides)
+        yield Finding(
+            "text_date_arithmetic",
+            f"{q.sql(node)} subtracts dates stored as text, which reads only their leading years, so the result is "
+            f"a whole number of years. For days, write julianday({left}) - julianday({right}).",
+        )
+
+
+_WEEKDAYS = ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
+
+
+def weekday_code(q: Query) -> Iterator[Finding]:
+    """strftime('%w') counts from Sunday = 0."""
+    named = [i for i, day in enumerate(_WEEKDAYS) if re.search(rf"\b{day}s?\b", q.question, re.IGNORECASE)]
+    if len(named) != 1 or (q.dialect or "").lower() != "sqlite":
+        return
+    for node in q.find(exp.EQ):
+        for subject, other in ((node.left, node.right), (node.right, node.left)):
+            subject = _unparen(subject)
+            fmt = subject.args.get("format") if isinstance(subject, exp.TimeToStr) else None
+            value = _literal(other)
+            if not isinstance(fmt, exp.Literal) or str(fmt.this) != "%w" or value is None:
+                continue
+            if str(value).split(".")[0] != str(named[0]):
+                day = _WEEKDAYS[named[0]].capitalize()
+                yield Finding(
+                    "weekday_code",
+                    f"{q.sql(subject)} numbers the days from Sunday = '0' to Saturday = '6', so {day} is "
+                    f"'{named[0]}', not {q.sql(other)}. Write {q.sql(subject)} = '{named[0]}'.",
+                )
+
+
+# ------------------------------------------------------------------ grouping and NULLs
+def bare_column(q: Query) -> Iterator[Finding]:
+    """A column neither grouped nor aggregated takes its value from any row of the group."""
+    for scope, select in q.selects:
+        groups = _group_expressions(select)
+        if not groups or not _own_aggregates(select):
+            continue
+        extremes = [a for a in _own_aggregates(select) if isinstance(a, (exp.Max, exp.Min))]
+        if (q.dialect or "").lower() == "sqlite" and len(extremes) == 1:
+            continue  # SQLite takes the other columns from the row that holds the MIN or MAX
+        grouped = {q.sql(g) for g in groups}
+        keyed: dict[str, set[str]] = {}
+        for g in groups:
+            if isinstance(g, exp.Column):
+                keyed.setdefault(g.table, set()).add(g.name.casefold())
+        for term in _predicates(select):  # a.k = b.k: grouping by one groups by the other
+            if isinstance(term, exp.EQ) and isinstance(term.left, exp.Column) and isinstance(term.right, exp.Column):
+                for one, other in ((term.left, term.right), (term.right, term.left)):
+                    if q.sql(one) in grouped:
+                        keyed.setdefault(other.table, set()).add(other.name.casefold())
+        for projection in select.expressions:
+            column = _unparen(projection.unalias())
+            if not isinstance(column, exp.Column) or q.sql(column) in grouped:
+                continue
+            col = q.meta(scope, column)
+            if col is None:
+                continue
+            mine = keyed.get(column.table, set())
+            key = _key_columns(col)
+            unique = {c.casefold() for c in mine if (m := _table_columns(q, col["table_name"]).get(c)) and m.get("is_unique")}
+            if (key and key <= mine) or unique:
+                continue
+            yield Finding(
+                "bare_column",
+                f"{q.sql(column)} is neither in GROUP BY nor inside an aggregate, so each group shows it from an "
+                f"arbitrary row. Aggregate it, for example MIN({q.sql(column)}), or add it to GROUP BY.",
+            )
+
+
+_CONCAT_NULL = frozenset({"sqlite", "postgres", "duckdb", "snowflake", "trino", "presto", "redshift", "bigquery"})
+
+
+def null_concatenation(q: Query) -> Iterator[Finding]:
+    """``a || b`` is NULL as soon as one part is NULL."""
+    if (q.dialect or "").lower() not in _CONCAT_NULL:
+        return
+    seen: set[str] = set()
+    for node in q.find(exp.DPipe):
+        if isinstance(node.parent, exp.DPipe):
+            continue
+        select = node.find_ancestor(exp.Select)
+        tested = {q.sql(i.this) for i in select.find_all(exp.Is)} if select is not None else set()
+        for part in node.find_all(exp.Column):
+            holder = part.parent.parent if isinstance(part.parent, exp.Paren) else part.parent
+            if not isinstance(holder, exp.DPipe) or q.sql(part) in seen or q.sql(part) in tested:
+                continue  # COALESCE(x, '') and other wrappers decide what a NULL becomes
+            col = _column_meta(q, part)
+            share = _has_nulls(col) if col else None
+            if share is None:
+                continue
+            seen.add(q.sql(part))
+            extent = f"in {_percent(share)} of the rows" if share else "(the column allows it)"
+            yield Finding(
+                "null_concatenation",
+                f"{_name(col)} is NULL {extent}, and || with a NULL turns the whole text into NULL. Wrap it: "
+                f"COALESCE({q.sql(part)}, '').",
+            )
+
+
+def average_null_as_zero(q: Query) -> Iterator[Finding]:
+    """AVG(COALESCE(x, 0)) counts every missing value as a zero."""
+    if re.search(r"\bas\s+(?:0|zero)\b|\bzero\b|\bmissing\b|\bunrated\b|\bincluding\b", q.question, re.IGNORECASE):
+        return
+    for agg in q.find(exp.Avg):
+        inner = _unparen(agg.this)
+        if not isinstance(inner, exp.Coalesce) or not isinstance(_unparen(inner.this), exp.Column):
+            continue
+        if not any(_literal(e) == 0 for e in inner.expressions):
+            continue
+        col = _column_meta(q, _unparen(inner.this))
+        share = _has_nulls(col) if col else None
+        if not share:
+            continue
+        yield Finding(
+            "average_null_as_zero",
+            f"{q.sql(agg)} counts the {_percent(share)} of rows where {_name(col)} is NULL as 0, which pulls the "
+            f"average down. Write AVG({q.sql(inner.this)}): AVG skips NULLs.",
+        )
+
+
+def count_case_else(q: Query) -> Iterator[Finding]:
+    """COUNT(CASE ... ELSE 0 END) counts the ELSE rows too: COUNT skips NULL only."""
+    for agg in q.find(exp.Count):
+        inner = _unparen(agg.this)
+        other = inner.args.get("default") if isinstance(inner, exp.Case) else inner.args.get("false") if isinstance(inner, exp.If) else None
+        if other is None or isinstance(_unparen(other), exp.Null) or agg.args.get("distinct"):
+            continue
+        yield Finding(
+            "count_case_else",
+            f"{q.sql(agg)} counts every row, because COUNT skips only NULL and {q.sql(other)} is not NULL. Drop the "
+            f"ELSE so the other rows give NULL, or write SUM(CASE WHEN ... THEN 1 ELSE 0 END).",
+        )
+
+
+def per_row_rounding(q: Query) -> Iterator[Finding]:
+    """SUM(ROUND(x)) rounds every row to a whole number before adding."""
+    for agg in q.find(exp.Sum):
+        inner = _unparen(agg.this)
+        if not isinstance(inner, exp.Round) or _literal(inner.args.get("decimals")) not in (None, 0):
+            continue
+        fractional = isinstance(_unparen(inner.this), (exp.Mul, exp.Div)) or any(
+            _coarse_type((_column_meta(q, c) or {}).get("data_type")) == "DOUBLE" for c in inner.find_all(exp.Column))
+        if fractional:
+            yield Finding(
+                "per_row_rounding",
+                f"{q.sql(agg)} rounds every row to a whole number before adding, so the rounding errors pile up. "
+                f"Round the total once: ROUND(SUM({q.sql(inner.this)}), 2).",
+            )
+
+
+# ------------------------------------------------------------------ date ranges
+def _iso_day(value: Any) -> datetime | None:
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        try:
+            return datetime.strptime(value, "%Y-%m-%d")
+        except ValueError:
+            return None
+    return None
+
+
+def _month_end(day: datetime) -> datetime:
+    following = day.replace(day=28) + timedelta(days=4)
+    return following - timedelta(days=following.day)
+
+
+def _bounds(select: exp.Select) -> dict[str, dict[str, list[tuple[exp.Expression, exp.Expression, bool]]]]:
+    """Per column: ``low``/``high`` ``(condition, literal, inclusive)`` of the top-level AND of WHERE and ON."""
+    out: dict[str, dict[str, list[tuple[exp.Expression, exp.Expression, bool]]]] = {}
+    for term in _predicates(select):
+        found: list[tuple[exp.Expression, str, exp.Expression, bool]] = []
+        if isinstance(term, exp.Between):
+            found = [(term.this, "low", term.args["low"], True), (term.this, "high", term.args["high"], True)]
+        elif isinstance(term, RANGES):
+            left, right = _unparen(term.left), _unparen(term.right)
+            flip = _literal(left) is not None and _literal(right) is None
+            subject, value = (right, left) if flip else (left, right)
+            upward = isinstance(term, (exp.GT, exp.GTE)) != flip
+            found = [(subject, "low" if upward else "high", value, isinstance(term, (exp.GTE, exp.LTE)))]
+        for subject, side, value, inclusive in found:
+            subject = _unparen(subject)
+            if isinstance(subject, exp.Column) and isinstance(_literal(value), str):
+                out.setdefault(subject.sql(), {}).setdefault(side, []).append((term, value, inclusive))
+    return out
+
+
+def month_end_cut_off(q: Query) -> Iterator[Finding]:
+    """A range meant to cover whole months that stops a day short, or at midnight of a timestamp."""
+    for scope, select in q.selects:
+        for subject, sides in _bounds(select).items():
+            column = next((c for c in _own(select, exp.Column) if c.sql() == subject), None)
+            col = q.meta(scope, column) if column is not None else None
+            notation = _date_notation(col)
+            if not notation.startswith("YYYY-MM-DD"):
+                continue
+            lows = [d for _t, v, _i in sides.get("low", []) if (d := _iso_day(_literal(v)))]
+            starts_a_month = any(d.day == 1 for d in lows)
+            for term, value, inclusive in sides.get("high", []):
+                day = _iso_day(_literal(value))
+                if day is None:
+                    continue
+                end, cond = _month_end(day), q.sql(term)
+                following = (end + timedelta(days=1)).strftime("%Y-%m-%d")
+                if inclusive and "HH" in notation:
+                    yield Finding(
+                        "month_end_cut_off",
+                        f"{_name(col)} holds times ({notation}), so {cond} stops at midnight of "
+                        f"{day:%Y-%m-%d} and drops the rest of that day. Write {q.sql(column)} < "
+                        f"'{(day + timedelta(days=1)):%Y-%m-%d}' instead.",
+                    )
+                elif not starts_a_month:
+                    continue
+                elif not inclusive and day == end:
+                    yield Finding(
+                        "month_end_cut_off",
+                        f"{cond} leaves out {day:%Y-%m-%d}, the last day of the month. For the whole month write "
+                        f"{q.sql(column)} < '{following}'.",
+                    )
+                elif inclusive and 28 <= day.day < end.day:
+                    yield Finding(
+                        "month_end_cut_off",
+                        f"{cond} stops at {day:%Y-%m-%d}, but that month ends on {end:%Y-%m-%d}. For the whole month "
+                        f"write {q.sql(column)} < '{following}'.",
+                    )
+
+
+def _stem(name: str) -> str:
+    return re.split(r"[^0-9a-z]+", name.casefold().strip("_"))[0][:5]
+
+
+def range_across_columns(q: Query) -> Iterator[Finding]:
+    """A range that starts on one date column and ends on another keeps rows by neither."""
+    asked = {w[:5] for w in re.findall(r"[a-z]+", q.question.casefold()) if len(w) > 3}
+    if not asked:
+        return
+    for scope, select in q.selects:
+        bounds = _bounds(select)
+        lows = [s for s, sides in bounds.items() if "low" in sides and "high" not in sides]
+        highs = [s for s, sides in bounds.items() if "high" in sides and "low" not in sides]
+        if len(lows) != 1 or len(highs) != 1:
+            continue
+        columns = {c.sql(): c for c in _own(select, exp.Column)}
+        low, high = columns.get(lows[0]), columns.get(highs[0])
+        metas = [q.meta(scope, c) for c in (low, high)]
+        if None in metas or not all(_date_notation(m) for m in metas) or metas[0]["table_id"] != metas[1]["table_id"]:
+            continue
+        if _stem(low.name) not in asked or _stem(high.name) in asked:
+            continue
+        start = q.sql(bounds[lows[0]]["low"][0][1])
+        end = q.sql(bounds[highs[0]]["high"][0][1])
+        yield Finding(
+            "range_across_columns",
+            f"The range starts on {q.sql(low)} but ends on {q.sql(high)}, two different dates, and the question asks "
+            f"about {low.name} only. Bound one column on both sides: {q.sql(low)} >= {start} AND {q.sql(low)} < {end}.",
+        )
+
+
+_ZONES = {
+    "kst": 9, "seoul": 9, "korea": 9, "korean": 9, "jst": 9, "tokyo": 9, "japan": 9, "sgt": 8, "singapore": 8,
+    "cst": 8, "beijing": 8, "shanghai": 8, "ist": 5.5, "india": 5.5, "cet": 1, "berlin": 1, "paris": 1,
+    "cest": 2, "est": -5, "edt": -4, "new york": -5, "eastern": -5, "pst": -8, "pdt": -7, "pacific": -8,
+    "los angeles": -8, "aest": 10, "sydney": 10,
+}
+_ZONE = re.compile(
+    r"\b(?:utc|gmt)\s*([+-]\s*\d{1,2}(?:[:.]\d{2})?)|\b(" + "|".join(sorted(_ZONES, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+_SHIFTED = re.compile(r"[+-]\s*\d+(?:\.\d+)?\s*(?:hours?|minutes?)|localtime|utc", re.IGNORECASE)
+
+
+def time_zone_day(q: Query) -> Iterator[Finding]:
+    """The question asks for days in a time zone, and the SQL cuts them in the stored time."""
+    asked = _ZONE.search(q.question)
+    if asked is None:
+        return
+    if asked.group(1):
+        sign, number = asked.group(1).replace(" ", "")[0], asked.group(1).replace(" ", "")[1:].replace(":", ".")
+        hours = float(number) * (-1 if sign == "-" else 1)
+        zone = asked.group(0)
+    else:
+        name = asked.group(2).casefold()
+        abbreviation = asked.group(2).isupper() and len(name) <= 4
+        if not abbreviation and not re.search(r"\btime\b|시간|시각", q.question, re.IGNORECASE):
+            return  # 'Korean customers' names a place, 'Seoul time' a zone
+        hours, zone = _ZONES[name], asked.group(2)
+    if not hours or any(True for _ in q.find(exp.AtTimeZone, exp.ConvertTimezone)):
+        return
+    if any(_SHIFTED.search(str(lit.this)) for lit in q.find(exp.Literal) if lit.is_string):
+        return
+    for column in q.find(exp.Column):
+        col = _column_meta(q, column)
+        if "HH" not in _date_notation(col):
+            continue
+        shift = f"{'+' if hours > 0 else '-'}{abs(hours):g} hours"
+        yield Finding(
+            "time_zone_day",
+            f"The question asks for {zone} time, but the SQL cuts days by the time stored in {_name(col)}, with no "
+            f"shift. Shift it first, for example date({q.sql(column)}, '{shift}') in SQLite or AT TIME ZONE elsewhere.",
+        )
+        return
+
+
+# ------------------------------------------------------------------ joins
+def inner_after_outer_join(q: Query) -> Iterator[Finding]:
+    """``a LEFT JOIN b ... JOIN c ON c.x = b.y`` drops again the rows the LEFT JOIN kept."""
+    for scope, select in q.selects:
+        kept: set[str] = set()
+        first = _from_sources(select)[:1]
+        for join in select.args.get("joins") or []:
+            side, kind = (join.side or "").upper(), (join.kind or "").upper()
+            name = join.this.alias_or_name
+            on = join.args.get("on")
+            if side == "LEFT":
+                kept.add(name)
+                continue
+            if side or kind in ("CROSS", "OUTER") or on is None or not kept:
+                continue
+            hits = [c for c in on.find_all(exp.Column) if c.table in kept and not _wrapped(c, on)]
+            if hits:
+                base = _source_name(scope, first[0]) if first else "first table's"
+                yield Finding(
+                    "inner_after_outer_join",
+                    f"The inner JOIN {_source_name(scope, name)} matches on {q.sql(hits[0])}, which is NULL for the "
+                    f"{base} rows the LEFT JOIN {_source_name(scope, hits[0].table)} kept without a match, so those rows "
+                    f"are dropped again. Make it a LEFT JOIN as well.",
+                )
+
+
+_KEEPS_EMPTY = re.compile(
+    r"\b(?:includ\w*|even|also|incl\.?)\b[^.?]*\b(?:none|no|zero|without|never|empty)\b|\bwith\s+(?:none|no\s+\w+|zero)\b",
+    re.IGNORECASE,
+)
+
+
+def inner_join_drops_rows(q: Query) -> Iterator[Finding]:
+    """The question keeps rows with nothing matched, and an inner join drops them."""
+    if not _KEEPS_EMPTY.search(q.question):
+        return
+    if any((j.side or "") for j in q.find(exp.Join)) or next(q.find(exp.Exists, exp.SetOperation), None) is not None:
+        return
+    for scope, select in q.selects:
+        joins = [j for j in select.args.get("joins") or [] if j.args.get("on") is not None]
+        sources = _from_sources(select)
+        if not joins or not sources or not _own_aggregates(select):
+            continue
+        base = scope.sources.get(sources[0])
+        if not isinstance(base, exp.Table) or not _names_thing(q.question, base.name):
+            continue
+        other = _source_name(scope, joins[0].this.alias_or_name)
+        yield Finding(
+            "inner_join_drops_rows",
+            f"The question keeps the {base.name} with nothing matched, but the inner JOIN {other} drops every "
+            f"{base.name} row without a match. Write {base.name} LEFT JOIN {other}, and count a column of {other} "
+            f"instead of *.",
+        )
+        return
+
+
+def self_join_pairs(q: Query) -> Iterator[Finding]:
+    """``a.id <> b.id`` in a self-join keeps every pair twice, once in each order."""
+    for scope, select in q.selects:
+        tables = {n: s for n, s in scope.sources.items() if isinstance(s, exp.Table)}
+        counted = any(isinstance(a, exp.Count) and not a.args.get("distinct") and not isinstance(a.this, exp.Distinct)
+                      for a in _own_aggregates(select))
+        if not (counted or re.search(r"\bpairs?\b", q.question, re.IGNORECASE)):
+            continue
+        for term in _predicates(select):
+            if not isinstance(term, exp.NEQ) or not all(isinstance(s, exp.Column) for s in (term.left, term.right)):
+                continue
+            a, b = term.left, term.right
+            ta, tb = tables.get(a.table), tables.get(b.table)
+            if ta is None or tb is None or a.table == b.table or ta.name != tb.name or a.name != b.name:
+                continue
+            col = q.meta(scope, a)
+            if col is None or not (_is_single_key(col) or col.get("is_unique")):
+                continue
+            yield Finding(
+                "self_join_pairs",
+                f"{q.sql(term)} keeps both ({a.table}, {b.table}) and ({b.table}, {a.table}), so every pair appears "
+                f"twice. Write {q.sql(a)} < {q.sql(b)} to keep each pair once.",
+            )
+
+
+def union_column_order(q: Query) -> Iterator[Finding]:
+    """A UNION whose SELECTs list a number and a text in the same position."""
+    for union in q.find(exp.SetOperation):
+        if isinstance(union.parent, exp.SetOperation):
+            continue
+        leaves = [s for s in union.find_all(exp.Select) if isinstance(s.parent, exp.SetOperation)]
+        kinds: list[list[tuple[str, dict[str, Any]] | None]] = []
+        for leaf in leaves:
+            scope = q.scope_of.get(id(leaf))
+            row = []
+            for projection in leaf.expressions:
+                col = q.meta(scope, _unparen(projection.unalias())) if scope is not None else None
+                kind = _coarse_type(col.get("data_type")) if col else None
+                row.append((("number" if kind in ("BIGINT", "DOUBLE") else "text" if kind == "TEXT" else ""), col) if col else None)
+            kinds.append(row)
+        for i in range(min((len(r) for r in kinds), default=0)):
+            seen = {r[i][0]: r[i][1] for r in kinds if r[i] and r[i][0]}
+            if {"number", "text"} <= set(seen):
+                yield Finding(
+                    "union_column_order",
+                    f"Column {i + 1} of the UNION is {_name(seen['number'])}, a number, in one SELECT and "
+                    f"{_name(seen['text'])}, a text, in another: the SELECTs list their columns in different orders. "
+                    f"List the columns in the same order in every SELECT.",
+                )
+                break
+
+
+# ------------------------------------------------------------------ hierarchies
+_SUBTREE = re.compile(r"\b(?:includ\w*|sub\w*|under|below|beneath|within|descendants?|children|child|nested|tree|all\s+levels|indirect\w*)\b|하위|포함", re.IGNORECASE)
+_INDIRECT = re.compile(r"\b(?:indirect\w*|descendants?|all\s+levels|whole\s+(?:tree|chain|team)|recursive\w*|transitive\w*)\b|하위\s*전체|간접", re.IGNORECASE)
+
+
+def subtree_filter(q: Query) -> Iterator[Finding]:
+    """``x.category_id = 1`` reads one node of a tree, not the subcategories below it."""
+    if q.probe is None:
+        return
+    for node in q.find(exp.EQ):
+        column, value = _unparen(node.left), _unparen(node.right)
+        if not isinstance(column, exp.Column):
+            column, value = value, column
+        literal = _literal(value)
+        col = _column_meta(q, column) if isinstance(column, exp.Column) else None
+        if col is None or literal is None:
+            continue
+        link = _self_link(q, col["table_name"])
+        if link and link[0].casefold() == col["name"].casefold() and _INDIRECT.search(q.question):
+            table, up, key = col["table_name"], link[0], link[1]
+            shown = q.sql(value)
+            yield Finding(
+                "subtree_filter",
+                f"{q.sql(node)} finds the rows one level below {shown} only, and the question asks for every level. "
+                f"Walk the tree: WITH RECURSIVE sub(id) AS (SELECT {key} FROM {table} WHERE {up} = {shown} UNION ALL "
+                f"SELECT {table}.{key} FROM {table} JOIN sub ON {table}.{up} = sub.id) SELECT ... FROM sub.",
+            )
+            continue
+        for source, parent, key in _parents(q, col["table_name"]):
+            if source.casefold() != col["name"].casefold():
+                continue
+            link = _self_link(q, parent)
+            if link is None:
+                continue
+            up = link[0]
+            children = _probe_rows(q, exp.select(exp.column(key)).from_(exp.table_(parent)).where(
+                exp.EQ(this=exp.column(up), expression=value.copy())).limit(3))
+            if not children:
+                continue
+            direct = None if _SUBTREE.search(q.question) else _probe_rows(q, exp.select(exp.Literal.number(1)).from_(
+                exp.table_(col["table_name"])).where(exp.EQ(this=exp.column(col["name"]), expression=value.copy())).limit(1))
+            if direct:
+                continue
+            shown = q.sql(value)
+            yield Finding(
+                "subtree_filter",
+                f"{parent} row {shown} has children through {parent}.{up}, and {q.sql(node)} reads only the rows "
+                f"attached to {shown} itself. Include the subtree: WITH RECURSIVE sub(id) AS (SELECT {shown} UNION ALL "
+                f"SELECT {parent}.{key} FROM {parent} JOIN sub ON {parent}.{up} = sub.id) ... WHERE "
+                f"{q.sql(column)} IN (SELECT id FROM sub).",
+            )
+
+
+# ------------------------------------------------------------------ columns that already hold the answer
+_DERIVED: dict[tuple[str, Any], list[tuple[str, tuple[str, str], str | None]]] = {}
+_DERIVED_ROWS = 200
+
+
+def _derived(q: Query, table: str) -> list[tuple[str, tuple[str, str], str | None]]:
+    """``(total, (factor, factor), discount or None)``: a column equal to a product of others in every sampled row."""
+    columns = [
+        m for m in _table_columns(q, table).values()
+        if _coarse_type(m.get("data_type")) in ("BIGINT", "DOUBLE") and not _in_primary_key(m)
+        and not re.search(r"(?:^|_)id$", m["name"], re.IGNORECASE)
+    ]
+    if len(columns) < 3 or len(columns) > 8 or q.probe is None:
+        return []
+    key = (columns[0]["table_id"], columns[0].get("table_rows"))
+    if key in _DERIVED:
+        return _DERIVED[key]
+    names = [m["name"] for m in columns]
+    rows = _probe_rows(q, exp.select(*[exp.column(n) for n in names]).from_(exp.table_(table)).limit(_DERIVED_ROWS)) or []
+    rows = [r for r in rows if all(isinstance(v, (int, float)) for v in r)]
+    found: list[tuple[str, tuple[str, str], str | None]] = []
+    if len(rows) >= 20:
+        fractions = [i for i, m in enumerate(columns) if _is_fraction(m)]
+        for t in range(len(names)):
+            if not any(r[t] for r in rows):
+                continue
+            others = [i for i in range(len(names)) if i != t]
+            for x in others:
+                for y in others:
+                    if y <= x:
+                        continue
+                    for d in [None, *[f for f in fractions if f not in (t, x, y)]]:
+                        if all(abs(r[t] - r[x] * r[y] * (1 - (r[d] if d is not None else 0))) <= 0.011 + 1e-6 * abs(r[t]) for r in rows):
+                            found.append((names[t], (names[x], names[y]), names[d] if d is not None else None))
+    if len(_DERIVED) > 256:
+        _DERIVED.clear()
+    _DERIVED[key] = found
+    if found:
+        logger.info("derived columns of %s: %s", table, ", ".join(f[0] for f in found))
+    return found
+
+
+def _mul_factors(node: exp.Expression) -> list[exp.Expression]:
+    node = _unparen(node)
+    return _mul_factors(node.left) + _mul_factors(node.right) if isinstance(node, exp.Mul) else [node]
+
+
+def derived_column(q: Query) -> Iterator[Finding]:
+    """A total the table already computes, multiplied again by one of its parts; or a catalog price
+    multiplied where the row keeps its own."""
+    for node in q.find(exp.Mul):
+        if isinstance(node.parent, exp.Mul) or (isinstance(node.parent, exp.Paren) and isinstance(node.parent.parent, exp.Mul)):
+            continue
+        factors = _mul_factors(node)
+        metas = [(f, _column_meta(q, f) if isinstance(f, exp.Column) else None) for f in factors]
+        named = [(f, m) for f, m in metas if m]
+        tables = {m["table_name"].casefold() for _f, m in named}
+        for f, m in named:
+            for total, parts, discount in _derived(q, m["table_name"]):
+                if m["name"].casefold() != total.casefold():
+                    continue
+                used = {o["name"].casefold() for g, o in named if g is not f and o["table_id"] == m["table_id"]}
+                used |= {c.name.casefold() for g in factors if not isinstance(g, exp.Column) for c in g.find_all(exp.Column)}
+                again = used & {p.casefold() for p in (*parts, discount) if p}
+                if again:
+                    formula = " × ".join(parts) + (f" × (1 − {discount})" if discount else "")
+                    yield Finding(
+                        "derived_column",
+                        f"{_name(m)} already equals {formula} in every sampled row, so {q.sql(node)} applies "
+                        f"{sorted(again)[0]} a second time. Use {q.sql(f)} as it is.",
+                    )
+        if len(tables) < 2:
+            continue
+        for f, m in named:
+            for g, other in named:
+                if other["table_id"] == m["table_id"]:
+                    continue
+                own = _table_columns(q, other["table_name"]).get(m["name"].casefold())
+                if own is None or not _is_number_column(own):
+                    continue
+                total = next((t for t, parts, _d in _derived(q, other["table_name"]) if m["name"].casefold() in
+                              {p.casefold() for p in parts}), None)
+                instead = f"{g.table}.{own['name']}" + (f", or {g.table}.{total} for the amount after discount" if total else "")
+                yield Finding(
+                    "catalog_price",
+                    f"{q.sql(node)} takes {_name(m)} from {m['table_name']}, but {other['table_name']} keeps its own "
+                    f"{own['name']} on each row, the value that applied there. Use {instead}.",
+                )
+                return
+
+
+# ------------------------------------------------------------------ what the question asks for
+def _first_count_noun(question: str) -> list[str]:
+    hit = re.search(r"\b(?:how\s+many|number\s+of|count\s+(?:of\s+)?(?:the\s+)?)((?:\s*[a-z]+){1,3})", question, re.IGNORECASE)
+    words = re.findall(r"[a-z]+", hit.group(1).casefold()) if hit else []
+    return [w for w in words if w not in ("distinct", "unique", "different", "separate", "individual")][:1]
+
+
+def count_without_distinct(q: Query) -> Iterator[Finding]:
+    """'How many customers' counted as COUNT(customer_id) over orders counts orders."""
+    nouns = _first_count_noun(q.question)
+    if not nouns or re.search(r"\b(?:times|rows|records|entries|lines)\b", " ".join(nouns)):
+        return
+    for _scope, select in q.selects:
+        for agg in _own(select, exp.Count):
+            column = _unparen(agg.this) if agg.this is not None else None
+            if agg.args.get("distinct") or isinstance(column, exp.Distinct) or not isinstance(column, exp.Column):
+                continue
+            col = _column_meta(q, column)
+            if col is None or col.get("is_unique") or _in_primary_key(col):
+                continue
+            parents = [p for s, p, _k in _parents(q, col["table_name"]) if s.casefold() == col["name"].casefold()]
+            if not any(_forms(p)[0] in nouns or _forms(p)[1] in nouns for p in parents):
+                continue
+            if _forms(col["table_name"])[0] in nouns or _forms(col["table_name"])[1] in nouns:
+                continue
+            yield Finding(
+                "count_without_distinct",
+                f"The question counts {parents[0]}, but {q.sql(agg)} counts {col['table_name']} rows, so one "
+                f"{_forms(parents[0])[0]} with several of them counts once per row. Write COUNT(DISTINCT {q.sql(column)}).",
+            )
+
+
+def _read_tables(q: Query) -> set[str]:
+    return {t.name.casefold() for t in q.find(exp.Table) if t.name}
+
+
+_NEGATING = re.compile(r"\b(?:exclud\w*|except|without|not|non|other\s+than|besides)\s+(?:the\s+|any\s+)?$", re.IGNORECASE)
+
+
+def missing_filter(q: Query) -> Iterator[Finding]:
+    """The question names a value of a column ('delivered orders') that the SQL never filters on."""
+    if not q.question or not q.columns:
+        return
+    tables = _read_tables(q)
+    near = set(tables)
+    for r in q.relations:
+        if r["source_table"].casefold() in tables:
+            near.add(r["target_table"].casefold())
+    literals = {str(lit.this).casefold() for lit in q.find(exp.Literal) if lit.is_string}
+    read = {(m["table_name"].casefold(), m["name"].casefold()) for c in q.find(exp.Column) if (m := _column_meta(q, c))}
+    stems = {_stem(name) for _t, name in read}
+    for table in sorted(near):
+        for col in _table_columns(q, table).values():
+            if not col.get("value_set_complete") or not is_text_type(col.get("data_type")) or col.get("pii"):
+                continue
+            if (table, col["name"].casefold()) in read:
+                continue
+            values = col.get("sample_values") or []
+            if isinstance(values, str):
+                try:
+                    values = json.loads(values)
+                except ValueError:
+                    continue
+            one, many = _forms(col["table_name"])
+            for value in values:
+                if not isinstance(value, str) or len(value) < 3 or value.casefold() in literals:
+                    continue
+                hit = re.search(rf"\b{re.escape(value)}\s+(?:{one}|{many})\b(?!\s*#?\d)", q.question, re.IGNORECASE)
+                if hit is None or value.casefold()[:5] in stems:
+                    continue  # 'cancelled' answered through cancelled_on
+                if re.search(r"\b(?:who|that|which|has|have|had|was|were|is|are)\s+$", q.question[: hit.start()], re.IGNORECASE):
+                    continue  # 'who placed order 5': a verb, not a status
+                negated = _NEGATING.search(q.question[: hit.start()]) is not None
+                test = f"{col['name']} {'<>' if negated else '='} '{value}'"
+                yield Finding(
+                    "missing_filter",
+                    f"The question asks about {hit.group(0).lower()}, and '{value}' is a value of {_name(col)}, but the "
+                    f"SQL never filters on that column. Add {test}"
+                    + (f", joining {col['table_name']}." if table not in tables else "."),
+                )
+                return
+
+
+_PER_WORD = re.compile(r"\b(?:per|each|every|in\s+each|for\s+each)\s+([a-z]+)", re.IGNORECASE)
+
+
+def per_group_limit(q: Query) -> Iterator[Finding]:
+    """'Top product per category' answered with one LIMIT over the whole result."""
+    asked = _PER_WORD.search(q.question)
+    if asked is None or not _SUPERLATIVE.search(q.question) or next(q.find(exp.Window), None) is not None:
+        return
+    stem = _forms(asked.group(1))[0][:6]
+    for scope, select in q.selects:
+        limit, order = select.args.get("limit"), select.args.get("order")
+        if limit is None or order is None or select.args.get("group") is not None:
+            continue
+        group = next((p.unalias() for p in select.expressions if isinstance(p.unalias(), exp.Column)
+                      and p.unalias().name.casefold().startswith(stem)), None)
+        if group is None:
+            continue
+        n = q.sql(limit.expression) if limit.expression is not None else "N"
+        yield Finding(
+            "per_group_limit",
+            f'The question asks for the top rows per {asked.group(1)}, but {q.sql(order).strip()} LIMIT {n} keeps {n} '
+            f"row(s) of the whole result. Rank within each group: ROW_NUMBER() OVER (PARTITION BY {q.sql(group)} "
+            f"{q.sql(order).strip()}) AS rn, and keep rn <= {n}.",
+        )
+
+
+_GRAIN_WORDS = r"(?:value|size|amount|total|revenue|spend|spent|price|cost|worth|basket)"
+
+
+def order_grain_average(q: Query) -> Iterator[Finding]:
+    """AVG over line rows where the question asks for an average per order."""
+    if not _AVERAGE.search(q.question):
+        return
+    for scope, select in q.selects:
+        for agg in _own(select, exp.Avg):
+            column = _unparen(agg.this)
+            found = _origin(scope, column) if isinstance(column, exp.Column) else None
+            if found is None or found[0] is not scope:
+                continue
+            col = q.meta(*found)
+            if col is None or _names_thing(q.question, col["table_name"]):
+                continue
+            for source, parent, _key in _parents(q, col["table_name"]):
+                one, many = _forms(parent)
+                if not re.search(rf"\b(?:{one}|{many})\s+{_GRAIN_WORDS}\b|\bper\s+(?:{one}|{many})\b", q.question, re.IGNORECASE):
+                    continue
+                yield Finding(
+                    "order_grain_average",
+                    f"{q.sql(agg)} averages {col['table_name']} rows, but the question asks for an average per {one}, "
+                    f"and one {one} with several {col['table_name']} rows counts once per row. Write "
+                    f"SUM({q.sql(column)}) * 1.0 / COUNT(DISTINCT {source}).",
+                )
+                return
+
+
+_OVERALL = re.compile(r"\b(?:overall|total|share|proportion|ratio|rate|percentage|percent)\b", re.IGNORECASE)
+
+
+def ratio_average(q: Query) -> Iterator[Finding]:
+    """AVG(a / b) weighs every row's ratio the same; the overall ratio is SUM(a) / SUM(b)."""
+    if not _OVERALL.search(q.question) or _AVERAGE.search(q.question):
+        return
+    for agg in q.find(exp.Avg):
+        inner = _unparen(agg.this)
+        if not isinstance(inner, exp.Div):
+            continue
+        top, bottom = _unparen(inner.left), _unparen(inner.right)
+        if top.find(exp.Column) is None or bottom.find(exp.Column) is None:
+            continue
+        yield Finding(
+            "ratio_average",
+            f"{q.sql(agg)} averages one ratio per row, so a small {q.sql(bottom)} weighs as much as a large one. For "
+            f"the overall ratio, divide the sums: SUM({q.sql(top)}) / SUM({q.sql(bottom)}).",
+        )
+
+
+def rate_added_to_amount(q: Query) -> Iterator[Finding]:
+    """``amount + tax_rate`` adds a fraction to an amount."""
+    for node in q.find(exp.Add, exp.Sub):
+        sides = [_unparen(node.left), _unparen(node.right)]
+        if not all(isinstance(s, exp.Column) for s in sides):
+            continue
+        metas = [_column_meta(q, s) for s in sides]
+        if None in metas:
+            continue
+        rate = next((i for i, m in enumerate(metas) if _is_fraction(m) and _PERCENT_NAME.search(m["name"])), None)
+        if rate is None:
+            continue
+        amount = metas[1 - rate]
+        high = _number(amount.get("max_value"))
+        if not _is_number_column(amount) or high is None or high <= 1 or _PERCENT_NAME.search(amount["name"]):
+            continue
+        sign = "+" if isinstance(node, exp.Add) else "-"
+        yield Finding(
+            "rate_added_to_amount",
+            f"{q.sql(node)} adds {_name(metas[rate])}, a fraction up to {metas[rate]['max_value']}, to "
+            f"{_name(amount)}, an amount, which mixes units. Apply the rate instead: {q.sql(sides[1 - rate])} * "
+            f"(1 {sign} {q.sql(sides[rate])}).",
+        )
+
+
+def distinct_before_sum(q: Query) -> Iterator[Finding]:
+    """SUM over SELECT DISTINCT merges different rows that share the selected values."""
+    for scope, select in q.selects:
+        for agg in _own(select, exp.Sum, exp.Avg):
+            column = _unparen(agg.this)
+            found = _origin(scope, column) if isinstance(column, exp.Column) else None
+            if found is None or found[0] is scope:
+                continue
+            inner = found[0].expression
+            if not isinstance(inner, exp.Select) or not inner.args.get("distinct") or inner.args.get("group") is not None:
+                continue
+            metas = [q.meta(found[0], _unparen(p.unalias())) for p in inner.expressions]
+            if any(m is None for m in metas) or any(m.get("is_unique") or _is_single_key(m) for m in metas):
+                continue
+            measured = q.meta(*found)
+            if measured is None:
+                continue
+            yield Finding(
+                "distinct_before_sum",
+                f"{q.sql(agg)} adds up the rows of a SELECT DISTINCT, which merges different {measured['table_name']} "
+                f"rows that happen to share these values. Drop the DISTINCT, or keep the row's key in it.",
+            )
+
+
+def window_range_frame(q: Query) -> Iterator[Finding]:
+    """SUM(x) OVER (ORDER BY d) uses a RANGE frame: rows with the same d share one total."""
+    for window in q.find(exp.Window):
+        if not isinstance(window.this, (exp.Sum, exp.Count, exp.Avg)) or window.args.get("spec") is not None:
+            continue
+        order = window.args.get("order")
+        keys = [_unparen(o.this) for o in order.expressions] if order is not None else []
+        if not keys or not all(isinstance(k, exp.Column) for k in keys):
+            continue
+        metas = [_column_meta(q, k) for k in keys]
+        if any(m is None for m in metas) or any(m.get("is_unique") or _is_single_key(m) for m in metas):
+            continue
+        if not any(m.get("is_unique") in (0, False) for m in metas):
+            continue
+        scope = q.own_scope(window)
+        if scope is None or any(_unique_on(q, scope, k.table, {k.name}) for k in keys):
+            continue  # one row per day, after a GROUP BY day
+        pk = next(iter(_key_columns(metas[0])), None) or "<a unique key>"
+        yield Finding(
+            "window_range_frame",
+            f"{q.sql(window)} uses the default RANGE frame, so rows with the same {q.sql(keys[-1])} share one "
+            f"running value. Add a unique tie-breaker and a row frame: OVER ({q.sql(order).strip()}, {pk} "
+            f"ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW).",
+        )
+
+
+def _count_value(node: exp.Expression, n: int) -> float | None:
+    """The value of an OFFSET expression when COUNT(*) is *n*, with integer division as SQL does it."""
+    node = _unparen(node)
+    if isinstance(node, exp.Subquery):
+        node = node.this
+    if isinstance(node, exp.Select):
+        return _count_value(node.expressions[0].unalias(), n) if len(node.expressions) == 1 else None
+    if isinstance(node, exp.Count):
+        return n
+    value = _literal(node)
+    if isinstance(value, float):
+        return value
+    if isinstance(node, (exp.Add, exp.Sub, exp.Mul, exp.Div)):
+        a, b = _count_value(node.left, n), _count_value(node.right, n)
+        if a is None or b is None:
+            return None
+        if isinstance(node, exp.Div):
+            return a // b if b and a == int(a) and b == int(b) else (a / b if b else None)
+        return a + b if isinstance(node, exp.Add) else a - b if isinstance(node, exp.Sub) else a * b
+    return None
+
+
+def middle_row_offset(q: Query) -> Iterator[Finding]:
+    """OFFSET counts from 0: the middle of n sorted rows is OFFSET (n - 1) / 2."""
+    if not re.search(r"\b(?:median|middle)\b|중앙값", q.question, re.IGNORECASE):
+        return
+    for offset in q.find(exp.Offset):
+        expression = offset.expression
+        if expression is None or expression.find(exp.Count) is None:
+            continue
+        got = [_count_value(expression, n) for n in (5, 7, 9)]
+        if None in got or all(g == (n - 1) // 2 for g, n in zip(got, (5, 7, 9))):
+            continue
+        yield Finding(
+            "middle_row_offset",
+            f"OFFSET {q.sql(expression)} misses the middle row: OFFSET counts from 0, so the middle of n sorted rows "
+            f"is OFFSET (COUNT(*) - 1) / 2 (and an even n needs the mean of the two middle rows).",
+        )
+
+
+def average_skips_empty_groups(q: Query) -> Iterator[Finding]:
+    """AVG over per-parent counts leaves out the parents with no rows at all."""
+    if not _AVERAGE.search(q.question) or re.search(
+            r"\b(?:that|who|which)\s+(?:have|has|had)\b|\bwith\s+(?:at\s+least|any)\b|\bhaving\b", q.question, re.IGNORECASE):
+        return
+    for scope, select in q.selects:
+        for agg in _own(select, exp.Avg):
+            column = _unparen(agg.this)
+            found = _origin(scope, column) if isinstance(column, exp.Column) else None
+            if found is None or found[0] is scope or not isinstance(found[1], (exp.Count, exp.Sum)):
+                continue
+            inner = found[0].expression
+            groups = _group_expressions(inner) if isinstance(inner, exp.Select) else []
+            if len(groups) != 1 or not isinstance(groups[0], exp.Column):
+                continue
+            col = q.meta(found[0], groups[0])
+            if col is None:
+                continue
+            link = next(((p, k) for s, p, k in _parents(q, col["table_name"]) if s.casefold() == col["name"].casefold()), None)
+            if link is None:
+                continue
+            parent, key = link
+            one, many = _forms(parent)
+            everyone = rf"\b(?:all|every|each\s+of\s+the)\s+(?:the\s+)?(?:{one}|{many})\b"
+            if not (re.search(everyone, q.question, re.IGNORECASE) or (_names_thing(q.question, parent) and _KEEPS_EMPTY.search(q.question))):
+                continue  # 'per account' alone may mean the accounts that have some
+            children = exp.select(exp.column(col["name"])).from_(exp.table_(col["table_name"])).where(
+                exp.column(col["name"]).is_(exp.null()).not_())
+            orphans = _probe_rows(q, exp.select(exp.Literal.number(1)).from_(exp.table_(parent)).where(
+                exp.column(key).isin(query=children).not_()).limit(1))
+            if not orphans:
+                continue
+            yield Finding(
+                "average_skips_empty_groups",
+                f"{q.sql(agg)} averages only the {parent} that appear in {col['table_name']}; {parent} with no "
+                f"{col['table_name']} rows are left out instead of counting as 0. Divide by all of them: "
+                f"COUNT(*) * 1.0 / (SELECT COUNT(*) FROM {parent}), or start from {parent} LEFT JOIN "
+                f"{col['table_name']}.",
+            )
+
+
 CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     null_comparison,
     contradiction,
@@ -1801,4 +2858,32 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     fts_compound_substring,
     term_relation_cycle,
     stale_facts,
+    text_vs_number,
+    date_function_on_text,
+    text_date_arithmetic,
+    weekday_code,
+    bare_column,
+    null_concatenation,
+    average_null_as_zero,
+    count_case_else,
+    per_row_rounding,
+    month_end_cut_off,
+    range_across_columns,
+    time_zone_day,
+    inner_after_outer_join,
+    inner_join_drops_rows,
+    self_join_pairs,
+    union_column_order,
+    subtree_filter,
+    derived_column,
+    count_without_distinct,
+    missing_filter,
+    per_group_limit,
+    order_grain_average,
+    ratio_average,
+    rate_added_to_amount,
+    distinct_before_sum,
+    window_range_frame,
+    middle_row_offset,
+    average_skips_empty_groups,
 )

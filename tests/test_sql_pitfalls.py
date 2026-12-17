@@ -22,7 +22,7 @@ _spec.loader.exec_module(bench)
 SETS = json.loads(bench.ITEMS_PATH.read_text(encoding="utf-8"))["sets"]
 
 
-@pytest.mark.parametrize(("name", "least"), [("dev", 1.0), ("holdout", 0.9)])
+@pytest.mark.parametrize(("name", "least"), [("dev", 1.0), ("holdout", 1.0), ("blind", 0.8), ("blind2", 0.7)])
 def test_the_baseline_holds_without_a_false_alarm(name, least):
     report = bench.run_set(name, SETS[name])
     assert report.broken == [] and report.false_alarms == []
@@ -33,6 +33,21 @@ def test_the_sets_are_as_large_as_promised():
     assert len(SETS["dev"]["pairs"]) == 33 and len(SETS["holdout"]["pairs"]) >= 20
     assert sum(len(s["clean"]) for s in SETS.values()) >= 40
     assert SETS["dev"]["database"] != SETS["holdout"]["database"]
+    assert len(SETS["blind"]["pairs"]) >= 17 and len(SETS["blind2"]["pairs"]) >= 15
+    assert set(bench.SETS) == set(SETS)
+
+
+def test_no_blind_item_is_written_into_the_source():
+    """A check that names a blind item, or matches its SQL, knows the item and not the mistake."""
+    source = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "src").rglob("*.py"))
+    leaks = []
+    for name in ("blind", "blind2"):
+        for pair in SETS[name]["pairs"]:
+            if re.search(rf"(?<![A-Za-z0-9_]){re.escape(pair['id'])}(?![A-Za-z0-9_])", source):
+                leaks.append(f"{name} id {pair['id']}")
+            leaks += [f"{name} {pair['id']} {side} SQL" for side in ("wrong", "right") if pair[side] in source]
+        leaks += [f"{name} clean {c['id']} SQL" for c in SETS[name]["clean"] if c["sql"] in source]
+    assert leaks == []
 
 
 def test_the_runner_fails_on_equal_results_low_recall_and_false_alarms(tmp_path, capsys):
@@ -85,4 +100,79 @@ def test_logs_name_the_kind_and_not_the_literal(svc, caplog):
 
 def test_ci_runs_the_benchmark_with_thresholds():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert re.search(r"sql_pitfalls.py --set dev .*--min-recall", ci) and re.search(r"sql_pitfalls.py --set holdout .*--min-recall", ci)
+    for name in bench.SETS:  # each set its own gate: one overfit score cannot hide in a combined run
+        assert re.search(rf"sql_pitfalls.py --set {name} .*--min-recall .*--max-false-positives 0", ci), name
+
+
+CLINIC_SCHEMA = """
+CREATE TABLE regions (region_id INTEGER PRIMARY KEY, region_name TEXT NOT NULL, parent_region_id INTEGER REFERENCES regions(region_id));
+CREATE TABLE clinics (clinic_id INTEGER PRIMARY KEY, clinic_name TEXT NOT NULL, region_id INTEGER NOT NULL REFERENCES regions(region_id));
+CREATE TABLE visits (
+    visit_id INTEGER PRIMARY KEY, clinic_id INTEGER NOT NULL REFERENCES clinics(clinic_id), visited_at TEXT NOT NULL,
+    outcome TEXT NOT NULL, score INTEGER
+);
+CREATE TABLE bills (
+    bill_id INTEGER PRIMARY KEY, visit_id INTEGER NOT NULL REFERENCES visits(visit_id), units INTEGER NOT NULL,
+    rate REAL NOT NULL, total REAL NOT NULL
+);
+"""
+
+
+@pytest.fixture()
+def clinic(settings, tmp_path):
+    """A schema no benchmark item uses: the checks must know the mistakes, not the items."""
+    import random
+    import sqlite3
+
+    from auto_ontology_mcp.service import OntologyService
+
+    rng = random.Random(5)
+    path = tmp_path / "clinic.sqlite"
+    con = sqlite3.connect(path)
+    con.executescript(CLINIC_SCHEMA)
+    con.executemany("INSERT INTO regions VALUES (?,?,?)", [(1, "North", None), (2, "South", None), (3, "Harbor", 1), (4, "Hills", 1), (5, "Bay", 2)])
+    con.executemany("INSERT INTO clinics VALUES (?,?,?)", [(i, f"Clinic {i}", rng.choice([3, 4, 5])) for i in range(1, 13)])
+    visits, bills = [], []
+    for i in range(1, 401):
+        visits.append((i, rng.randint(1, 12), f"2024-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d} {rng.randint(0, 23):02d}:15:00",
+                       rng.choice(["Completed", "Completed", "Missed", "Cancelled"]), rng.randint(1, 5) if rng.random() < 0.6 else None))
+        units, rate = rng.randint(1, 6), rng.choice([20.0, 35.5, 50.0])
+        bills.append((i, i, units, rate, units * rate))
+    con.executemany("INSERT INTO visits VALUES (?,?,?,?,?)", visits)
+    con.executemany("INSERT INTO bills VALUES (?,?,?,?,?)", bills)
+    con.commit()
+    con.close()
+    service = OntologyService(settings)
+    service.add_datasource("clinic", f"sqlite:///{path}")
+    return service
+
+
+@pytest.mark.parametrize(("question", "sql", "fix"), [
+    ("Visits in March", "SELECT COUNT(*) FROM visits WHERE strftime('%m', visited_at) = 3", "'03'"),
+    ("Visits in March 2024", "SELECT COUNT(*) FROM visits WHERE visited_at BETWEEN '2024-03-01' AND '2024-03-31'", "< '2024-04-01'"),
+    ("Clinics in the North region", "SELECT COUNT(*) FROM clinics WHERE region_id = 1", "WITH RECURSIVE"),
+    ("Billed amount", "SELECT SUM(total * units) FROM bills", "as it is"),
+    ("Average score of completed visits", "SELECT AVG(score) FROM visits", "outcome = 'Completed'"),
+    ("Average score", "SELECT AVG(COALESCE(score, 0)) FROM visits", "AVG(visits.score)"),
+    ("Visit label", "SELECT clinic_name || ' / ' || score FROM visits JOIN clinics USING (clinic_id)", "COALESCE"),
+    ("How many clinics had visits?", "SELECT COUNT(clinic_id) FROM visits", "COUNT(DISTINCT"),
+])
+def test_new_checks_catch_their_mistake_on_an_unseen_schema(clinic, question, sql, fix):
+    result = clinic.validate_sql(sql, datasource="clinic", question=question)
+    found = result["errors"] + result["warnings"]
+    assert any(fix in message for message in found), found
+
+
+@pytest.mark.parametrize(("question", "sql"), [
+    ("Visits in March", "SELECT COUNT(*) FROM visits WHERE strftime('%m', visited_at) = '03'"),
+    ("Visits in March 2024", "SELECT COUNT(*) FROM visits WHERE visited_at >= '2024-03-01' AND visited_at < '2024-04-01'"),
+    ("Clinics in the Harbor region", "SELECT COUNT(*) FROM clinics WHERE region_id = 3"),
+    ("Billed amount", "SELECT SUM(total) FROM bills"),
+    ("Billed amount, recomputed", "SELECT SUM(units * rate) FROM bills"),
+    ("Average score of completed visits", "SELECT AVG(score) FROM visits WHERE outcome = 'Completed'"),
+    ("Visits per clinic", "SELECT v.clinic_id, c.clinic_name, COUNT(*) FROM visits v JOIN clinics c ON c.clinic_id = v.clinic_id GROUP BY v.clinic_id"),
+    ("How many visits?", "SELECT COUNT(visit_id) FROM visits"),
+])
+def test_new_checks_stay_silent_on_right_sql_of_an_unseen_schema(clinic, question, sql):
+    result = clinic.validate_sql(sql, datasource="clinic", question=question)
+    assert result["errors"] + result["warnings"] == []

@@ -84,6 +84,8 @@ def integer_divisions(tree: exp.Expression, dialect: str | None, lookup: Lookup)
         for div in scope.find_all(exp.Div):
             if isinstance(div.parent, exp.Div) and div.parent.left is div:
                 continue  # a / b / c: reported once, at the outer division
+            if div.find_ancestor(exp.Limit, exp.Offset) is not None:
+                continue  # a row position is a whole number on purpose
             if not (_is_integer(div.left, scope, lookup) and _is_integer(div.right, scope, lookup)):
                 continue
             text = div.sql(dialect=dialect)
