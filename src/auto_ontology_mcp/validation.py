@@ -257,6 +257,7 @@ class Validator:
                 analysis.tree, self.dialect, self._col, question or "",
                 probe=self._probe if probe else None, hint=self._join_hint,
                 history=None if current else self.history, raw=tree,
+                columns=self.catalog_columns, relations=[r for r in self.rels if r.get("status") != "rejected"],
             ))
             errors += found[0]
             warnings += found[1]

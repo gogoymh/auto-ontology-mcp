@@ -92,6 +92,10 @@ Text-to-SQL fails quietly. The query runs, a number comes back, and nothing says
 | Writes "1 shipment of 587 units" beside rows that hold 17,999 and 9,550,743 | `check_answer` flags 587 as a figure the rows do not hold, before the answer is sent |
 | Answers "return on ad spend" with whatever revenue column it finds | Hears from `check_answerable` that nothing covers ad spend, and says so |
 | Sums expenses after rent was corrected from 1,000 to 1,200 and a taxi fare withdrawn, and reports 2,550 | Is told the old rent row and the withdrawn fare are still in the table, and gets the SQL that answers 1,500 (or runs it with `run_sql(current=true)`) |
+| Writes `strftime('%m', order_date) = 6`, which SQLite never finds true | Is told `strftime` returns text and to compare with `'06'` |
+| Takes `line_total * (1 - discount_pct)` as revenue after discount | Is told `line_total` already equals `quantity × unit_price × (1 − discount_pct)` in every sampled row |
+| Answers "average order value" with `AVG(line_total)` over order lines | Gets `SUM(line_total) * 1.0 / COUNT(DISTINCT order_id)` |
+| Answers "net revenue excluding returned orders" with no filter at all | Is told `'Returned'` is a value of `orders.status` that the SQL never filters on |
 
 ## See it in action
 
@@ -709,9 +713,11 @@ A wrong answer without an error is the worst kind. `benchmarks/sql_pitfalls.py` 
 | Set | Wrong queries caught | Before | False alarms |
 | --- | :---: | :---: | :---: |
 | dev: the retail demo, used while writing the checks | 33 of 33 | 10 of 33 | 0 of 77 correct queries |
-| holdout: another schema, committed before the checks | 28 of 30 | 1 of 30 | 0 of 50 correct queries |
+| holdout: another schema, committed before the checks | 30 of 30 | 1 of 30 | 0 of 50 correct queries |
+| blind: the demo, written by someone who never read the checks | 17 of 17 | 3 of 17 | 0 of 35 correct queries |
+| blind2: the holdout schema, only mistake kinds no other set has | 18 of 18 | 2 of 18 | 0 of 38 correct queries |
 
-The first run on the holdout caught 27 of 30; the 28th came from a general fix made after seeing that miss, so read 27 of 30 as the unbiased score. The two it misses are known limits: a date range that ends at midnight of its last day (`<= '2024-03-31'` on timestamps), and an inner join chained after a `LEFT JOIN`. Both sets were written by the project, so expect a lower score on your own SQL. CI fails when either score drops or a correct query gets flagged.
+The "before" column is the score on the day each set was committed, before any check for it existed. dev and holdout once read 100% and 93% while the blind set, new SQL on the same demo, scored 18%: the checks knew the items, not the mistakes. So every new check now starts with benchmark items committed ahead of it (see CONTRIBUTING), CI gates each set on its own, and a test fails if a blind item's id or SQL appears in the source. All four sets were still written by the project, so expect a lower score on your own SQL.
 
 **Answers that cite numbers their rows do not hold.** A query can be right and the reply still wrong: it quotes an earlier query, a draft's guess, or nothing at all. `check_answer(answer, query_id)` holds every figure the reply cites against the rows `run_sql` returned. A figure counts as backed when it is a cell, the row count, a column's sum or mean, or a difference, ratio or share of the rows, within the precision it is written with. `K`/`M`/`B`, thousand/million, 천/만/억/조 and percentages are read; years, dates, ranks (top 5, 3위), small counts and numbers the question or SQL states are skipped, and a truncated result lends no totals. It fails (`ok: false`) only when none of the checked figures is backed and the reply cites none of the rows' values, when the result is empty, or when a figure comes from the `earlier` draft you pass; figures it cannot place beside backed ones come back as `unbacked`, a note to recheck your own arithmetic. Idea from Auto Ontology's answer-number check, reimplemented for an MCP client. It also catches facts the knowledge store has retired: a figure that only a superseded or retracted record (or an old value in its history) holds, or a quoted superseded or retracted passage, returns `verdict: "retired"` with the current value or the retraction reason and the source; call it without `query_id` to check an answer written from `search` or `fetch` results.
 

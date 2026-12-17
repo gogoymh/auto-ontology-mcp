@@ -149,8 +149,8 @@
      "id": "percent_mult",
      "kind": "percent_scale",
      "question": "Revenue after applying the discount",
-     "wrong": "SELECT SUM(line_total*(1-discount_pct/100)) FROM order_lines",
-     "right": "SELECT SUM(line_total*(1-discount_pct)) FROM order_lines"
+     "wrong": "SELECT SUM(quantity*unit_price*(1-discount_pct/100)) FROM order_lines",
+     "right": "SELECT SUM(quantity*unit_price*(1-discount_pct)) FROM order_lines"
     },
     {
      "id": "int_div",
