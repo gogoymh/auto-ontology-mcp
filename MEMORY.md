@@ -3,3 +3,4 @@
 3. 원본 저장소(NVIDIA/auto-ontology, gogoymh/ontology-anything, gogoymh/meta-ontology-lean)의 변경을 반영할 때는 원본 코드를 그대로 베끼지 말고 이 프로젝트 구조에 맞게 재구현하며, 상태 파일만 바뀐 작업에는 main 대상 PR을 열지 않는다.
 4. validate_sql 검사를 새로 만들 때는 그 실수를 담은 벤치마크 항목(benchmarks/sql_pitfalls.json)을 검사보다 먼저 커밋하고, 검사 코드에 항목 id나 SQL 문자열을 쓰지 않는다(AOM-234에서 dev 100%, holdout 93%가 새 SQL에서는 18%였다).
 5. 작업 완료 기준의 검사는 작업 전 커밋에서 실패해야 한다. 'ruff와 전체 pytest 통과'만으로는 채점이 '공짜 통과'로 떨어뜨리고 나중에 바꿀 수도 없으니, 처음부터 이번 작업이 추가한 테스트를 이름으로 지정한다.
+6. 워크플로우 wf:1의 1단계는 scripts/ship_guard.sh 내용 그대로 등록돼 있다. 이 파일을 고치면 workflow_put으로 1단계를 다시 등록하고 scripts/check_ship_guard_workflow.py로 확인한다. Preconquer #3372(이미 병합된 ship 커밋을 다시 옮겨 심는 문제)가 고쳐지기 전에는 이 가드를 빼지 않는다(AOM-244에서 빈 ship PR 24개가 10분마다 열렸다).
