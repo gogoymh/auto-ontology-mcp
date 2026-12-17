@@ -897,7 +897,7 @@ If you use it in your work, please cite it as below. GitHub's **Cite this reposi
 
 ```bibtex
 @software{autoontologymcp2026,
-  author  = {유, 민형},
+  author  = {Yu, Minhyeong},
   title   = {Auto Ontology MCP: A semantic layer your AI assistant builds and queries},
   year    = {2026},
   version = {0.8.0},

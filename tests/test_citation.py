@@ -1,5 +1,6 @@
 """The README's Citation BibTeX, CITATION.cff (GitHub's "Cite this repository") and
 pyproject.toml name the same work: author, title, year, version, URL and license.
+The author is Minhyeong Yu alone, in English: no Korean name, handle or company.
 
 The Ontology Trilogy's other chapters (ontology-anything, meta-ontology-lean) use the
 same title form ("<Project name>: <tagline>") and key form (name without separators
@@ -74,11 +75,12 @@ def test_readme_bibtex_matches_citation_cff_and_pyproject():
     assert key == project["name"].replace("-", "") + bib["year"]
     assert key == "autoontologymcp2026"
 
-    # Author: "family, given", as BibTeX and cffconvert write it; the alias is the
+    # Author: "family, given", as BibTeX and cffconvert write it; "given family" is the
     # package author in pyproject.toml.
     names = [f"{a['family-names']}, {a['given-names']}" for a in cff["authors"]]
     assert bib["author"] == " and ".join(names)
-    assert {a["alias"] for a in cff["authors"]} == {a["name"] for a in project["authors"]}
+    full = [f"{a['given-names']} {a['family-names']}" for a in cff["authors"]]
+    assert full == [a["name"] for a in project["authors"]]
 
     assert cff["keywords"] == project["keywords"]
 
@@ -98,8 +100,50 @@ def test_citation_cff_references_nvidia_auto_ontology():
 
 def test_citation_section_names_the_trilogy_chapter():
     section = _citation_section()
-    lines = [ln for ln in section.splitlines() if "chapter III of the [Ontology Trilogy]" in ln]
-    assert len(lines) == 1, "one line says Auto Ontology MCP is chapter III of the Ontology Trilogy"
+    lines = [
+        ln
+        for ln in section.splitlines()
+        if "chapter III of the [Ontology Trilogy]" in ln
+    ]
+    assert len(lines) == 1, (
+        "one line says Auto Ontology MCP is chapter III of the Ontology Trilogy"
+    )
     assert "Ontology Anything" in lines[0] and "Meta Ontology Lean" in lines[0]
     assert "**Cite this repository**" in section
     assert "[`CITATION.cff`](CITATION.cff)" in section
+
+
+HANGUL = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]")
+URL = re.compile(r"https?://\S+")
+OTHER_NAMES = ("gogoymh", "goyo")
+
+
+def _assert_no_other_author(text: str, where: str) -> None:
+    assert not HANGUL.search(text), f"{where} still has a Korean name"
+    bare = URL.sub("", text).lower()
+    for name in OTHER_NAMES:
+        assert name not in bare, f"{where} still names {name!r} outside a URL"
+
+
+def test_cff_author_is_minhyeong_yu_only():
+    assert _cff()["authors"] == [{"family-names": "Yu", "given-names": "Minhyeong"}]
+
+
+def test_bibtex_author_is_yu_minhyeong():
+    assert _bibtex(_citation_section())[2]["author"] == "Yu, Minhyeong"
+
+
+def test_no_other_author_in_citation_cff_package_or_notice():
+    _assert_no_other_author(_citation_section(), "README Citation section")
+    ours = {k: v for k, v in _cff().items() if k != "references"}
+    _assert_no_other_author(yaml.safe_dump(ours, allow_unicode=True), "CITATION.cff")
+    assert [a["name"] for a in _project()["authors"]] == ["Minhyeong Yu"]
+    assert _read("NOTICE").splitlines()[1] == "Copyright 2026 Minhyeong Yu"
+
+
+def test_upstream_and_trilogy_are_named():
+    refs = _cff()["references"]
+    assert [r["url"] for r in refs] == ["https://github.com/NVIDIA/auto-ontology"]
+    section = _citation_section()
+    trilogy = [line for line in section.splitlines() if "chapter III" in line]
+    assert len(trilogy) == 1 and "Ontology Trilogy" in trilogy[0]

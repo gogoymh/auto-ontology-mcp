@@ -6,9 +6,8 @@ type: software
 title: "Auto Ontology MCP: A semantic layer your AI assistant builds and queries"
 abstract: "NVIDIA Auto Ontology's semantic layer and a personal knowledge base as an MCP server for Claude, ChatGPT and other MCP clients. Chapter III of the Ontology Trilogy, with Ontology Anything (I) and Meta Ontology Lean (II)."
 authors:
-  - family-names: "유"
-    given-names: "민형"
-    alias: gogoymh
+  - family-names: "Yu"
+    given-names: "Minhyeong"
 version: 0.8.0
 date-released: 2026-12-13
 license: Apache-2.0
