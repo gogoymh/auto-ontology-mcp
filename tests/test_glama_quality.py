@@ -102,7 +102,7 @@ async def test_tool_descriptions_titles_and_annotations(settings, svc):
 
     tool_names = {t.name for t in tools}
     assert tool_names == set(TOOL_GROUPS)
-    assert len(tools) == 48
+    assert len(tools) == 49
 
     for tool in tools:
         title = tool.title or ""

@@ -59,6 +59,11 @@ golden queries pass and restores both stores when they do not.
 _KNOWLEDGE = """\
 Keeping personal knowledge (datasource "knowledge", created on first use): when the user shares \
 documents, images, notes or facts to remember, read them yourself and store what they contain. \
+When the user talks about their own notes or Obsidian vault ("my notes", "my vault"), call \
+index_vault first, then search_text and SQL over term_relations: it indexes every markdown note \
+without you (one passage per heading section, one Term per note, [[wikilinks]] as links_to \
+relations), so never copy vault notes into save_passages by hand. Call it again after the user \
+edits notes; only changed notes are read again. \
 search_ontology first and reuse existing Terms instead of creating near-duplicates. Facts you \
 would count, sum, filter or compare go into entities (define_entity, then add_records with a \
 source); explanations, ideas and definitions go into concepts (save_concept) linked by typed \
@@ -281,7 +286,8 @@ with records and a body that explains it.
 4. Provenance on everything: pass source={title, kind, uri, ...} (or a source id) and, per record, \
 _locator (page, timestamp, line) and _evidence (the quote or number as written).
 5. Documents: the full text belongs in the Obsidian vault as the source's original (original, \
-original_text or original_file), not in the store. Save what is worth finding again as passages: \
+original_text or original_file), not in the store. Notes already in the user's vault are indexed \
+by index_vault, not transcribed. Save what is worth finding again as passages: \
 one idea each, quotes as written or summaries of one section, with the heading or locator and the \
 Terms they are about. When a document changed, read all of it again and call save_passages with \
 replace=true rather than adding a second set of passages.

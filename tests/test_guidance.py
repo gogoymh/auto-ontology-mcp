@@ -25,3 +25,13 @@ def test_answers_from_search_results_are_checked_too():
     for toolsets in (None, {"answer"}):
         text = server_instructions(toolsets)
         assert "check_answer(answer) too, without query_id" in text and "verdict retired" in text
+
+
+def test_vault_notes_go_through_index_vault_first():
+    """"My notes" means index_vault, then search_text and relation SQL, not hand-copied passages (AOM-239)."""
+    from auto_ontology_mcp.guidance import KNOWLEDGE_RULES
+
+    text = server_instructions({"answer", "knowledge"})
+    assert "index_vault first, then search_text" in text and "never copy vault notes into save_passages" in text
+    assert "index_vault" in KNOWLEDGE_RULES
+    assert "index_vault" not in server_instructions({"answer"})

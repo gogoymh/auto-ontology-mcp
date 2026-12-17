@@ -765,13 +765,11 @@ class TextIndex:
             if t is not None and is_builtin(t):
                 raise KnowledgeError(f"Nothing was saved. {t['name']!r} is a built-in table, not a Term to link passages to.")
             if t is None:
-                stamp = now()
-                tid = new_id("term")
-                self.store.insert(
-                    "term",
-                    {"id": tid, "datasource_id": ds["id"], "name": name, "description": "", "synonyms": [], "status": "draft",
-                     "kind": "concept", "created_at": stamp, "updated_at": stamp},
-                )
+                from .knowledge import concept_row  # noqa: PLC0415
+
+                row = concept_row(ds["id"], name, now())
+                tid = row["id"]
+                self.store.insert("term", row)
                 self.store.log("concept", tid, "create", {"from": "save_passages"})
                 stubs.append(name)
                 term_ids[key] = tid
@@ -790,66 +788,8 @@ class TextIndex:
                 con.execute(f"DELETE FROM {PASSAGE_TERMS} WHERE passage_id IN ({marks})", delete_ids)
                 con.execute(f"DELETE FROM {PASSAGES} WHERE id IN ({marks})", delete_ids)
                 result["deleted"] = delete_ids
-            for p in prepared:
-                stamp = now()
-                values: dict[str, Any] = {
-                    "kind": p["kind"], "heading": p.get("heading") or None, "locator": p.get("locator") or None,
-                    "text": p["text"], "note": p.get("note") or None,
-                }
-                if p.get("status") is not None:
-                    from .knowledge import _validate_fact_status  # noqa: PLC0415
-
-                    values["status"] = _validate_fact_status(p["status"])
-                    if values["status"] == "authorized" and not p.get("authorized_at"):
-                        values["authorized_at"] = stamp
-                if p.get("authorized_by") is not None:
-                    values["authorized_by"] = str(p["authorized_by"]).strip() or None
-                if p.get("authorized_at") is not None:
-                    values["authorized_at"] = str(p["authorized_at"]).strip() or None
-                pid = int(p["id"]) if p.get("id") is not None else None
-                if pid is None:
-                    row = con.execute(
-                        f"SELECT id FROM {PASSAGES} WHERE source_id = ? AND trim(text) = ?", (source_id, p["text"])
-                    ).fetchone()
-                    pid = int(row["id"]) if row else None
-                if pid is None:
-                    cur = con.execute(
-                        f"INSERT INTO {PASSAGES} (source_id, kind, heading, locator, text, note, status, authorized_by, authorized_at, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            source_id, values["kind"], values["heading"], values["locator"], values["text"], values["note"],
-                            values.get("status") or "unverified", values.get("authorized_by"), values.get("authorized_at"),
-                            stamp, stamp,
-                        ),
-                    )
-                    pid = int(cur.lastrowid)
-                    result["inserted"].append(pid)
-                else:
-                    current = dict(con.execute(f"SELECT * FROM {PASSAGES} WHERE id = ?", (pid,)).fetchone())
-                    if p.get("id") is None:
-                        values = {k_: v for k_, v in values.items() if v is not None}
-                    if source_id is not None:
-                        values["source_id"] = source_id
-                    changes = {k_: v for k_, v in values.items() if current.get(k_) != v}
-                    linked = {r[0] for r in con.execute(f"SELECT term_id FROM {PASSAGE_TERMS} WHERE passage_id = ?", (pid,))}
-                    new_links = {term_ids[n.casefold()] for n in p["terms"]} - linked
-                    if not changes and not new_links:
-                        result["unchanged"].append(pid)
-                        continue
-                    if changes:
-                        sets = ", ".join(f"{c} = ?" for c in changes)
-                        con.execute(f"UPDATE {PASSAGES} SET {sets}, updated_at = ? WHERE id = ?", (*changes.values(), stamp, pid))
-                    result["updated"].append(pid)
-                for n in p["terms"]:
-                    con.execute(f"INSERT OR IGNORE INTO {PASSAGE_TERMS} (passage_id, term_id) VALUES (?, ?)", (pid, term_ids[n.casefold()]))
-            if replace:
-                kept = {*result["inserted"], *result["updated"], *result["unchanged"]}
-                stale = [r[0] for r in con.execute(f"SELECT id FROM {PASSAGES} WHERE source_id = ? ORDER BY id", (source_id,)) if r[0] not in kept]
-                if stale:
-                    marks = ",".join("?" for _ in stale)
-                    con.execute(f"DELETE FROM {PASSAGE_TERMS} WHERE passage_id IN ({marks})", stale)
-                    con.execute(f"DELETE FROM {PASSAGES} WHERE id IN ({marks})", stale)
-                    result["deleted"] = [*result["deleted"], *stale]
+            written = self.write_passages(con, source_id, prepared, term_ids, replace)
+            result = {**written, "deleted": [*result["deleted"], *written["deleted"]]}
             original = None
             if source_id is not None:
                 row = con.execute("SELECT original FROM sources WHERE id = ?", (source_id,)).fetchone()
@@ -867,6 +807,79 @@ class TextIndex:
             "total_passages": total,
             "next_step": "Find them with search_text, or combine with SQL: passages_fts MATCH '\"word\"*' joined to passages and sources.",
         }
+
+    def write_passages(
+        self, con: sqlite3.Connection, source_id: int | None, prepared: list[dict[str, Any]], term_ids: dict[str, str],
+        replace: bool = False,
+    ) -> dict[str, list[int]]:
+        """Write validated passages of one source on an open knowledge connection (save_passages and index_vault).
+
+        Each passage's ``terms`` are names keyed (case folded) into ``term_ids``. A passage with the same
+        text as one of the source's passages updates it in place, so unchanged text keeps its id. ``replace``
+        deletes the source's other passages.
+        """
+        result: dict[str, list[int]] = {"inserted": [], "updated": [], "unchanged": [], "deleted": []}
+        for p in prepared:
+            stamp = now()
+            values: dict[str, Any] = {
+                "kind": p["kind"], "heading": p.get("heading") or None, "locator": p.get("locator") or None,
+                "text": p["text"], "note": p.get("note") or None,
+            }
+            if p.get("status") is not None:
+                from .knowledge import _validate_fact_status  # noqa: PLC0415
+
+                values["status"] = _validate_fact_status(p["status"])
+                if values["status"] == "authorized" and not p.get("authorized_at"):
+                    values["authorized_at"] = stamp
+            if p.get("authorized_by") is not None:
+                values["authorized_by"] = str(p["authorized_by"]).strip() or None
+            if p.get("authorized_at") is not None:
+                values["authorized_at"] = str(p["authorized_at"]).strip() or None
+            pid = int(p["id"]) if p.get("id") is not None else None
+            if pid is None:
+                row = con.execute(
+                    f"SELECT id FROM {PASSAGES} WHERE source_id = ? AND trim(text) = ?", (source_id, p["text"])
+                ).fetchone()
+                pid = int(row["id"]) if row else None
+            if pid is None:
+                cur = con.execute(
+                    f"INSERT INTO {PASSAGES} (source_id, kind, heading, locator, text, note, status, authorized_by, authorized_at, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        source_id, values["kind"], values["heading"], values["locator"], values["text"], values["note"],
+                        values.get("status") or "unverified", values.get("authorized_by"), values.get("authorized_at"),
+                        stamp, stamp,
+                    ),
+                )
+                pid = int(cur.lastrowid)
+                result["inserted"].append(pid)
+            else:
+                current = dict(con.execute(f"SELECT * FROM {PASSAGES} WHERE id = ?", (pid,)).fetchone())
+                if p.get("id") is None:
+                    values = {k_: v for k_, v in values.items() if v is not None}
+                if source_id is not None:
+                    values["source_id"] = source_id
+                changes = {k_: v for k_, v in values.items() if current.get(k_) != v}
+                linked = {r[0] for r in con.execute(f"SELECT term_id FROM {PASSAGE_TERMS} WHERE passage_id = ?", (pid,))}
+                new_links = {term_ids[n.casefold()] for n in p["terms"]} - linked
+                if not changes and not new_links:
+                    result["unchanged"].append(pid)
+                    continue
+                if changes:
+                    sets = ", ".join(f"{c} = ?" for c in changes)
+                    con.execute(f"UPDATE {PASSAGES} SET {sets}, updated_at = ? WHERE id = ?", (*changes.values(), stamp, pid))
+                result["updated"].append(pid)
+            for n in p["terms"]:
+                con.execute(f"INSERT OR IGNORE INTO {PASSAGE_TERMS} (passage_id, term_id) VALUES (?, ?)", (pid, term_ids[n.casefold()]))
+        if replace:
+            kept = {*result["inserted"], *result["updated"], *result["unchanged"]}
+            stale = [r[0] for r in con.execute(f"SELECT id FROM {PASSAGES} WHERE source_id = ? ORDER BY id", (source_id,)) if r[0] not in kept]
+            if stale:
+                marks = ",".join("?" for _ in stale)
+                con.execute(f"DELETE FROM {PASSAGE_TERMS} WHERE passage_id IN ({marks})", stale)
+                con.execute(f"DELETE FROM {PASSAGES} WHERE id IN ({marks})", stale)
+                result["deleted"] = stale
+        return result
 
     def passages_for(self, *, source_id: int | None = None, term_id: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
         if not self.k.path.exists():

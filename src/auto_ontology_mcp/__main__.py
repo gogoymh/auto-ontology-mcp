@@ -316,6 +316,11 @@ def cmd_export_wiki(args: argparse.Namespace) -> None:
     _print(_service().export_wiki(args.datasource, args.output))
 
 
+def cmd_index_vault(args: argparse.Namespace) -> None:
+    out = _service().knowledge.index_vault(args.path, args.exclude, args.dry_run, args.limit)
+    _print(out)
+
+
 def cmd_config(args: argparse.Namespace) -> None:
     """Print client configuration snippets."""
     checkout = Path(__file__).resolve().parents[2]
@@ -475,6 +480,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--datasource", default=None)
     p.add_argument("-o", "--output", default=None, help="folder (default: ~/.auto-ontology-mcp/wiki/<datasource>)")
     p.set_defaults(func=cmd_export_wiki)
+
+    p = sub.add_parser("index-vault", help="index the notes of the Obsidian vault (AUTO_ONTOLOGY_VAULT); a rerun reads only changed notes")
+    p.add_argument("--path", default=None, help="folder inside the vault to index (default: the whole vault)")
+    p.add_argument("--exclude", action="append", metavar="GLOB", help="vault-relative glob of notes or folders to leave out (repeatable)")
+    p.add_argument("--dry-run", action="store_true", help="report what would change without writing")
+    p.add_argument("--limit", type=int, default=None, help="most notes to write in one run (default: 500)")
+    p.set_defaults(func=cmd_index_vault)
 
     p = sub.add_parser("config", help="print client configuration snippets")
     p.add_argument("--source", default=None, help="package source for uvx (default: this GitHub repo)")

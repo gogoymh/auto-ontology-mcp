@@ -730,6 +730,17 @@ def _constraint_pattern(item: Any) -> str | None:
         pat = item["params"].get("pattern")
     return pat if isinstance(pat, str) and pat else None
 
+
+def concept_row(
+    ds_id: str, name: str, stamp: str, description: str = "", synonyms: list[str] | None = None, body: str | None = None
+) -> dict[str, Any]:
+    """A new draft concept Term row, as save_concept, save_passages and index_vault create them."""
+    return {
+        "id": new_id("term"), "datasource_id": ds_id, "name": name, "description": description, "synonyms": synonyms or [],
+        "status": "draft", "kind": "concept", "body": body, "created_at": stamp, "updated_at": stamp,
+    }
+
+
 class Knowledge:
     def __init__(self, svc: "OntologyService") -> None:
         self.svc = svc
@@ -1290,8 +1301,12 @@ class Knowledge:
                 sets = ", ".join(f"{k} = ?" for k in updates)
                 con.execute(f"UPDATE {SOURCES_TABLE} SET {sets} WHERE id = ?", (*updates.values(), row["id"]))
             return int(row["id"])
-        values["title"] = title
-        values["captured_at"] = datetime.now(UTC).replace(microsecond=0).isoformat()
+        return self._insert_source(con, title, values)
+
+    @staticmethod
+    def _insert_source(con: sqlite3.Connection, title: str, values: dict[str, Any]) -> int:
+        """Insert a new source row stamped with the capture time; returns its id."""
+        values = {**values, "title": title, "captured_at": datetime.now(UTC).replace(microsecond=0).isoformat()}
         cols = ", ".join(values)
         cur = con.execute(f"INSERT INTO {SOURCES_TABLE} ({cols}) VALUES ({', '.join('?' for _ in values)})", tuple(values.values()))
         return int(cur.lastrowid)
@@ -2758,87 +2773,14 @@ class Knowledge:
             if is_builtin(target) and self.is_knowledge(ds):
                 raise KnowledgeError(f"{target['name']!r} is a built-in table of the store, not a Term to relate to.")
             if target is None:
-                target_id = new_id("term")
-                self.store.insert(
-                    "term",
-                    {
-                        "id": target_id, "datasource_id": ds["id"], "name": clean_label(r["target"]), "description": "",
-                        "synonyms": [], "status": "draft", "kind": "concept", "created_at": stamp, "updated_at": stamp,
-                    },
-                )
+                row = concept_row(ds["id"], clean_label(r["target"]), stamp)
+                target_id = row["id"]
+                self.store.insert("term", row)
                 stubs.append(clean_label(r["target"]))
             else:
                 target_id = target["id"]
             with self.store.tx() as con:
-                existing_rel = con.execute(
-                    "SELECT * FROM term_relation WHERE source_term_id = ? AND relation = ? AND target_term_id = ?",
-                    (tid, r["relation"], target_id),
-                ).fetchone()
-                if existing_rel is None:
-                    rel_status = r.get("status") or "unverified"
-                    con.execute(
-                        """
-                        INSERT INTO term_relation (
-                            id, datasource_id, source_term_id, relation, target_term_id,
-                            description, source_id, evidence,
-                            valid_from, valid_until, superseded_by, retracted_reason,
-                            value_history, status, authorized_by, authorized_at, created_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            new_id("rel"),
-                            ds["id"],
-                            tid,
-                            r["relation"],
-                            target_id,
-                            r.get("description"),
-                            source_id,
-                            r.get("evidence"),
-                            r.get("valid_from"),
-                            r.get("valid_until"),
-                            r.get("superseded_by"),
-                            r.get("retracted_reason"),
-                            None,
-                            rel_status,
-                            r.get("authorized_by"),
-                            r.get("authorized_at"),
-                            stamp,
-                        ),
-                    )
-                else:
-                    ex = dict(existing_rel)
-                    updates: dict[str, Any] = {}
-                    for col, new_val in (
-                        ("description", r.get("description")),
-                        ("source_id", source_id),
-                        ("evidence", r.get("evidence")),
-                        ("valid_from", r.get("valid_from")),
-                        ("valid_until", r.get("valid_until")),
-                        ("superseded_by", r.get("superseded_by")),
-                        ("retracted_reason", r.get("retracted_reason")),
-                        ("status", r.get("status")),
-                        ("authorized_by", r.get("authorized_by")),
-                        ("authorized_at", r.get("authorized_at")),
-                    ):
-                        if new_val is not None and new_val != ex.get(col):
-                            updates[col] = new_val
-                    if updates:
-                        prev_snapshot = {k: ex.get(k) for k in updates}
-                        updates["value_history"] = _append_history(
-                            ex.get("value_history"),
-                            {
-                                "at": stamp,
-                                "action": "update",
-                                "previous_values": prev_snapshot,
-                                "source_id": ex.get("source_id"),
-                            },
-                        )
-                        sets = ", ".join(f"{k} = ?" for k in updates)
-                        con.execute(
-                            f"UPDATE term_relation SET {sets} WHERE id = ?",
-                            (*updates.values(), ex["id"]),
-                        )
+                self._save_relation(con, ds["id"], tid, target_id, r, source_id, stamp)
         removed = 0
         for r in remove_relations or []:
             target = self._find_term(ds, r.get("target") or "")
@@ -2861,6 +2803,81 @@ class Knowledge:
         if replaced:
             out["originals_replaced"] = replaced
         return out
+
+    @staticmethod
+    def _save_relation(
+        con: sqlite3.Connection, ds_id: str, tid: str, target_id: str, r: dict[str, Any], source_id: int | None, stamp: str
+    ) -> None:
+        """Insert one typed relation, or update the changed fields of the same one and keep the old values in its history."""
+        existing_rel = con.execute(
+            "SELECT * FROM term_relation WHERE source_term_id = ? AND relation = ? AND target_term_id = ?",
+            (tid, r["relation"], target_id),
+        ).fetchone()
+        if existing_rel is None:
+            rel_status = r.get("status") or "unverified"
+            con.execute(
+                """
+                INSERT INTO term_relation (
+                    id, datasource_id, source_term_id, relation, target_term_id,
+                    description, source_id, evidence,
+                    valid_from, valid_until, superseded_by, retracted_reason,
+                    value_history, status, authorized_by, authorized_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id("rel"),
+                    ds_id,
+                    tid,
+                    r["relation"],
+                    target_id,
+                    r.get("description"),
+                    source_id,
+                    r.get("evidence"),
+                    r.get("valid_from"),
+                    r.get("valid_until"),
+                    r.get("superseded_by"),
+                    r.get("retracted_reason"),
+                    None,
+                    rel_status,
+                    r.get("authorized_by"),
+                    r.get("authorized_at"),
+                    stamp,
+                ),
+            )
+        else:
+            ex = dict(existing_rel)
+            updates: dict[str, Any] = {}
+            for col, new_val in (
+                ("description", r.get("description")),
+                ("source_id", source_id),
+                ("evidence", r.get("evidence")),
+                ("valid_from", r.get("valid_from")),
+                ("valid_until", r.get("valid_until")),
+                ("superseded_by", r.get("superseded_by")),
+                ("retracted_reason", r.get("retracted_reason")),
+                ("status", r.get("status")),
+                ("authorized_by", r.get("authorized_by")),
+                ("authorized_at", r.get("authorized_at")),
+            ):
+                if new_val is not None and new_val != ex.get(col):
+                    updates[col] = new_val
+            if updates:
+                prev_snapshot = {k: ex.get(k) for k in updates}
+                updates["value_history"] = _append_history(
+                    ex.get("value_history"),
+                    {
+                        "at": stamp,
+                        "action": "update",
+                        "previous_values": prev_snapshot,
+                        "source_id": ex.get("source_id"),
+                    },
+                )
+                sets = ", ".join(f"{k} = ?" for k in updates)
+                con.execute(
+                    f"UPDATE term_relation SET {sets} WHERE id = ?",
+                    (*updates.values(), ex["id"]),
+                )
 
     def _record_entities(self, ds: dict[str, Any]) -> list[dict[str, Any]]:
         return sorted(
@@ -3023,6 +3040,14 @@ class Knowledge:
         replace: bool = False,
     ) -> dict[str, Any]:
         return self.index.save_passages(passages, source, delete_ids, replace)
+
+    def index_vault(
+        self, path: str | None = None, exclude: list[str] | str | None = None, dry_run: bool = False, limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Index the vault's markdown notes (or one folder of it) without a model; see ``vaultindex``."""
+        from .vaultindex import DEFAULT_LIMIT, index_vault  # noqa: PLC0415 (vaultindex imports this module lazily)
+
+        return index_vault(self, path, exclude, dry_run, limit or DEFAULT_LIMIT)
 
     def search_text(
         self,

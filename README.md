@@ -498,6 +498,26 @@ A long document does not belong in a database row, and an excerpt is no use with
 
 Existing files are never overwritten; a different original with the same name gets a numbered name (see [When a source changes](#when-a-source-changes)). Passages carry the heading they came from, so search results and exported pages link to `[[originals/Note#Heading]]` and Obsidian opens the original at that section. Set `AUTO_ONTOLOGY_VAULT` to your own vault and the generated pages and originals go to its `auto-ontology/` folder; otherwise `~/.auto-ontology-mcp/wiki/knowledge` is the vault.
 
+### Your existing vault, indexed without a model
+
+A vault of 1,000 notes should not take 1,000 model reads. `index_vault` (or `auto-ontology-mcp index-vault`) reads every markdown note in `AUTO_ONTOLOGY_VAULT` itself, with no LLM:
+
+| Note part | Becomes |
+| --- | --- |
+| The note | A source (`kind = 'vault_note'`, its vault path and a sha256 of the body) and a concept Term whose body is only the `[[link]]` back to the note, so nothing is stored twice |
+| Each heading section | A passage with that heading, split at paragraphs above 5,000 characters, so a `search_text` hit links to `[[Note#Heading]]`. A `#` inside a code fence is not a heading |
+| `[[Note]]`, `[[Note\|alias]]`, `[[Note#Heading]]`, `![[Embed]]`, `[text](Note.md)` | A `links_to` relation with the line it sits on as evidence, resolved like Obsidian (name without extension, shortest path wins), so `WITH RECURSIVE` walks your link graph. Links to notes that do not exist are listed in `unresolved_links` and create no empty concepts |
+| Frontmatter `aliases`, `tags` and `#tags` | Synonyms of the Term and tags of the source. Bad YAML is a warning, never a failure |
+
+Run it again after you edit notes: notes with the same hash are skipped without a write, a changed note gets only its own passages replaced and its outgoing links reconciled, a deleted note loses its passages and links, and a moved note (same text, new path) keeps its source, passage and Term ids. `.obsidian/`, `.trash/`, hidden folders, the export folder, the model's `originals/`, symlinks that leave the vault, notes over 2 MB, non-UTF-8 files and your `exclude` globs are skipped, each with its reason. A note the model already saved as a source is reported as `already_modeled` and left alone. `dry_run` shows the same summary and writes nothing; `limit` (500 notes by default) caps one call, and the reply says how many are left. Each call writes in one transaction per store.
+
+```text
+You     what did I write about spaced repetition, and what does it lead to?
+
+Model   → index_vault()        {"added": 1042, "passages": 3870, "links": 2210, "unresolved_links": [...]}
+        → search_text("spaced repetition")   hits link to [[Learning/Spaced Repetition#Schedule]]
+        → run_sql("WITH RECURSIVE walk ... FROM term_relations WHERE relation = 'links_to' AND depth < 3 ...")
+
 ### When a source changes
 
 Nothing is rebuilt. Each change touches the rows it concerns, and the search indexes follow row by row.
@@ -505,10 +525,11 @@ Nothing is rebuilt. Each change touches the rows it concerns, and the search ind
 | What changed | What the model does | What happens |
 | --- | --- | --- |
 | A document | Saves the source again with the same `uri` (or its id) and the new `original_text` or `original_file`, then calls `save_passages(..., replace=true)` with every passage of the new version | The source keeps its id. Passages whose text is unchanged keep their ids and Term links; the others are deleted and listed in `deleted`. The new original becomes a new note (`Team handbook (2).md`) and the source points at it, so passage `[[links]]` open the new version. The old note stays with your annotations, and `recent_changes` records the switch. `get_source` lists the records and concepts that cite the source, to correct with `edit_records` and `save_concept` |
+| A note in your vault | Calls `index_vault` again (or you run `auto-ontology-mcp index-vault`) | Only notes whose text, title or tags changed are read again; see [Your existing vault](#your-existing-vault-indexed-without-a-model) |
 | A database schema | Calls `scan_datasource` (or you run `auto-ontology-mcp scan NAME`) | Tables and columns are added to and dropped from the catalog. Terms, certified status, reviewed joins and SQL attributes stay, and inferred joins are tested again. `get_modeling_worklist` returns new tables and modeled tables that gained columns; the latter come with `new_columns` and the `current_terms` to send back with the new columns placed |
 | Rows in a database | Nothing | Queries run against the live database. A re-scan refreshes samples and profiles |
 
-The server does not watch files or compare document versions on its own: the model reads the new version and tells the store what changed. Saving the same document again changes nothing. Notes written by 0.5.0 and later carry a `sha256` of the text in their frontmatter, so a note you have annotated in Obsidian still counts as the same original; older notes are compared by their text. A note you linked yourself with `original` is yours to update and is never replaced.
+The server runs no file watcher. For a document the model saved, the model reads the new version and tells the store what changed; for notes in your vault, `index_vault` compares hashes and rereads only the notes that changed. Saving the same document again changes nothing. Notes written by 0.5.0 and later carry a `sha256` of the text in their frontmatter, so a note you have annotated in Obsidian still counts as the same original; older notes are compared by their text. A note you linked yourself with `original` is yours to update and is never replaced.
 
 ### Searching and combining
 
@@ -580,7 +601,7 @@ Every part of the [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9
 | Raw sources the model reads but never edits | Originals in the Obsidian vault, and sources in the store: title, path or URL, summary and the vault path of the original, linked from every record, concept, relation and passage |
 | Wiki pages the model writes | Concepts (definition, markdown body, typed relations) and entities (records with typed columns) |
 | Schema file (`CLAUDE.md`, `AGENTS.md`) | Rules the server sends with its handshake and tools, plus the `remember` prompt |
-| Ingest | `remember` → `define_entity`, `add_records`, `save_concept`, `save_passages` |
+| Ingest | `index_vault` for the notes already in your vault; `remember` → `define_entity`, `add_records`, `save_concept`, `save_passages` for what you share |
 | Query | `search_text` (full text of passages, bodies and sources), `search_ontology` (Terms, record values), `get_term`, `check_answerable`, `run_sql` |
 | Filing good answers back | `save_concept(append_body=...)`, `save_example_query` |
 | Lint | `review_ontology` prompt; `check_readiness` counts empty concepts and records without a source |
@@ -611,8 +632,8 @@ Limits to know about:
   `uv run --extra semantic python scripts/check_semantic_recall.py --model mpnet` and `scripts/check_answerable_precision.py --model mpnet`, one run each on a busy Mac on 2026-11-28 with the models already downloaded, so compare the p50 columns with each other rather than with the runner figure above; the first download of mpnet takes about 100 s. The `check_answerable` columns score 53 Korean phrases one at a time (28 the demo covers, 25 it does not): precision is the share of `covered` answers that name the right Term, recall the share of the 28 it covers. A vector hit covers a phrase only when it clears the larger of the model's floor and the matched name's noise level (its similarity to everyday words such as "weather" or "bread") by a margin per model, 0.30 for MiniLM and 0.40 for mpnet, the smallest that keep precision at 1.0. Without the noise level, short names such as "Tag" covered "재고", "광고" and "주가".
 
   MiniLM stays the default: at the same precision mpnet covers 2 more of the 28 phrases and finds "주문 상태" in search, for 4.5 times the disk. Pick mpnet when your users write in Korean and the disk is not a concern; either way, missed phrases saved as synonyms match directly.
-- The store indexes passages, not whole originals. What the model did not save as a passage or summary is in the vault but not in `search_text`.
-- Nothing watches your files or the vault. When a document changes, ask the assistant to read it again. Earlier versions of its original stay in the vault until you delete them.
+- `index_vault` puts every markdown note of your vault in `search_text`, section by section. Other files (PDFs, images) are in `search_text` only through what the model saved from them as passages or summaries.
+- There is no background watcher. Run `index_vault` again after editing notes and it rereads only the notes that changed; when a document the model saved changes, ask the assistant to read it again. Earlier versions of a saved original stay in the vault until you delete them.
 - It is a single-user store on your machine. Back it up by copying `~/.auto-ontology-mcp`.
 
 Large existing tables (bank exports, workout logs) need no import: connect the file itself, read-only next to the store:
@@ -650,7 +671,7 @@ Reading the photo is up to the agent's model, so use one that accepts images. Th
 | SQL attributes | `suggest_sql_attributes`, `save_sql_attribute` |
 | Explore | `search_ontology`, `get_term`, `describe_table`, `lookup_values` |
 | Answer | `check_answerable`, `get_query_context`, `validate_sql`, `run_sql`, `check_answer`, `save_example_query` |
-| Knowledge store | `define_entity`, `add_records`, `edit_records`, `save_concept`, `save_passages`, `search_text`, `get_source`, `list_terms`, `recent_changes`, `export_wiki` |
+| Knowledge store | `define_entity`, `add_records`, `edit_records`, `save_concept`, `save_passages`, `index_vault`, `search_text`, `get_source`, `list_terms`, `recent_changes`, `export_wiki` |
 | Facts and sources | `list_conflicts`, `resolve_conflict`, `audit_rules`, `verify_source_authority` (admin only) |
 | Share and Ontology Trilogy | `export_ontology`, `import_ontology`, `ingest_ontology_anything`, `apply_lean_mappings` |
 | Stage and roll back | `save_golden_query`, `stage_changes` |
@@ -665,7 +686,7 @@ Prompts: `build_ontology`, `answer_question`, `remember`, `review_ontology`. Res
 
 Read tools carry `readOnlyHint`, and tools that can delete carry `destructiveHint`, so clients can skip or require confirmation accordingly.
 
-A client that only asks questions of databases someone has already modeled can set `AUTO_ONTOLOGY_TOOLSETS=answer`: the server then exposes the 14 tools in the Status, Explore and Answer rows plus `find_join_path`, `search` and `fetch` and leaves the modeling and knowledge-store steps out of its handshake instructions. That cuts the tool definitions (the `tools/list` JSON) the client sends with every request from about 105,000 characters for all 48 tools to about 20,000. Add `model`, `knowledge` or `share` to the list to expose those groups as well.
+A client that only asks questions of databases someone has already modeled can set `AUTO_ONTOLOGY_TOOLSETS=answer`: the server then exposes the 14 tools in the Status, Explore and Answer rows plus `find_join_path`, `search` and `fetch` and leaves the modeling and knowledge-store steps out of its handshake instructions. That cuts the tool definitions (the `tools/list` JSON) the client sends with every request from about 105,000 characters for all 49 tools to about 20,000. Add `model`, `knowledge` or `share` to the list to expose those groups as well.
 
 ## How it works
 
@@ -786,6 +807,7 @@ auto-ontology-mcp scan NAME            re-scan; Terms and reviewed joins are kep
 auto-ontology-mcp list                 readiness of every datasource
 auto-ontology-mcp export NAME -o ontology.yaml
 auto-ontology-mcp export-wiki -o ~/vault/ontology   Obsidian vault of the knowledge store
+auto-ontology-mcp index-vault [--path P] [--exclude GLOB] [--dry-run]   index AUTO_ONTOLOGY_VAULT's notes; reruns read only changed notes
 auto-ontology-mcp import NAME ontology.yaml
 auto-ontology-mcp remove NAME
 auto-ontology-mcp config               print client configuration snippets

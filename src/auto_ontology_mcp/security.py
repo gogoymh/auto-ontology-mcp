@@ -84,6 +84,7 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
         "resolve_conflict",
         "save_concept",
         "save_passages",
+        "index_vault",
         "export_wiki",
         "export_ontology",
         "import_ontology",

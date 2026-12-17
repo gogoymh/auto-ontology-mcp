@@ -225,8 +225,8 @@ TOOL_GROUPS: dict[str, str] = {
         "model",
     ),
     **dict.fromkeys(
-        ["define_entity", "add_records", "edit_records", "list_conflicts", "resolve_conflict", "save_concept", "save_passages", "search_text", "get_source",
-         "list_terms", "recent_changes", "export_wiki", "audit_rules", "verify_source_authority"],
+        ["define_entity", "add_records", "edit_records", "list_conflicts", "resolve_conflict", "save_concept", "save_passages", "index_vault", "search_text",
+         "get_source", "list_terms", "recent_changes", "export_wiki", "audit_rules", "verify_source_authority"],
         "knowledge",
     ),
     **dict.fromkeys(["export_ontology", "import_ontology", "ingest_ontology_anything", "apply_lean_mappings"], "share"),
@@ -579,6 +579,16 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         src = source.model_dump(exclude_none=True) if isinstance(source, SourceInput) else source
         items = [x.model_dump(exclude_none=True) for x in passages] if passages else None
         return svc.knowledge.save_passages(items, src, delete_ids, replace)
+
+    @tool(WRITE, title="Index the notes of the Obsidian vault")
+    def index_vault(
+        path: Annotated[str | None, Field(description="Folder inside the vault to index, relative to it (default: the whole vault).")] = None,
+        exclude: Annotated[list[str] | None, Field(description="Vault-relative globs of notes or folders to leave out, e.g. ['Templates/*', '*.excalidraw.md'].")] = None,
+        dry_run: Annotated[bool, Field(description="Report what would be added, changed, moved or removed without writing anything.")] = False,
+        limit: Annotated[int, Field(ge=1, le=5000, description="Most notes to write in one call; call again for the rest.")] = 500,
+    ) -> dict[str, Any]:
+        """Store the user's Obsidian vault in the knowledge store without a model: each markdown note becomes a source, a concept Term and one passage per heading, and [[wikilinks]] between notes become links_to relations. Call it first when the user mentions their notes or vault, before search_text and relation SQL, and again after edits: unchanged notes are skipped, changed ones re-read, deleted ones removed, moved ones keep ids. Do not copy vault notes into save_passages. Skips .obsidian, .trash, export pages and unsafe files with reasons. Returns counts, unresolved_links, skipped and warnings."""
+        return svc.knowledge.index_vault(path, exclude, dry_run, limit)
 
     @tool(READ, title="Full-text search in the knowledge store")
     def search_text(
@@ -985,6 +995,8 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         subject = f" about: {what}" if what else ""
         return (
             f"Read what I shared in this conversation{subject} and store it with the auto-ontology tools.\n"
+            "0. If it is about my own notes or Obsidian vault, call index_vault first, then search_text and SQL "
+            "over term_relations (links_to); do not copy vault notes into save_passages yourself.\n"
             "1. search_ontology(datasource='knowledge') for the things involved; reuse existing Terms.\n"
             "2. Facts to count or compare: define_entity if needed, then add_records with source and _evidence.\n"
             "3. Ideas and explanations: save_concept with a definition, a body and typed relations, with the source.\n"
