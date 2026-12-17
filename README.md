@@ -21,7 +21,8 @@
   <a href="#how-it-works">How it works</a> ·
   <a href="#safety">Safety</a> ·
   <a href="https://github.com/gogoymh/ontology-anything">Ontology Anything</a> ·
-  <a href="#the-ontology-trilogy">Trilogy</a>
+  <a href="#the-ontology-trilogy">Trilogy</a> ·
+  <a href="#citation">Cite</a>
 </p>
 
 <a href="https://github.com/gogoymh/auto-ontology-mcp"><img src="docs/assets/star.gif" width="380" alt="Animation: a cursor clicks the Star button and it turns into Starred"></a>
@@ -887,6 +888,23 @@ This is a personal open-source project. I built it on my own time and with my ow
 - It is not affiliated with, sponsored by or endorsed by NVIDIA, or by any company or organization I am associated with. "Auto Ontology" refers to the NVIDIA project this work builds on.
 - It is provided "as is", without warranty of any kind, under the [Apache License 2.0](LICENSE). Use it at your own risk.
 - You decide what it touches. Review which databases and files you connect, and keep in mind that what the server returns is passed to the model behind your MCP client and handled under that provider's terms.
+
+## Citation
+
+Auto Ontology MCP is chapter III of the [Ontology Trilogy](#the-ontology-trilogy); [Ontology Anything](https://github.com/gogoymh/ontology-anything) (I) and [Meta Ontology Lean](https://github.com/gogoymh/meta-ontology-lean) (II) are cited the same way.
+
+If you use it in your work, please cite it as below. GitHub's **Cite this repository** button gives the same entry from [`CITATION.cff`](CITATION.cff), which also lists [NVIDIA Auto Ontology](https://github.com/NVIDIA/auto-ontology) as the work it builds on.
+
+```bibtex
+@software{autoontologymcp2026,
+  author  = {유, 민형},
+  title   = {Auto Ontology MCP: A semantic layer your AI assistant builds and queries},
+  year    = {2026},
+  version = {0.8.0},
+  url     = {https://github.com/gogoymh/auto-ontology-mcp},
+  license = {Apache-2.0}
+}
+```
 
 ## License
 
