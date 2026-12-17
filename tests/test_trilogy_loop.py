@@ -518,3 +518,81 @@ async def test_upstream_readme_example_and_contract_1_3_ingest(settings):
     assert [list(r) for r in rows] == [["Engine", "core"]]
     svc_term = next(t for t in exported["terms"] if t["name"] == "Service")
     assert "## Ontology" in (svc_term.get("body") or "")
+
+
+async def test_contract_1_5_readme_example_versions_and_composite_key_ingest(settings):
+    """Contract 1.5 (Ontology Anything OA-184, OA-189, OA-191): the README example as it now reads,
+    each superseded or retracted version as its own row naming its successor by keys, a relation
+    re-asserted as current with status "unverified", and a composite foreign key as a `foreign_key`
+    rule in the source entity's `ontology.constraints`, which export_ontology hands back as given."""
+    readme = {**UPSTREAM_README_EXAMPLE, "meta": {**UPSTREAM_README_EXAMPLE["meta"], "contract_version": "1.5"}}
+    fk = {
+        "kind": "foreign_key",
+        "target": "Line",
+        "params": {
+            "relation": "REFERS_TO",
+            "references": "Pair",
+            "constraints": ["lines(a, b) → pairs(x, y)"],
+            "key_columns": [["a", "x"], ["b", "y"]],
+        },
+    }
+    doc = {
+        "meta": {"contract": "auto-ontology-mcp", "contract_version": "1.5"},
+        "source": {"title": "expenses.txt", "kind": "text"},
+        "entities": [
+            {"name": "Pair", "table": "pairs", "keys": ["x", "y"],
+             "columns": [{"name": "x", "type": "text", "required": True}, {"name": "y", "type": "text", "required": True}]},
+            {"name": "Line", "table": "lines", "keys": ["a", "b"], "ontology": {"constraints": [fk]},
+             "columns": [{"name": "a", "type": "text", "required": True}, {"name": "b", "type": "text", "required": True}]},
+            {"name": "Expense", "table": "expenses", "keys": ["name"],
+             "columns": [{"name": "name", "type": "text", "required": True}, {"name": "amount", "type": "integer"}]},
+        ],
+        "records": [{
+            "entity": "Expense", "on_conflict": "update", "create_missing_refs": True,
+            "records": [
+                # Current records first, then every retired version, as the 1.5 serializer orders them.
+                {"name": "Rent", "amount": 1200, "_valid_from": "2026-11-15", "_locator": "line 2"},
+                {"name": "rent ", "amount": 1000, "_status": "superseded", "_valid_from": "2026-11-01",
+                 "_valid_until": "2026-11-15", "_superseded_by": {"keys": {"name": "Rent"}}, "_locator": "line 1"},
+                {"name": "Taxi", "amount": 50, "_status": "retracted", "_retracted_reason": "refunded", "_locator": "line 3"},
+            ],
+        }],
+        "concepts": [
+            # Older versions of a Term come first; a triple they retired is current again only when said so.
+            {"name": "Rent", "description": "Rent as first billed",
+             "relations": [{"relation": "paid_to", "target": "Landlord A", "status": "superseded"}]},
+            {"name": "Rent", "description": "Rent as corrected",
+             "relations": [{"relation": "paid_to", "target": "Landlord A", "status": "unverified"}]},
+        ],
+        "passages": [],
+        "glossary": [],
+    }
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        assert await _load_doc(client, readme) == []
+        res = await _call(client, "ingest_ontology_anything", {"payload": json.dumps(doc)})
+        assert res["records"]["Expense"]["inserted"] == 3
+        assert res["stale_facts"] == []
+        rows = (await _call(client, "run_sql", {
+            "datasource": "knowledge",
+            "sql": "SELECT e.name, e.amount, e._status, s.name, e._retracted_reason FROM expenses e "
+                   "LEFT JOIN expenses s ON s.id = e._superseded_by ORDER BY e.id",
+        }))["rows"]
+        total = (await _call(client, "run_sql", {
+            "datasource": "knowledge", "sql": "SELECT SUM(amount) FROM expenses", "current": True,
+        }))["rows"]
+        rels = (await _call(client, "run_sql", {
+            "datasource": "knowledge",
+            "sql": "SELECT from_term, relation, to_term, status FROM term_relations WHERE relation = 'paid_to'",
+        }))["rows"]
+        exported = json.loads((await _call(client, "export_ontology", {"datasource": "knowledge", "format": "json"}))["document"])
+
+    assert [list(r) for r in rows] == [
+        ["Rent", 1200, "unverified", None, None],
+        ["rent", 1000, "superseded", "Rent", None],
+        ["Taxi", 50, "retracted", None, "refunded"],
+    ]
+    assert [list(r) for r in total] == [[1200]]
+    assert [list(r) for r in rels] == [["Rent", "paid_to", "Landlord A", "unverified"]]
+    line = next(t for t in exported["terms"] if t["name"] == "Line")
+    assert line["ontology"]["constraints"] == [fk]
+    assert any(r["rule"] == "constraints" and r["value"] == [fk] for r in res["rule_audit"]["stored_only_rules"])
