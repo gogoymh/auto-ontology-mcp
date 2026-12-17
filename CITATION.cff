@@ -1,0 +1,31 @@
+# Cite this repository. GitHub turns this file into the "Cite this repository" button.
+# The BibTeX in the README's Citation section must say the same; tests/test_citation.py checks both.
+cff-version: 1.2.0
+message: "If you use Auto Ontology MCP, please cite it as below."
+type: software
+title: "Auto Ontology MCP: A semantic layer your AI assistant builds and queries"
+abstract: "NVIDIA Auto Ontology's semantic layer and a personal knowledge base as an MCP server for Claude, ChatGPT and other MCP clients. Chapter III of the Ontology Trilogy, with Ontology Anything (I) and Meta Ontology Lean (II)."
+authors:
+  - family-names: "Yu"
+    given-names: "Minhyeong"
+version: 0.8.0
+date-released: 2026-12-13
+license: Apache-2.0
+url: "https://github.com/gogoymh/auto-ontology-mcp"
+repository-code: "https://github.com/gogoymh/auto-ontology-mcp"
+keywords:
+  - mcp
+  - ontology
+  - semantic-layer
+  - text-to-sql
+  - claude
+  - chatgpt
+references:
+  - type: software
+    title: "Auto Ontology"
+    authors:
+      - name: "NVIDIA CORPORATION & AFFILIATES"
+    license: Apache-2.0
+    url: "https://github.com/NVIDIA/auto-ontology"
+    repository-code: "https://github.com/NVIDIA/auto-ontology"
+    notes: "Auto Ontology MCP is a derivative work of NVIDIA Auto Ontology; NOTICE lists the adapted files."
