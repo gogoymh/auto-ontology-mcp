@@ -58,6 +58,14 @@ _SYSTEM_SCHEMAS = {
 }
 
 
+def _property_changes(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    return {
+        field: {"before": before[field], "after": value}
+        for field, value in after.items()
+        if before[field] != value
+    }
+
+
 def _default_schemas(inspector: sa.Inspector, backend: str) -> list[str | None]:
     if scans_default_schema_only(backend):
         return [None]
@@ -406,6 +414,7 @@ class Scanner:
         workers: int | None = None,
         pii: PiiPatterns | None = None,
         auto_pii: bool = False,
+        on_schema_change: Callable[[dict[str, Any], sqlite3.Connection], str] | None = None,
     ) -> dict[str, Any]:
         """Read the schema. With *tables*, only matching tables and views are read; tables
         scanned earlier that fall outside the filter stay in the catalog untouched. Of what a
@@ -611,8 +620,10 @@ class Scanner:
 
         if tables is not None and not extracted:
             warnings.append(f"The table filter {', '.join(tables.patterns)} matched no table or view.")
-        table_ids = self._upsert_catalog(
-            ds, extracted, tables, unread=unread, unlisted=unlisted, login_schema=login_schema
+        table_ids, schema_diff, change_event_id = self._upsert_catalog(
+            ds, extracted, tables, unread=unread, unlisted=unlisted, login_schema=login_schema,
+            selected_schemas={native(s) or login_schema for s in schema_list} if wanted else None,
+            on_schema_change=on_schema_change,
         )
         self._sync_declared_fks(ds, extracted, table_ids, warnings, backend=backend)
         self._trace_views(ds, extracted, table_ids, backend, outside)
@@ -652,6 +663,8 @@ class Scanner:
             "tables": len(extracted),
             "columns": sum(len(t["columns"]) for t in extracted),
             "profiled_tables": profiled,
+            "schema_diff": schema_diff,
+            "change_event_id": change_event_id,
             **{k: pii_summary[k] for k in ("pii_columns", "pii_auto_tagged", "pii_inherited") if pii_summary[k]},
             **({"table_filter": tables.patterns, "skipped_by_filter": skipped} if tables is not None else {}),
             **({"partitioned_tables": partitioned} if partitioned else {}),
@@ -669,16 +682,29 @@ class Scanner:
         unread: Iterable[tuple[str, str]] = (),
         unlisted: Iterable[str] = (),
         login_schema: str = "",
-    ) -> dict[tuple[str, str], str]:
+        selected_schemas: set[str] | None = None,
+        on_schema_change: Callable[[dict[str, Any], sqlite3.Connection], str] | None = None,
+    ) -> tuple[dict[tuple[str, str], str], dict[str, list[dict[str, Any]]], str | None]:
         unread, unlisted = set(unread), set(unlisted)
-        existing = {(t["schema_name"], t["name"]): t for t in self.store.tables(ds["id"])}
         seen: dict[tuple[str, str], str] = {}
+        diff: dict[str, list[dict[str, Any]]] = {
+            "added_tables": [], "removed_tables": [], "changed_tables": [],
+            "added_columns": [], "removed_columns": [], "changed_columns": [],
+        }
+        event_id = None
         with self.store.tx() as con:
+            con.execute("BEGIN IMMEDIATE")
+            existing = {
+                (row["schema_name"], row["name"]): row
+                for row in con.execute("SELECT * FROM catalog_table WHERE datasource_id = ?", (ds["id"],))
+            }
             for t in extracted:
                 key = (t["schema"], t["name"])
+                ref = {"schema": key[0], "table": key[1]}
                 row = existing.get(key)
                 pk = list(t["pk"])
                 if row is None:
+                    diff["added_tables"].append(ref)
                     tid = new_id("tbl")
                     self.store.insert(
                         "catalog_table",
@@ -692,18 +718,29 @@ class Scanner:
                     )
                 else:
                     tid = row["id"]
+                    old_pk = [] if row["pk_inferred"] else json.loads(row["pk"] or "[]")
+                    changes = _property_changes(
+                        {"table_type": row["table_type"], "pk": old_pk},
+                        {"table_type": t["kind"], "pk": pk},
+                    )
+                    if changes:
+                        diff["changed_tables"].append({**ref, "changes": changes})
                     values: dict[str, Any] = {"table_type": t["kind"], "view_sources": t["view_sources"]}
                     if "partition_key" in t:
                         values["partition_key"] = t["partition_key"]
                     if t["comment"]:
                         values["description"] = t["comment"]
-                    if pk or not row.get("pk_inferred"):
+                    if pk or not row["pk_inferred"]:
                         values["pk"] = pk
                         values["pk_inferred"] = 0
                     self.store.update("catalog_table", tid, values, con)
                 seen[key] = tid
 
-                old_cols = {c["name"]: c for c in (con.execute("SELECT id, name, description FROM catalog_column WHERE table_id = ?", (tid,)).fetchall())}
+                old_cols = {
+                    c["name"]: c for c in con.execute(
+                        "SELECT id, name, data_type, is_nullable FROM catalog_column WHERE table_id = ?", (tid,)
+                    )
+                }
                 new_names = set()
                 for ordinal, col in enumerate(t["columns"]):
                     name = col["name"]
@@ -712,33 +749,52 @@ class Scanner:
                         dtype = str(col["type"])
                     except Exception:
                         dtype = type(col["type"]).__name__
+                    nullable = bool(col.get("nullable", True))
                     if name in old_cols:
-                        values = {"data_type": dtype, "is_nullable": bool(col.get("nullable", True)), "ordinal": ordinal}
+                        old = old_cols[name]
+                        changes = _property_changes(
+                            {"data_type": old["data_type"], "is_nullable": bool(old["is_nullable"])},
+                            {"data_type": dtype, "is_nullable": nullable},
+                        )
+                        if changes:
+                            diff["changed_columns"].append({**ref, "column": name, "changes": changes})
+                        values = {"data_type": dtype, "is_nullable": nullable, "ordinal": ordinal}
                         if col.get("comment"):
                             values["description"] = col["comment"]
                         self.store.update("catalog_column", old_cols[name]["id"], values, con)
                     else:
+                        if row is not None:
+                            diff["added_columns"].append({**ref, "column": name})
                         self.store.insert(
                             "catalog_column",
                             {
                                 "id": new_id("col"), "table_id": tid, "name": name, "data_type": dtype,
-                                "is_nullable": bool(col.get("nullable", True)), "ordinal": ordinal,
+                                "is_nullable": nullable, "ordinal": ordinal,
                                 "description": col.get("comment"),
                             },
                             con,
                         )
                 for name, old in old_cols.items():
                     if name not in new_names:
+                        diff["removed_columns"].append({**ref, "column": name})
                         con.execute("DELETE FROM catalog_column WHERE id = ?", (old["id"],))
             for key, row in existing.items():
                 # Only tables the scan covered, listed and did not find are gone from the database.
                 # Tables outside the filter, tables whose reflection failed and tables in a schema
                 # that could not be listed were not looked at, so they are kept.
-                if key in seen or key in unread or key[0] in unlisted:
+                schema, name = key
+                if key in seen or key in unread or schema in unlisted:
                     continue
-                if table_filter is None or table_filter.matches(key[0], key[1], login_schema):
+                if selected_schemas is not None and (schema or login_schema) not in selected_schemas:
+                    continue
+                if table_filter is None or table_filter.matches(schema, name, login_schema):
+                    diff["removed_tables"].append({"schema": schema, "table": name})
                     con.execute("DELETE FROM catalog_table WHERE id = ?", (row["id"],))
-        return seen
+            for entries in diff.values():
+                entries.sort(key=lambda entry: (entry["schema"], entry["table"], entry.get("column", "")))
+            if on_schema_change is not None and any(diff.values()):
+                event_id = on_schema_change(diff, con)
+        return seen, diff, event_id
 
     def _trace_views(
         self, ds: dict[str, Any], extracted: list[dict[str, Any]], table_ids: dict[tuple[str, str], str], backend: str,

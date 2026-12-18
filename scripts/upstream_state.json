@@ -1,7 +1,7 @@
 {
   "remote": "https://github.com/NVIDIA/auto-ontology",
-  "reviewed": "76e16d14cd118a46d9451cb902cc5042fa59137e",
-  "reviewed_at": "2026-12-17",
+  "reviewed": "a8bc7ccff4cf03ab056126cd8ff90d9781a3b659",
+  "reviewed_at": "2026-12-18",
   "ported": {
     "auto_ontology/semantic/term_extractor.py": {
       "local": [
@@ -126,6 +126,13 @@
         "partitions.py"
       ],
       "synced": "76e16d14cd118a46d9451cb902cc5042fa59137e"
+    },
+    "auto_ontology/catalog/diff.py": {
+      "local": [
+        "catalog.py",
+        "impact.py"
+      ],
+      "synced": "a8bc7ccff4cf03ab056126cd8ff90d9781a3b659"
     }
   }
 }

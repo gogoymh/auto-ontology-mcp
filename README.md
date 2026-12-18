@@ -705,6 +705,8 @@ Reading the photo is up to the agent's model, so use one that accepts images. Th
 
 **Re-check only what a change touched.** After a document is revised, a column is added or a metric is redefined, `analyze_impact` names the golden queries, reports and example queries that depend on it, and `revalidate_impacted` with the same arguments re-runs just those. `ingest_ontology_anything` takes Ontology Anything's output as is, deduplicates a document sent twice and returns the `source_id` of a revised one for that check.
 
+`scan_datasource` returns a `schema_diff` with table and column additions and removals, plus before/after values for changes to table kind, declared primary keys, column data types, and nullability. After the initial scan, it records each diff and the counts of potentially affected saved queries and reports in `list_change_events`. An unchanged rescan creates no event. Table and column entries carry their schema separately so identically named tables in different schemas can be distinguished.
+
 Prompts: `build_ontology`, `answer_question`, `remember`, `review_ontology`. Resource: `ontology://guide`. The server also sends its workflow as MCP instructions at handshake, so the model knows to check answerability and validate before it runs anything.
 
 Read tools carry `readOnlyHint`, and tools that can delete carry `destructiveHint`, so clients can skip or require confirmation accordingly.

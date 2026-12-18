@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from . import vault
@@ -54,6 +55,7 @@ def _record_change_event(
     datasource_id: str | None = None,
     diff: dict[str, Any] | None = None,
     impact: dict[str, Any] | None = None,
+    con: sqlite3.Connection | None = None,
 ) -> str:
     eid = new_id("chg")
     svc.store.insert(
@@ -68,18 +70,37 @@ def _record_change_event(
             "impact": impact or {},
             "created_at": now(),
         },
+        con,
     )
-    svc.store.log("change_event", eid, kind, {"target": target, "summary": summary})
+    svc.store.log("change_event", eid, kind, {"target": target, "summary": summary}, con)
     return eid
 
 
 def list_change_events(svc: "OntologyService", *, kind: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    svc._check_access(tool="list_change_events")
+    conditions = []
+    params = []
     if kind:
-        return svc.store.all(
-            "SELECT * FROM change_event WHERE kind = ? ORDER BY created_at DESC LIMIT ?",
-            (kind, int(limit)),
-        )
-    return svc.store.all("SELECT * FROM change_event ORDER BY created_at DESC LIMIT ?", (int(limit),))
+        conditions.append("kind = ?")
+        params.append(kind)
+    if svc._access_policy is not None:
+        permitted = []
+        for ds in svc.store.datasources():
+            try:
+                svc._check_access(datasource=ds["name"])
+            except OntologyError:
+                continue
+            permitted.append(ds["id"])
+        if not permitted:
+            return []
+        marks = ", ".join("?" for _ in permitted)
+        conditions.append(f"datasource_id IN ({marks})")
+        params.extend(permitted)
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    return svc.store.all(
+        f"SELECT * FROM change_event{where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        (*params, int(limit)),
+    )
 
 
 def register_report(
@@ -458,64 +479,44 @@ def ingest_document_revision(
     }
 
 
+def _schema_impact(svc: "OntologyService", datasource: str, diff: dict[str, Any]) -> dict[str, Any]:
+    # Match the owning tables so SELECT * and removed columns are covered too.
+    tables = sorted({item["table"] for entries in diff.values() for item in entries})
+    return analyze_impact(svc, datasource=datasource, tables=tables)
+
+
+def record_schema_change(
+    svc: "OntologyService", ds: dict[str, Any], diff: dict[str, Any], con: sqlite3.Connection,
+) -> str:
+    """Persist the diff and impact totals in the transaction that updates the catalog."""
+    name = ds["name"]
+    impact = _schema_impact(svc, name, diff)
+    changes = sum(map(len, diff.values()))
+    return _record_change_event(
+        svc, "schema_change", name, f"Schema change on {name}: {changes} table or column changes",
+        datasource_id=ds["id"], diff=diff, impact=impact["totals"], con=con,
+    )
+
+
 def scan_and_detect_schema_changes(svc: "OntologyService", datasource: str) -> dict[str, Any]:
-    """Re-scan *datasource*, compute schema diff (tables & columns), record a change event, and return impact."""
-    ds = svc.ds(datasource)
-    before_tables = {t["name"]: t["id"] for t in svc.store.tables(ds["id"])}
-    before_cols: dict[str, set[str]] = {}
-    for c in svc.store.columns_for_datasource(ds["id"]):
-        before_cols.setdefault(c["table_name"], set()).add(c["name"])
-
-    scan_out = svc.scan_datasource(datasource)
-
-    after_tables = {t["name"]: t["id"] for t in svc.store.tables(ds["id"])}
-    after_cols: dict[str, set[str]] = {}
-    for c in svc.store.columns_for_datasource(ds["id"]):
-        after_cols.setdefault(c["table_name"], set()).add(c["name"])
-
-    added_tables = sorted(set(after_tables) - set(before_tables))
-    removed_tables = sorted(set(before_tables) - set(after_tables))
-    added_cols: list[str] = []
-    removed_cols: list[str] = []
-    changed_tables: set[str] = set(added_tables) | set(removed_tables)
-
-    for tbl in sorted(set(before_tables) & set(after_tables)):
-        bset = before_cols.get(tbl, set())
-        aset = after_cols.get(tbl, set())
-        for c in sorted(aset - bset):
-            added_cols.append(f"{tbl}.{c}")
-            changed_tables.add(tbl)
-        for c in sorted(bset - aset):
-            removed_cols.append(f"{tbl}.{c}")
-            changed_tables.add(tbl)
-
-    diff = {
-        "added_tables": added_tables,
-        "removed_tables": removed_tables,
-        "added_columns": added_cols,
-        "removed_columns": removed_cols,
+    """Re-scan and return the catalog diff with detailed impact on saved queries and reports."""
+    scan = svc.scan_datasource(datasource)
+    diff = scan["schema_diff"]
+    # Preserve the original helper's string lists for additions and removals.
+    legacy_diff = {
+        key: [
+            ".".join(part for part in (item["schema"], item["table"], item.get("column")) if part)
+            for item in entries
+        ] if key.startswith(("added_", "removed_")) else entries
+        for key, entries in diff.items()
     }
-    bare_cols = [c.split(".", 1)[1] for c in added_cols + removed_cols]
-    impact = analyze_impact(svc, datasource=datasource, tables=sorted(changed_tables), columns=bare_cols)
-    has_changes = bool(added_tables or removed_tables or added_cols or removed_cols)
-    eid = None
-    if has_changes:
-        eid = _record_change_event(
-            svc,
-            "schema_change",
-            datasource,
-            f"Schema change on {datasource}: +{len(added_tables)}/-{len(removed_tables)} tables, +{len(added_cols)}/-{len(removed_cols)} cols",
-            datasource_id=ds["id"],
-            diff=diff,
-            impact=impact["totals"],
-        )
     return {
         "datasource": datasource,
-        "changed": has_changes,
-        "change_event_id": eid,
-        "diff": diff,
-        "impact": impact,
-        "scan": scan_out,
+        "changed": any(diff.values()),
+        "change_event_id": scan["change_event_id"],
+        "diff": legacy_diff,
+        "impact": _schema_impact(svc, datasource, diff),
+        "scan": scan,
     }
 
 

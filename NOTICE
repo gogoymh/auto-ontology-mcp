@@ -56,6 +56,9 @@ The following parts are adapted from Auto Ontology source files:
   (src/auto_ontology_mcp/partitions.py, read in src/auto_ontology_mcp/catalog.py: Scanner.scan),
   following catalog/extract.py's partition columns, read from the catalogs of PostgreSQL,
   MySQL/MariaDB and Oracle instead of Databricks, with PostgreSQL partitions folded into their table.
+- Comparing table kind, declared primary keys, column types and nullability on a rescan
+  (src/auto_ontology_mcp/catalog.py and src/auto_ontology_mcp/impact.py), following
+  catalog/diff.py. The local implementation records the diff and saved-query impact in SQLite.
 
 Changes: the LLM, embedding and reranking calls were removed. The MCP client's
 model performs those steps through the tools, and the server keeps the
