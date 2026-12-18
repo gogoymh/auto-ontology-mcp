@@ -761,7 +761,7 @@ A wrong answer without an error is the worst kind. `benchmarks/sql_pitfalls.py` 
 | blind3: a clinic schema, committed before any check for it | 29 of 29 | 9 of 29 | 0 of 49 correct queries |
 | blind4: a school schema, a third of the questions in Korean, committed before any check for it | 22 of 22 | 5 of 22 | 0 of 43 correct queries |
 | blind5: a library schema, written after the checks by someone who had not read them | 6 of 18 | first run | 0 of 30 correct queries |
-| blind6: a trail-permit schema, committed before the list-value check | 0 of 6 | first run | 0 of 15 correct queries |
+| blind6: a trail-permit schema, committed before the list-value check | 6 of 6 | 0 of 6 | 0 of 15 correct queries |
 
 The "before" column is the score on the day each set was committed, before any check for it existed. dev and holdout once read 100% and 93% while the blind set, new SQL on the same demo, scored 18%: the checks knew the items, not the mistakes. blind3 and blind4 were written on new schemas before any check for them and now score 100% with no false alarms (before: 9 of 29 with 1 false alarm on 49 correct queries, and 5 of 22 with 2 false alarms on 43 correct queries). That score does not carry over to a schema the checks were not aimed at. blind5 was written after those checks, on a library schema, by someone who had not read them. The first run caught 6 of 18 with 0 false alarms on 30 correct queries (mean 69.1 ms on that run), and no check was changed afterwards. Every new check starts with benchmark items committed ahead of it (see CONTRIBUTING), CI gates each set on its own, and a test fails if a blind item's id or SQL appears in the source.
 

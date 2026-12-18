@@ -2602,6 +2602,175 @@ def missing_filter(q: Query) -> Iterator[Finding]:
                 return
 
 
+_LIST_CAP = 12
+_LIST_MIN = 3
+_QUOTED = {"'", '"', "‘", "’", "“", "”"}
+_MISSING_COLUMN = re.compile(r"is a value of ([^,]+),")
+
+
+def _hangul_syllable(char: str) -> bool:
+    code = ord(char)
+    return 0xAC00 <= code <= 0xD7A3 or 0x1100 <= code <= 0x11FF or 0x3130 <= code <= 0x318F
+
+
+def _question_names_column(question: str, column: str) -> bool:
+    """The column's own words appear as a phrase, not one piece of a longer name."""
+    raw = [part for part in re.split(r"[^0-9A-Za-z가-힣]+", column) if part]
+    parts = [part for part in raw if len(part) >= _LIST_MIN]
+    if not parts or (len(raw) > 1 and len(parts) == 1):
+        return False
+    phrase = r"(?<![A-Za-z0-9])" + r"[\s_]+".join(re.escape(part) for part in parts) + r"(?![A-Za-z0-9])"
+    return re.search(phrase, question, re.IGNORECASE) is not None
+
+
+def _stated_value(question: str, spelling: str, column: str) -> bool:
+    """A whole token the question uses for this column: a particle, quotes, or the column's name."""
+    pattern = rf"(?<![A-Za-z0-9]){re.escape(spelling)}(?![A-Za-z0-9])"
+    matches = list(re.finditer(pattern, question, re.IGNORECASE))
+    if not matches:
+        return False
+    if _question_names_column(question, column):
+        return True
+    for match in matches:
+        after = question[match.end()] if match.end() < len(question) else ""
+        before = question[match.start() - 1] if match.start() else ""
+        if after and _hangul_syllable(after):
+            return True
+        if before in _QUOTED and after in _QUOTED:
+            return True
+    return False
+
+
+def _compared_literals(q: Query) -> dict[tuple[str, str], set[str]]:
+    """String literals a column is positively compared to, ignoring negation, ranges and patterns."""
+    found: dict[tuple[str, str], set[str]] = {}
+
+    def add(node: exp.Expression, column: exp.Expression, text: str) -> None:
+        if node.find_ancestor(exp.Not) is not None:
+            return
+        meta = _column_meta(q, column)
+        if meta is None:
+            return
+        key = (meta["table_name"].casefold(), meta["name"].casefold())
+        found.setdefault(key, set()).add(text.casefold())
+
+    for node in q.find(exp.EQ):
+        left, right = _unparen(node.left), _unparen(node.right)
+        if isinstance(right, exp.Column) and isinstance(left, exp.Literal) and left.is_string:
+            left, right = right, left
+        if isinstance(left, exp.Column) and isinstance(right, exp.Literal) and right.is_string:
+            add(node, left, str(right.this))
+    for node in q.find(exp.In):
+        target = _unparen(node.this)
+        if not isinstance(target, exp.Column):
+            continue
+        texts: list[str] = []
+        for expr in node.expressions or []:
+            lit = _unparen(expr)
+            if not isinstance(lit, exp.Literal) or not lit.is_string:
+                texts = []
+                break
+            texts.append(str(lit.this))
+        for text in texts:
+            add(node, target, text)
+    return found
+
+
+def _referenced_columns(q: Query) -> set[tuple[str, str]]:
+    found = set()
+    for column in q.find(exp.Column):
+        meta = _column_meta(q, column)
+        if meta is not None:
+            found.add((meta["table_name"].casefold(), meta["name"].casefold()))
+    return found
+
+
+def _already_missing(q: Query) -> set[tuple[str, str]]:
+    named = set()
+    for finding in missing_filter(q):
+        match = _MISSING_COLUMN.search(finding.message)
+        if match is None:
+            continue
+        table, sep, column = match.group(1).rpartition(".")
+        if sep:
+            named.add((table.casefold(), column.casefold()))
+    return named
+
+
+def _closed_strings(col: dict[str, Any]) -> dict[str, str] | None:
+    if not col.get("value_set_complete") or col.get("pii") or not is_text_type(col.get("data_type")):
+        return None
+    found: dict[str, str] = {}
+    for value in _sample_list(col):
+        if isinstance(value, str) and value.strip():
+            found.setdefault(value.strip().casefold(), value.strip())
+    if not found or len(found) > _LIST_CAP:
+        return None
+    return found
+
+
+def _shown(closed: dict[str, str], keys: Iterable[str]) -> str:
+    return ", ".join(f"'{closed[key]}'" for key in keys)
+
+
+def stated_list_value(q: Query) -> Iterator[Finding]:
+    """A short closed list lost, replaced, or grew a value the question did not name."""
+    if not q.question:
+        return
+    used = _referenced_columns(q)
+    compared = _compared_literals(q)
+    spoken = _already_missing(q)
+    stems = {_stem(name) for _table, name in used}
+    for table in sorted(_read_tables(q)):
+        for col in _table_columns(q, table).values():
+            closed = _closed_strings(col)
+            if closed is None:
+                continue
+            key = (col["table_name"].casefold(), col["name"].casefold())
+            if key in spoken:
+                continue
+            stated = sorted(
+                token
+                for token, spelling in closed.items()
+                if len(spelling) >= _LIST_MIN and _stated_value(q.question, spelling, col["name"])
+            )
+            if not stated:
+                continue
+            if key not in used:
+                # A column the query does use can already carry this word (a date named for the value).
+                live = [token for token in stated if closed[token].casefold()[:5] not in stems]
+                if not live:
+                    continue
+                named = _shown(closed, live)
+                fix = f"{_name(col)} = {named}" if len(live) == 1 else f"{_name(col)} IN ({named})"
+                kind = "a value" if len(live) == 1 else "values"
+                yield Finding(
+                    "stated_value_missing",
+                    f"The question names {named}, {kind} of {_name(col)}, but the SQL never uses that column. "
+                    f"Filter with {fix}.",
+                )
+                continue
+            got = compared.get(key)
+            if not got or not got <= set(closed):
+                continue
+            if got.isdisjoint(stated):
+                named = _shown(closed, stated)
+                kind = "a value" if len(stated) == 1 else "values"
+                fix = f"{_name(col)} = {named}" if len(stated) == 1 else f"{_name(col)} IN ({named})"
+                yield Finding(
+                    "stated_value_swapped",
+                    f"The question names {named}, {kind} of {_name(col)}, but the SQL compares that column only to "
+                    f"{_shown(closed, sorted(got))}. Filter with {fix}.",
+                )
+            elif got - set(stated):
+                yield Finding(
+                    "stated_value_added",
+                    f"The question names {_shown(closed, stated)} for {_name(col)}, but the SQL also keeps "
+                    f"{_shown(closed, sorted(got - set(stated)))}, which the question does not name. "
+                    f"Keep {_name(col)} to the named values only.",
+                )
+
+
 _PER_WORD = re.compile(r"\b(?:per|each|every|in\s+each|for\s+each)\s+([a-z]+)", re.IGNORECASE)
 
 
@@ -3597,6 +3766,7 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     derived_column,
     count_without_distinct,
     missing_filter,
+    stated_list_value,
     per_group_limit,
     order_grain_average,
     ratio_average,
