@@ -395,6 +395,7 @@ def migrate_plaintext_urls(
             "migrated": [],
         }
 
+    svc.staging.check_write_access()
     backup_path = svc.store.path.with_name(f"{svc.store.path.name}.pre_cred_migrate.bak")
     stored_keys: list[str] = []
     migrated: list[dict[str, str]] = []

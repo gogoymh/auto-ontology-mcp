@@ -17,7 +17,7 @@ from typing import Any, Callable
 import yaml
 from sqlglot import exp
 
-from . import __version__, answers, files, guidance, partitions, structure
+from . import __version__, answers, cross_source, files, guidance, partitions, structure
 from .catalog import PiiPatterns, Scanner, TableFilter
 from .config import Settings, split_patterns
 from .datasources import (
@@ -62,6 +62,11 @@ from .store import Store, new_id, now
 from .validation import Validator, limited, qtable
 
 logger = logging.getLogger(__name__)
+
+_CROSS_SOURCE_SQL = (
+    "A query can join tables of several datasources by qualifying each table with the datasource name, "
+    "for example FROM demo.states JOIN targets.targets. The combined query runs in SQLite."
+)
 
 # A search that finds nothing by its own words is remembered this long (seconds) so the next
 # search, usually the model's translation, can offer to save it as a synonym.
@@ -1114,6 +1119,31 @@ class OntologyService:
                 )
         return out[:40]
 
+    def _cross_datasource_relationship(self, ds: dict[str, Any], source: str, target: str) -> dict[str, Any] | None:
+        """A join across datasources is not stored: relationship.datasource_id is one datasource."""
+        names = {d["name"].casefold() for d in self.store.datasources()}
+        tables = self.store.tables(ds["id"])
+        schemas = {(t.get("schema_name") or "").casefold() for t in tables if t.get("schema_name")}
+        local = {t["name"].casefold() for t in tables}
+        anchor = ds["name"].casefold()
+        for ref in (source, target):
+            parts = [p for p in (ref or "").split(".") if p]
+            if len(parts) < 2:
+                continue
+            first = parts[0].casefold()
+            if first == anchor or first in schemas or first in local:
+                continue
+            if first in names:
+                return {
+                    "saved": False,
+                    "message": (
+                        f"{ref} names datasource {first}, and a relationship is stored for one datasource only. "
+                        "Write the join in the query as FROM demo.states JOIN targets.targets. "
+                        "The combined query runs in SQLite."
+                    ),
+                }
+        return None
+
     def set_relationship(
         self,
         action: str,
@@ -1133,6 +1163,9 @@ class OntologyService:
         if action == "add":
             if not source or not target:
                 raise OntologyError("add needs source='table.column' and target='table.column'.")
+            refused = self._cross_datasource_relationship(ds, source, target)
+            if refused is not None:
+                return refused
             s, t = self.column_ref(ds, source), self.column_ref(ds, target)
             existing = self.store.one(
                 "SELECT id FROM relationship WHERE source_column_id = ? AND target_column_id = ?", (s["id"], t["id"])
@@ -2029,6 +2062,7 @@ class OntologyService:
                 "found": False,
                 "message": f"No chain of accepted relationships connects {a['name']} and {b['name']}. "
                 "Check list_relationships for proposed or unlinked columns.",
+                "cross_source": _CROSS_SOURCE_SQL,
             }
         alternatives = []
         for hop in hops:
@@ -2046,6 +2080,7 @@ class OntologyService:
             "fan_out_warning": [f"{h['from']} → {h['to']} is one-to-many: rows of {h['from']} repeat." for h in hops if h["fans_out"]],
             "shared_parent_warning": [_shared_parent_note(s) for s in shared_parents(hops)],
             "role_alternatives": alternatives,
+            "cross_source": _CROSS_SOURCE_SQL,
         }
 
     # ============================================================== answering
@@ -2625,11 +2660,35 @@ class OntologyService:
             history=self.knowledge.history_probe(ds),
         )
 
+    def _cross_route(self, sql: str, ds: dict[str, Any]) -> cross_source.Route | None:
+        names = [d["name"] for d in self.store.datasources()]
+        if not cross_source.mentions(sql, names):
+            return None
+        return cross_source.decide(self, sql, ds)
+
     def validate_sql(self, sql: str, datasource: str | None = None, question: str | None = None) -> dict[str, Any]:
         ds = self._authorize_ds("validate_sql", datasource)
         if self.knowledge.is_knowledge(ds):
             self.knowledge.index.sync()
-        result = self._validator(ds).validate(sql, probe=True, question=question)
+        route = self._cross_route(sql, ds)
+        if route is not None and route.kind == "cross":
+            for name in route.sources:
+                if name.casefold() != ds["name"].casefold():
+                    self._check_access(datasource=name, tool="validate_sql")
+            result = cross_source.validate(self, route, question)
+            result["datasource"] = ds["name"]
+            result["dialect"] = "sqlite"
+            if result["valid"] and not result["warnings"]:
+                result["next_step"] = "Run it with run_sql."
+            elif result["valid"]:
+                result["next_step"] = "The query runs, but read every warning: fix the SQL or explain why the warning does not apply."
+            else:
+                result["next_step"] = "Fix the errors and validate again."
+            return result
+        checked = route.sql if route is not None else sql
+        result = self._validator(ds).validate(checked, probe=True, question=question)
+        if route is not None and route.notes:
+            result["notes"] = [*result["notes"], *route.notes]
         result["datasource"] = ds["name"]
         result["dialect"] = self.dialect(ds)
         if result["valid"] and not result["warnings"]:
@@ -2720,8 +2779,10 @@ class OntologyService:
         dialect: str | None,
         *,
         mode: str = "mask",
+        catalog_columns: list[dict[str, Any]] | None = None,
     ) -> tuple[list[list[Any]], list[str]]:
-        query_cols = self._query_columns(ds)
+        # A cross-source query can select a tagged column from a source other than the anchor.
+        query_cols = self._query_columns(ds) if catalog_columns is None else catalog_columns
         pii_col_indices = pii_select_indices(sql, query_cols, dialect, columns)
         masked_indices = sorted(pii_col_indices)
         if not masked_indices:
@@ -2790,6 +2851,19 @@ class OntologyService:
             self.knowledge.index.sync()
             if eff_policy == "report":
                 authorized = True
+        route = self._cross_route(sql, ds)
+        extra_notes: list[str] = []
+        if route is not None:
+            if route.kind == "cross":
+                for name in route.sources:
+                    if name.casefold() != ds["name"].casefold():
+                        self._check_access(principal=principal, datasource=name, tool="run_sql")
+                return cross_source.execute(
+                    self, route, question=question, max_rows=max_rows, authorized=authorized,
+                    policy=eff_policy, principal=principal, current=current,
+                )
+            extra_notes = list(route.notes)
+            sql = route.sql
         dialect = self.dialect(ds)
         try:
             tree = guard_readonly(sql, dialect)
@@ -2839,7 +2913,7 @@ class OntologyService:
                 "truncated": False,
                 "errors": list(static["errors"]),
                 "warnings": list(static["warnings"]),
-                "notes": list(static["notes"]),
+                "notes": [*static["notes"], *extra_notes],
                 "grounding": static["grounding"],
                 "applied_joins": applied_joins,
                 "term_review_status": term_review_status,
@@ -2923,7 +2997,7 @@ class OntologyService:
             "row_count": len(rows_out),
             "truncated": result.truncated,
             "warnings": warnings,
-            "notes": static["notes"],
+            "notes": [*static["notes"], *extra_notes],
             "grounding": static["grounding"],
             "applied_joins": applied_joins,
             "term_review_status": term_review_status,
@@ -2945,12 +3019,13 @@ class OntologyService:
     RECENT_RESULTS = 32
 
     def _remember_result(
-        self, qid: str, ds: dict[str, Any], sql: str, question: str | None, rows: list[list[Any]], truncated: bool
+        self, qid: str, ds: dict[str, Any], sql: str, question: str | None, rows: list[list[Any]], truncated: bool,
+        dialect: str | None = None,
     ) -> None:
         with self._recent_lock:
             self._recent[qid] = {
                 "datasource": ds["name"], "sql": sql, "question": question or "", "rows": rows,
-                "truncated": truncated, "dialect": self.dialect(ds),
+                "truncated": truncated, "dialect": dialect or self.dialect(ds),
             }
             while len(self._recent) > self.RECENT_RESULTS:
                 self._recent.popitem(last=False)
@@ -3072,7 +3147,14 @@ class OntologyService:
 
     def save_example_query(self, question: str, sql: str, note: str | None = None, datasource: str | None = None) -> dict[str, Any]:
         ds = self._authorize_ds("save_example_query", datasource)
-        check = self._validator(ds).validate(sql, probe=False)
+        route = self._cross_route(sql, ds)
+        if route is not None and route.kind == "cross":
+            for name in route.sources:
+                if name.casefold() != ds["name"].casefold():
+                    self._check_access(datasource=name, tool="save_example_query")
+            check = cross_source.validate(self, route)
+        else:
+            check = self._validator(ds).validate(route.sql if route is not None else sql, probe=False)
         if not check["valid"]:
             raise OntologyError("Not saved; the SQL does not validate: " + "; ".join(check["errors"]))
         q = (question or "").strip()

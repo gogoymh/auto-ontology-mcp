@@ -172,6 +172,10 @@ class Settings:
     separated like PATH: ``:``, or ``;`` on Windows). Empty: none. stdio and the command line run as the
     user and may read any file that is not hidden."""
 
+    cross_source_rows: int = 100_000
+    """Rows copied from one non-SQLite table into a cross-source query (AUTO_ONTOLOGY_CROSS_SOURCE_ROWS).
+    Above this the query is refused; it is never run on a truncated copy."""
+
     @classmethod
     def from_env(cls) -> "Settings":
         home = Path(os.environ.get("AUTO_ONTOLOGY_HOME", "~/.auto-ontology-mcp")).expanduser()
@@ -210,4 +214,5 @@ class Settings:
                 Path(p.strip()).expanduser() for p in (os.environ.get("AUTO_ONTOLOGY_FILE_ROOTS") or "").split(os.pathsep) if p.strip()
             ),
             tool_preset=(os.environ.get("AUTO_ONTOLOGY_TOOL_PRESET") or "").strip().lower() or None,
+            cross_source_rows=max(1, _int("AUTO_ONTOLOGY_CROSS_SOURCE_ROWS", 100_000)),
         )

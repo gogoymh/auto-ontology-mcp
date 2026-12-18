@@ -59,6 +59,10 @@ Before modifying any live file, `restore_backup()` verifies the backup manifest,
 
 ## 3. Shared-Store Staging & Crash Recovery
 
-- Staging uses a cross-process file lock (`.store.lock`), owner tracking (`owner`, `session_id`, `pid`), and an external write journal (`staging/external_writes.jsonl`).
-- If Writer A rolls back while Writer B committed rows to the shared store, Writer B's committed rows are replayed and preserved (`preserved_external_writes`).
+- `begin` copies both stores and starts a journal in them (two tables and triggers named `_aom_staging_*`, dropped by `commit` and `rollback`). Every changed row is journaled in the transaction that changes it, whichever tool or process wrote it.
+- If Writer A rolls back while Writer B saved anything to the shared store (records, concepts, passages, glossary, joins, new entities or columns, deletions), B's rows are put back onto the snapshot and counted in `preserved_external_writes`.
+- `conflicts` lists what needed a decision: a row both sides changed (B's values stay), a row of A that a row of B needs (it stays), and a new id for B's row when its id belongs to a row the rollback restored.
+- The new files are built aside and swapped in while both stores are locked. If that fails, nothing is undone: the live stores still hold every session's writes and the journal, and `~/.auto-ontology-mcp/staging/` holds the snapshot and, under `pre_rollback/`, the stores as they were. Roll back again, or `commit` with `force=true`.
+- `exclusive=True` refuses every write of other sessions, by any tool, until the staging ends. Reading goes on.
+- A backup cannot be restored while a staging is open.
 - If a staging process terminates abnormally (`SIGKILL`), `stage_changes(action="status")` reports `owner_alive: false, stale: true`, and `stage_changes(action="recover")` rolls back the abandoned staging while preserving committed writes from other processes.

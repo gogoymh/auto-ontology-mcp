@@ -1111,6 +1111,34 @@ def _unmet(req: Requirement, tree: exp.Expression, strings: list[str], values: l
     return None
 
 
+_AGE_N = re.compile(
+    r"\baged?\s+(\d{1,3})\b|\b(\d{1,3})\s*(?:or\s+older|years?\s+old)\b|만\s*(\d{1,3})\s*세|(\d{1,3})\s*세\s*이상",
+    re.IGNORECASE,
+)
+_AS_OF_DATE = re.compile(r"((?:19|20)\d{2})-(\d{2})-(\d{2})")
+
+
+def _age_cutoff_meets(question: str | None, strings: list[str], year: int | None) -> bool:
+    """A birth-date cutoff of as-of minus N years already states the year the question names.
+
+    Same month and day, with the year reduced by the age, meets that year without writing it again.
+    """
+    if year is None:
+        return False
+    ages = [int(g) for m in _AGE_N.finditer(question or "") for g in m.groups() if g]
+    if not ages:
+        return False
+    dates = [s.strip()[:10] for s in strings]
+    for as_year, month, day in _AS_OF_DATE.findall(question or ""):
+        if int(as_year) != year:
+            continue
+        for age in ages:
+            cutoff = f"{int(as_year) - age:04d}-{month}-{day}"
+            if cutoff in dates:
+                return True
+    return False
+
+
 def unmet_requirements(tree: exp.Expression, question: str | None) -> list[str]:
     """One warning for each requirement *question* states that *tree* shows no sign of meeting."""
     reqs = question_requirements(question)
@@ -1120,6 +1148,8 @@ def unmet_requirements(tree: exp.Expression, question: str | None) -> list[str]:
     out = []
     for req in reqs:
         why = _unmet(req, tree, strings, values)
+        if why and req.kind == "time" and _age_cutoff_meets(question, strings, req.value):
+            why = None
         if why:
             out.append(
                 f'The question states "{req.phrase}", but {why}. Fix the query if it drops this; '
