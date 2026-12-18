@@ -68,7 +68,7 @@ def repo(tmp_path: Path) -> Path:
     return clone
 
 
-def _run(repo: Path) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _run(repo: Path, shell: tuple[str, str] = ("sh", "-c")) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     log = repo.parent / "cua.log"
     env = {
         **os.environ,
@@ -77,9 +77,8 @@ def _run(repo: Path) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         "CUA_LOG": str(log),
         "BR": BR,
     }
-    # The workflow runs the step's command text with sh -c, as here.
     proc = subprocess.run(
-        ["sh", "-c", SCRIPT.read_text()], cwd=repo, env=env, capture_output=True, text=True, timeout=60
+        [*shell, SCRIPT.read_text()], cwd=repo, env=env, capture_output=True, text=True, timeout=60
     )
     calls = log.read_text().splitlines() if log.exists() else []
     return proc, calls
@@ -158,6 +157,29 @@ def test_local_change_is_pushed_for_the_one_sync_pr(repo: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert calls == []
     assert _heads(repo)[BR] == _git(repo, "rev-parse", BR)
+
+
+def _check_shell_push(repo: Path, shell: tuple[str, str]) -> None:
+    _git(repo, "checkout", "-qb", BR)
+    _commit(repo, "feature")
+    expected = {**_heads(repo), BR: _git(repo, "rev-parse", BR)}
+
+    proc, calls = _run(repo, shell)
+
+    assert proc.returncode == 0, proc.stderr
+    assert calls == []
+    assert _heads(repo) == expected
+
+
+@pytest.mark.parametrize("shell", [("sh", "-c"), ("zsh", "-fc")])
+def test_shell_push_fast_forward(repo: Path, shell: tuple[str, str]) -> None:
+    _git(repo, "push", "-q", "origin", f"main:{BR}")
+    _check_shell_push(repo, shell)
+
+
+@pytest.mark.parametrize("shell", [("sh", "-c"), ("zsh", "-fc")])
+def test_shell_push_missing_branch(repo: Path, shell: tuple[str, str]) -> None:
+    _check_shell_push(repo, shell)
 
 
 def test_repeated_runs_on_a_waiting_change_make_no_ship_pr(repo: Path) -> None:
