@@ -16,7 +16,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -457,10 +457,35 @@ def _encode(value: Any) -> Any:
     return value
 
 
+class WriteGate(Protocol):
+    """What every write transaction of both stores passes while a staging is open (see staging.py)."""
+
+    def open(self) -> bool: ...
+
+    def before_commit(self, con: sqlite3.Connection, store: str) -> None: ...
+
+
+def connect(path: Path, gate: WriteGate | None, timeout: float = 30) -> sqlite3.Connection:
+    """A connection for one store operation; while a staging is open it also tracks schema changes."""
+    if gate is not None and gate.open():
+        from .journal import StagedConnection  # noqa: PLC0415 (only while staging)
+
+        return sqlite3.connect(path, timeout=timeout, factory=StagedConnection)
+    return sqlite3.connect(path, timeout=timeout)
+
+
+def gated(con: sqlite3.Connection, gate: WriteGate | None, store: str) -> None:
+    """Let an open staging record (or refuse) what the transaction wrote, just before it commits."""
+    wrote = con.total_changes or getattr(con, "wrote_schema", False)
+    if wrote and gate is not None and gate.open():
+        gate.before_commit(con, store)
+
+
 class Store:
     """Thin data-access layer. One short-lived connection per operation."""
 
     busy_timeout_s: float = 30
+    gate: WriteGate | None = None
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
@@ -480,7 +505,7 @@ class Store:
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
-            con = sqlite3.connect(self.path, timeout=self.busy_timeout_s)
+            con = connect(self.path, self.gate, self.busy_timeout_s)
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA foreign_keys = ON")
             # The store runs in WAL mode, where NORMAL cannot corrupt the file and skips an fsync per
@@ -488,6 +513,7 @@ class Store:
             con.execute("PRAGMA synchronous = NORMAL")
             try:
                 yield con
+                gated(con, self.gate, "ontology")
                 if con.total_changes:
                     # A write happened in this transaction: move the revision in the same commit, so a
                     # reader never sees the new rows with the old revision (or the reverse).

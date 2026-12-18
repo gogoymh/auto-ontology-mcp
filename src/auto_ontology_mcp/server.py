@@ -297,6 +297,8 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
                     datasource=ds_arg if isinstance(ds_arg, str) and ds_arg else None,
                     tool=fn.__name__,
                 )
+                if not annotations.read_only_hint and fn.__name__ != "stage_changes":
+                    svc.staging.check_write_access()  # before any file is written; the stores check again at commit
                 return fn(*args, **kwargs)
 
             return mcp.tool(annotations=annotations, **kw)(_tool_errors(guarded))
@@ -719,7 +721,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             Field(description="User question; percentages in it are checked against the scale of filtered columns, and years, time windows, top-N, ordering, shares, scales and distinct counts it states are checked against the query."),
         ] = None,
     ) -> dict[str, Any]:
-        """Validate a single SELECT query without returning rows: enforces the read-only guard, checks table/column names, verifies joins and default roles, flags near-miss literals, percent-vs-fraction scale mismatches, one-to-many fan-out under aggregations, and conditions the question states that the query drops (a year, a time window, top-N, ordering, a share), and runs a database dry run. Always call before run_sql and pass question; use run_sql only after fixing every reported error. Returns ok, errors, warnings, and the draft/certified status of relied-on Terms."""
+        """Validate a single SELECT query without returning rows: enforces the read-only guard, checks table/column names, verifies joins and default roles, flags near-miss literals, percent-vs-fraction scale mismatches, one-to-many fan-out under aggregations, and conditions the question states that the query drops (a year, a time window, top-N, ordering, a share), and runs a database dry run. Qualify each table by datasource (demo.states JOIN targets.targets); it runs in SQLite. Always call before run_sql and pass question; use run_sql only after fixing every error. Returns ok, errors, warnings, and the draft/certified status of relied-on Terms."""
         return svc.validate_sql(sql, datasource, question)
 
     @tool(READ_DB, title="Execute a read-only SQL query")
@@ -741,7 +743,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             Field(description="Set true to answer with what is true now: knowledge-store entity tables, term_relations and passages in the query are limited to rows that are not superseded or retracted (old versions and withdrawn facts stay in the tables otherwise). Unverified and disputed rows stay; authorized=true is stricter. Ignored on other datasources."),
         ] = False,
     ) -> dict[str, Any]:
-        """Execute one read-only SELECT query against a registered datasource and return columns, rows, row_count, truncated flag, relied-on Terms (with draft/certified status), and warnings. Call after validate_sql passes; use lookup_values to inspect single-column values instead. Refuses writes, DDL, multiple statements, and uncataloged tables on a read-only connection, and logs the query with question for provenance."""
+        """Execute one read-only SELECT query against a registered datasource and return columns, rows, row_count, truncated flag, relied-on Terms (with draft/certified status), and warnings. Qualify a table with a registered datasource name (FROM demo.states JOIN targets.targets) to read several sources in one query; the combined query runs in SQLite. Call after validate_sql passes; use lookup_values to inspect single-column values instead. Refuses writes, DDL, multiple statements, and uncataloged tables on a read-only connection, and logs the query with question for provenance."""
         return svc.run_sql(sql, question, max_rows, datasource, authorized=authorized, policy=policy, current=current)
 
     @tool(READ_DB, title="Check an answer's figures against its query rows")
@@ -848,10 +850,10 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         ] = None,
         force: Annotated[bool, Field(description="With commit or recover: force commit without verify or recover a live session.")] = False,
         owner: Annotated[str | None, Field(description="Optional owner identifier for staging ownership enforcement.")] = None,
-        exclusive: Annotated[bool, Field(description="With begin: reject writes from other sessions while staging is open.")] = False,
+        exclusive: Annotated[bool, Field(description="With begin: refuse every write of other sessions while staging is open; they can still read.")] = False,
         policy: Annotated[Literal["explore", "verify", "report"] | None, Field(description="With verify or finish: 'report' enforces max_disputed_increase=0.")] = None,
     ) -> dict[str, Any]:
-        """Run autonomous writes as a transaction: begin snapshots the ontology and knowledge stores, then write with define_entity, add_records or save_table_terms; verify runs every save_golden_query check and flags a surge of disputed facts; commit keeps the changes and rollback restores the snapshot while preserving other writers' committed rows. finish does verify and then commit or rollback in one call."""
+        """Run autonomous writes as a transaction: begin snapshots the ontology and knowledge stores, then write with define_entity, add_records or save_table_terms; verify runs every save_golden_query check and flags a surge of disputed facts; commit keeps the changes; rollback restores the snapshot, keeps every row other sessions saved meanwhile, and lists in conflicts each row both sides changed (the other session's value stays). finish does verify and then commit or rollback in one call."""
         st = svc.staging
         if action == "begin":
             return st.begin(label, owner=owner, exclusive=exclusive)

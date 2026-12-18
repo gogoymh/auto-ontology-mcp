@@ -45,6 +45,18 @@ Configure a JSON or YAML access policy file mapping users to roles (`viewer`, `a
 
 Role tool sets (`security.ROLE_TOOLS`): `viewer` gets the read-only tools, `analyst` adds `save_example_query`, `modeler` adds the modeling, knowledge-write, trilogy (`ingest_ontology_anything`, `apply_lean_mappings`) and impact-write (`register_report`, `revalidate_impacted`) tools, and `admin` gets everything. `verify_source_authority` is admin only, so whoever ingests a source cannot approve its authority. `tests/test_tool_registry.py` fails when a role, preset or group names a tool the server does not register.
 
+## Which Writes a Staging Counts as Its Own (`stage_changes`)
+
+A rollback undoes the writes of the session that called `begin` and keeps everyone else's. `begin` says in `sessions` how it tells them apart:
+
+| How clients connect | What counts as one session |
+| --- | --- |
+| stdio, CLI | One server process. Two processes with the same `AUTO_ONTOLOGY_USER` as the `owner` count as one |
+| HTTP, a token per user in `AUTO_ONTOLOGY_ACCESS_POLICY` | One user, from any of their clients. Another user's writes are kept, and another user cannot commit or roll back, whatever `owner` they name |
+| HTTP, one shared token (`AUTO_ONTOLOGY_TOKEN`) | The whole server: its clients cannot be told apart, so a rollback also undoes what other clients wrote meanwhile. Use a token per user when several people write |
+
+See [Shared-Store Staging & Crash Recovery](migration-and-recovery.md#3-shared-store-staging--crash-recovery) for what a rollback keeps and reports.
+
 ## PII Result Protection (`AUTO_ONTOLOGY_PII_RESULT_MODE`)
 
 - `allow` (default for backwards compatibility): returns query rows as selected while masking PII in logs and probes.

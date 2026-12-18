@@ -22,6 +22,7 @@ import sqlalchemy as sa
 
 from . import inference, partitions
 from .graph import key_holder
+from .journal import JOURNAL_TABLES
 from .config import split_patterns
 from .datasources import (
     WITHHELD_ERROR,
@@ -483,7 +484,7 @@ class Scanner:
             listing = listings.setdefault((native(schema) or "").casefold(), {})
             for name, kind in names:
                 listing.setdefault(native(name).casefold(), {})[name] = (schema, name, kind)
-                if backend == "sqlite" and (name.startswith("sqlite_") or name in shadow):
+                if backend == "sqlite" and (name.startswith("sqlite_") or name in shadow or name in JOURNAL_TABLES):
                     continue
                 if parts is not None and kind == "table" and (where(schema), native(name)) in parts.children:
                     folded += 1
