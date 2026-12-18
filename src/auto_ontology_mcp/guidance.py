@@ -102,7 +102,8 @@ when a query reads them with neither.
 _SHARE = """\
 Ontology Trilogy: ingest_ontology_anything takes the JSON of 'ontology-anything -f \
 auto_ontology_mcp' as is (a same document is deduplicated, a revised one returns its source_id \
-for revalidate_impacted); apply_lean_mappings takes the mappings proved in Meta Ontology Lean \
+for revalidate_impacted; a vault note extracted with --vault-root is then already_modeled for \
+index_vault, and warnings says when its note is not in this vault); apply_lean_mappings takes the mappings proved in Meta Ontology Lean \
 and reports mapping and live-data verification apart, with the report and source files the \
 export was made from (derived_from) and a warning when the export was changed after it. Records match the current version of a \
 superseded or retracted fact, and an older value from an old document is not written back: it \

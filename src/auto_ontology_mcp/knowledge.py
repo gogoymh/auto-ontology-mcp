@@ -1286,15 +1286,36 @@ class Knowledge:
         self._store_original(con, sid, source, replaced)
         return sid
 
-    def _upsert_source(self, con: sqlite3.Connection, title: str, values: dict[str, Any]) -> int:
-        row = None
+    def _find_source(
+        self, con: sqlite3.Connection, title: str, values: dict[str, Any], *, any_kind: bool = False
+    ) -> sqlite3.Row | None:
+        """The stored source this one describes: the same uri, else the same vault note, else the same title.
+
+        Notes are named after their file, so a vault holds many called 'Meeting'. A note that names its vault
+        path (``original``) therefore never matches a note at another path that is still there; one whose old
+        path is gone has moved and keeps its source. A note ``index_vault`` indexed is never a title match:
+        its passages belong to that index. ``any_kind`` lets a title match a source of another kind.
+        """
         if values.get("uri"):
-            row = con.execute(f"SELECT id FROM {SOURCES_TABLE} WHERE uri = ?", (values["uri"],)).fetchone()
-        if row is None:
-            row = con.execute(
-                f"SELECT id FROM {SOURCES_TABLE} WHERE lower(title) = lower(?) AND COALESCE(kind, '') = COALESCE(?, '')",
-                (title, values.get("kind")),
-            ).fetchone()
+            row = con.execute(f"SELECT * FROM {SOURCES_TABLE} WHERE uri = ?", (values["uri"],)).fetchone()
+            if row is not None:
+                return row
+        kind, path = values.get("kind"), None
+        if kind == "note" and values.get("original"):
+            path = str(values["original"])
+            row = con.execute(f"SELECT * FROM {SOURCES_TABLE} WHERE kind = 'note' AND original = ?", (path,)).fetchone()
+            if row is not None:
+                return row
+        for row in con.execute(f"SELECT * FROM {SOURCES_TABLE} WHERE lower(title) = lower(?) ORDER BY id", (title,)).fetchall():
+            if (row["kind"] or "") != (kind or "") and (path or not any_kind or row["kind"] == vault.INDEXED_NOTE_KIND):
+                continue
+            if path and row["original"] and (self.vault_root / row["original"]).is_file():
+                continue
+            return row
+        return None
+
+    def _upsert_source(self, con: sqlite3.Connection, title: str, values: dict[str, Any]) -> int:
+        row = self._find_source(con, title, values)
         if row:
             updates = {k: v for k, v in values.items() if k != "title"}
             if updates:
@@ -2399,8 +2420,11 @@ class Knowledge:
                         ent_stored.append({"entity": t["name"], "scope": "type", "rule": k, "value": ont[k]})
                 if ont.get("enum"):
                     ent_stored.append({"entity": t["name"], "scope": "type", "rule": "enum", "value": ont["enum"]})
-                if ont.get("constraints"):
-                    ent_stored.append({"entity": t["name"], "scope": "type", "rule": "constraints", "value": ont["constraints"]})
+                rules = ont.get("constraints")
+                if isinstance(rules, list):  # how the source table is partitioned says nothing a row could break
+                    rules = [c for c in rules if not (isinstance(c, dict) and c.get("kind") == "partition_key")]
+                if rules:
+                    ent_stored.append({"entity": t["name"], "scope": "type", "rule": "constraints", "value": rules})
 
                 table_exists = bool(
                     con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
