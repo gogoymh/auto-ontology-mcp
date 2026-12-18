@@ -55,6 +55,7 @@ READONLY_TOOLS = frozenset({
     "get_source",
     "list_terms",
     "recent_changes",
+    "read_fact",
     "list_conflicts",
     "analyze_impact",
     "list_change_events",

@@ -225,7 +225,7 @@ TOOL_GROUPS: dict[str, str] = {
         "model",
     ),
     **dict.fromkeys(
-        ["define_entity", "add_records", "edit_records", "list_conflicts", "resolve_conflict", "save_concept", "save_passages", "index_vault", "search_text",
+        ["define_entity", "add_records", "edit_records", "read_fact", "list_conflicts", "resolve_conflict", "save_concept", "save_passages", "index_vault", "search_text",
          "get_source", "list_terms", "recent_changes", "export_wiki", "audit_rules", "verify_source_authority"],
         "knowledge",
     ),
@@ -238,7 +238,7 @@ TOOL_GROUPS: dict[str, str] = {
 
 # Read-only tools outside the 'answer' group that the readonly and analyst presets add.
 _REVIEW_TOOLS = frozenset({
-    "search_text", "get_source", "list_terms", "recent_changes", "list_conflicts",
+    "search_text", "get_source", "list_terms", "recent_changes", "read_fact", "list_conflicts",
     "analyze_impact", "list_change_events", "audit_rules",
 })
 
@@ -515,6 +515,17 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         """Update specific fields, transition fact approval/lineage state, or permanently delete existing knowledge entity records by integer id. Use after locating row ids with run_sql or get_source; use add_records to insert or upsert new rows and define_entity to alter columns or drop the whole entity. action='update' modifies supplied columns while recording value history; authorize/supersede/retract manage fact governance and lineage; action='delete' is permanent and fails if referenced."""
         src = source.model_dump(exclude_none=True) if isinstance(source, SourceInput) else source
         return svc.knowledge.edit_records(entity, action, ids, values, src)
+
+    @tool(READ, title="Read a fact at its valid and recorded times")
+    def read_fact(
+        entity: Annotated[str, Field(description="Name of the knowledge entity.")],
+        keys: Annotated[dict[str, Any], Field(description="Values for every declared natural-key column.")],
+        field: Annotated[str, Field(description="Name of the property to read.")],
+        valid_at: Annotated[str, Field(description="Date when the fact applies.")],
+        known_at: Annotated[str, Field(description="RFC 3339 timestamp when the source record was known.")],
+    ) -> dict[str, Any]:
+        """Fetch the value of a field for a natural key on a valid date, using only records known at the requested timestamp. Returns the matching source titles, locators and quotes, and identifies overlapping values or unknown record times. Use add_records to ingest the cited versions."""
+        return svc.knowledge.read_fact(entity, keys, field, valid_at, known_at)
 
     @tool(READ, title="List fact conflicts across sources")
     def list_conflicts(

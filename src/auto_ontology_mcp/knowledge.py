@@ -114,6 +114,8 @@ ENTITY_EXTRA_SYSTEM_COLUMNS: tuple[tuple[str, str], ...] = (
     ("_status", "TEXT NOT NULL DEFAULT 'unverified'"),
     ("_authorized_by", "TEXT"),
     ("_authorized_at", "TEXT"),
+    ("_recorded_at", "TEXT"),
+    ("_superseded_at", "TEXT"),
     ("_valid_from", "TEXT"),
     ("_valid_until", "TEXT"),
     ("_superseded_by", "INTEGER"),
@@ -129,6 +131,8 @@ SYSTEM_COLUMNS = (
     "_status",
     "_authorized_by",
     "_authorized_at",
+    "_recorded_at",
+    "_superseded_at",
     "_valid_from",
     "_valid_until",
     "_superseded_by",
@@ -146,6 +150,8 @@ RECORD_META_KEYS = {
     "_status",
     "_authorized_by",
     "_authorized_at",
+    "_recorded_at",
+    "_superseded_at",
     "_valid_from",
     "_valid_until",
     "_superseded_by",
@@ -421,6 +427,16 @@ def _authority_score(authority: str | None) -> float | None:
     except ValueError:
         pass
     return AUTHORITY_RANKS.get(s.casefold())
+
+
+def _instant(value: str) -> tuple[datetime, str]:
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})", str(value), re.I | re.ASCII)
+    if not match:
+        raise KnowledgeError("Expected an RFC 3339 timestamp with a timezone")
+    base, fraction, zone = match.groups()
+    if zone.upper() != "Z" and (int(zone[1:3]) > 23 or int(zone[4:]) > 59):
+        raise KnowledgeError("Invalid timezone offset")
+    return datetime.fromisoformat(base + zone.upper().replace("Z", "+00:00")).astimezone(UTC), (fraction or "").rstrip("0")
 
 
 def _coerce_temporal(value: Any, field: str) -> str | None:
@@ -1468,7 +1484,7 @@ class Knowledge:
             nxt = r.get("_superseded_by")
         return None
 
-    def _find(self, con: sqlite3.Connection, term: dict[str, Any], values: dict[str, Any]) -> _Found:
+    def _find(self, con: sqlite3.Connection, term: dict[str, Any], values: dict[str, Any], *, unversioned: bool = False) -> _Found:
         """The record *values* identify, preferring the current one over superseded or retracted rows.
 
         Exactly one current row wins; with only retired rows the _superseded_by chain leads to the current
@@ -1478,7 +1494,7 @@ class Knowledge:
         if probe is None:
             return _Found(None)
         table, keys = term["spec"]["table"], term["spec"].get("keys") or []
-        rows = self._probe_rows(con, table, probe)
+        rows = self._probe_rows(con, table, probe, " AND _recorded_at IS NULL" if unversioned else "")
         if not rows:
             return _Found(None)
         current = [r for r in rows if r.get("_status") not in RETIRED_STATUSES]
@@ -1592,6 +1608,12 @@ class Knowledge:
             meta["_authorized_at"] = _coerce_temporal(rec["_authorized_at"], "_authorized_at")
         if meta.get("_status") == "authorized" and not meta.get("_authorized_at"):
             meta["_authorized_at"] = now()
+        for key in ("_recorded_at", "_superseded_at"):
+            if rec.get(key) is not None:
+                _instant(rec[key])
+                meta[key] = rec[key]
+        if "_superseded_at" in meta and ("_recorded_at" not in meta or _instant(meta["_recorded_at"]) >= _instant(meta["_superseded_at"])):
+            raise KnowledgeError("_superseded_at requires an earlier _recorded_at")
         if rec.get("_valid_from") is not None:
             meta["_valid_from"] = _coerce_temporal(rec["_valid_from"], "_valid_from")
         if rec.get("_valid_until") is not None:
@@ -1710,11 +1732,27 @@ class Knowledge:
                         rid = int(rec["id"])
                         if not con.execute(f"SELECT 1 FROM {q(table)} WHERE id = ?", (rid,)).fetchone():
                             raise KnowledgeError(f"no {term['name']} with id {rid}")
+                    elif "_recorded_at" in rec_meta:
+                        version = {**values, "_valid_from": None, "_valid_until": None, **rec_meta,
+                                   "_source_id": sid, "_source_locator": rec.get("_locator"), "_evidence": rec.get("_evidence")}
+                        end = version.pop("_superseded_at", None)
+                        where = " AND ".join(f"{q(k)} IS ?" for k in version)
+                        match = con.execute(f"SELECT id, _superseded_at FROM {q(table)} WHERE {where}", tuple(version.values())).fetchone()
+                        if match:
+                            if end and not match[1]:
+                                con.execute(f"UPDATE {q(table)} SET _superseded_at=? WHERE id=?", (end, match[0]))
+                                result["updated"].append(match[0])
+                            elif end and _instant(match[1]) != _instant(end):
+                                raise KnowledgeError("Conflicting superseded_at timestamps for the same source version")
+                            else:
+                                result["unchanged"].append(match[0])
+                            continue
+                        rid = None
                     elif rec_meta.get("_status") in RETIRED_STATUSES:
                         # A retired record lands on the retired row it describes, never on the current one.
                         rid = self._match_retired(con, term, values) if values else None
                     else:
-                        found = self._find(con, term, values) if values else _Found(None)
+                        found = self._find(con, term, values, unversioned=True) if values else _Found(None)
                         rid = found.id
                         if rid is not None and not found.current:
                             old = next(r for r in found.retired if r["id"] == rid)
@@ -2983,6 +3021,40 @@ class Knowledge:
             out["known_entities_truncated"] = {"limit": limit, "listed": len(items), "total": total}
         return out
 
+    def read_fact(self, entity: str, keys: dict[str, Any], field: str, valid_at: str, known_at: str) -> dict[str, Any]:
+        ds = self.svc._authorize_ds("read_fact", KNOWLEDGE_DS)
+        spec = self.entity(ds, entity)["spec"]
+        table = spec["table"]
+        if not keys or set(keys) != set(spec.get("keys", [])) or field not in {c["name"] for c in spec["columns"]}:
+            raise KnowledgeError("Supply the complete natural key and a declared field")
+        private = {c["name"] for c in self.store.columns_for_datasource(ds["id"]) if c["table_name"] == table and c.get("pii")}
+        if private:
+            raise KnowledgeError("Historical citations are withheld for tables containing PII")
+        day = _coerce_temporal(valid_at, "valid_at")
+        if not day:
+            raise KnowledgeError("valid_at is required")
+        moment = _instant(known_at)
+        facts = []
+        unknown = False
+        where = " AND ".join(f"r.{q(k)} IS ?" for k in keys)
+        with self._write() as con:
+            self._ensure_entity_columns(con, table)
+            rows = con.execute(f"SELECT r.*, s.title AS source FROM {q(table)} r LEFT JOIN {SOURCES_TABLE} s ON r._source_id=s.id WHERE {where}", tuple(keys.values()))
+            for row in rows:
+                if row[field] is None or (row["_valid_from"] and day < row["_valid_from"]) or (row["_valid_until"] and day >= row["_valid_until"]):
+                    continue
+                if not row["_recorded_at"]:
+                    unknown = True
+                    continue
+                if moment < _instant(row["_recorded_at"]) or (row["_superseded_at"] and moment >= _instant(row["_superseded_at"])):
+                    continue
+                facts.append(dict(value=row[field], source=row["source"], locator=row["_source_locator"], evidence=row["_evidence"],
+                                  recorded_at=row["_recorded_at"]))
+        facts.sort(key=lambda f: json.dumps(f, sort_keys=True))
+        distinct = {f["value"] for f in facts}
+        status = "conflict" if len(distinct) > 1 else "unknown" if unknown else "confirmed" if facts else "no_evidence"
+        return {"status": status, "facts": facts, "unknown_history": unknown}
+
     def export_records(self, ds: dict[str, Any], limit: int, withheld: frozenset[tuple[str, str]] = frozenset()) -> dict[str, Any]:
         """Every entity's rows as ``{"records": {Entity: [row]}}``, the form ingest_ontology_anything and
         add_records take back: fact status, valid time, authorization, retraction reason and value history
@@ -3018,7 +3090,7 @@ class Knowledge:
                     if row.get("_superseded_by") is not None:
                         ref = self._portable_ref(con, t, row["_superseded_by"])
                         rec["_superseded_by"] = {"keys": ref} if isinstance(ref, dict) else ref
-                    for k in ("_valid_from", "_valid_until", "_retracted_reason", "_authorized_by", "_authorized_at"):
+                    for k in ("_recorded_at", "_superseded_at", "_valid_from", "_valid_until", "_retracted_reason", "_authorized_by", "_authorized_at"):
                         if row.get(k) is not None:
                             rec[k] = row[k]
                     history = []
