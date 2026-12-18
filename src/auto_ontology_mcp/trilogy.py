@@ -297,11 +297,13 @@ def apply_meta_ontology_lean(
 ) -> dict[str, Any]:
     """Apply Meta Ontology Lean checked mappings (term relations + joins) and separate mapping vs data verification."""
     k = svc.knowledge
-    ds = svc.ds(datasource)
+    term_relations = payload.get("term_relations") or []
+    joins = payload.get("relationships") or payload.get("joins") or []
+    datasource_name = svc.ds(datasource)["name"] if term_relations or joins else None
     derived, warnings = _lean_derived_from(payload)
 
     relations_applied: list[dict[str, Any]] = []
-    for rel in payload.get("term_relations") or []:
+    for rel in term_relations:
         src_term = rel.get("name") or rel.get("source_term") or rel.get("from")
         rel_type = rel["relation"]
         target = rel["target"]
@@ -323,7 +325,7 @@ def apply_meta_ontology_lean(
 
     joins_applied: list[dict[str, Any]] = []
     data_checks: list[dict[str, Any]] = []
-    for j in payload.get("relationships") or payload.get("joins") or []:
+    for j in joins:
         src_col = j["source"]
         tgt_col = j["target"]
         desc = j.get("description") or "checked mapping (meta-ontology-lean)"
@@ -359,7 +361,7 @@ def apply_meta_ontology_lean(
 
     result: dict[str, Any] = {
         "stage": "meta_ontology_lean_apply",
-        "datasource": ds["name"],
+        "datasource": datasource_name,
         "mapping_verification": {
             "layer": "lean_mapping_verified",
             "relations_applied": relations_applied,

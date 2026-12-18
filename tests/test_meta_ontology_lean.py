@@ -104,9 +104,11 @@ async def test_apply_lean_mappings_returns_export_diagnostics(settings, with_map
         "relationships": [],
     }
     async with Client(build_server(settings, OntologyService(settings))) as client:
-        await _groups(client)
+        if with_mapping:
+            await _groups(client)
         result = (await client.call_tool("apply_lean_mappings", {"mappings": json.dumps(export)})).data
 
+    assert result["datasource"] == ("knowledge" if with_mapping else None)
     assert result["fact_conflicts"] == [conflict]
     assert result["joins_skipped"] == [skip]
     assert len(result["mapping_verification"]["relations_applied"]) == int(with_mapping)

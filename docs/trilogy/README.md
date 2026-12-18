@@ -32,7 +32,7 @@ From an MCP client: `apply_lean_mappings(mappings="<the JSON text>", datasource=
 
 The result keeps `mapping_verification` (proved in Lean) apart from `data_verification` (live containment of each join): a mapping can be proved and still meet rows that do not join.
 
-When the export includes skipped joins or cross-source fact conflicts, the result returns them as `joins_skipped` and `fact_conflicts`. A file with only these diagnostics can also be submitted for review.
+When the export includes skipped joins or cross-source fact conflicts, the result returns them as `joins_skipped` and `fact_conflicts`. You can review a file with only these diagnostics before registering a datasource.
 
 To check the export before applying it, run `meta-ontology roundtrip <workspace>` in Meta Ontology Lean. It checks the exported term relations against the mappings in its report.
 
