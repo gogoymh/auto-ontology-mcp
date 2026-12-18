@@ -1,6 +1,6 @@
 {
  "version": "1",
- "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them; 'blind2' holds pairs on the subscription-service database whose mistake kinds appear in no other set, also committed before any check for them. 'blind3' holds 29 pairs and 20 clean queries on a clinic database nobody had tuned a check for (AOM-257), committed before any check for them. 'blind4' holds 22 pairs and 21 clean queries on a school database, a third of the questions in Korean, written without reading the checks or the other sets (AOM-257), committed before any check for them. 'blind5' holds 18 pairs and 12 clean queries on a library database, written after the checks by someone who had not read them; first_contact is that first run and was not used to change the checks.",
+ "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them; 'blind2' holds pairs on the subscription-service database whose mistake kinds appear in no other set, also committed before any check for them. 'blind3' holds 29 pairs and 20 clean queries on a clinic database nobody had tuned a check for (AOM-257), committed before any check for them. 'blind4' holds 22 pairs and 21 clean queries on a school database, a third of the questions in Korean, written without reading the checks or the other sets (AOM-257), committed before any check for them. 'blind5' holds 18 pairs and 12 clean queries on a library database, written after the checks by someone who had not read them; first_contact is that first run and was not used to change the checks. 'blind6' holds 6 pairs and 9 clean queries on a trail-permit database, a domain other than the library, clinic, school, demo and subscription sets, committed before any check for a closed list value the question names.",
  "sets": {
   "dev": {
    "database": "demo",
@@ -2000,6 +2000,107 @@
     "false_alarms": 0,
     "correct_queries": 30,
     "commit": "e5261a1"
+   }
+  },
+  "blind6": {
+   "database": "permits",
+   "pairs": [
+    {
+     "id": "prm_miss_season",
+     "kind": "omitted_list_value",
+     "question": "시즌이 summer인 허가 건수를 구하라.",
+     "wrong": "SELECT COUNT(*) AS permit_count FROM permits",
+     "right": "SELECT COUNT(*) AS permit_count FROM permits WHERE season = 'summer'"
+    },
+    {
+     "id": "prm_miss_shelter",
+     "kind": "omitted_list_value",
+     "question": "대피 형태가 tent인 것만 세어라.",
+     "wrong": "SELECT COUNT(*) AS permit_count FROM permits",
+     "right": "SELECT COUNT(*) AS permit_count FROM permits WHERE shelter = 'tent'"
+    },
+    {
+     "id": "prm_swap_season",
+     "kind": "replaced_list_value",
+     "question": "시즌을 autumn으로 둔 허가는 몇 건인가?",
+     "wrong": "SELECT COUNT(*) AS permit_count FROM permits WHERE season = 'winter'",
+     "right": "SELECT COUNT(*) AS permit_count FROM permits WHERE season = 'autumn'"
+    },
+    {
+     "id": "prm_swap_party",
+     "kind": "replaced_list_value",
+     "question": "일행 구성이 solo인 허가 건수를 구하라.",
+     "wrong": "SELECT COUNT(*) AS permit_count FROM permits WHERE party = 'guided'",
+     "right": "SELECT COUNT(*) AS permit_count FROM permits WHERE party = 'solo'"
+    },
+    {
+     "id": "prm_extra_party",
+     "kind": "extended_list_value",
+     "question": "일행이 crew인 허가는 몇 건인가?",
+     "wrong": "SELECT COUNT(*) AS permit_count FROM permits WHERE party IN ('crew', 'family')",
+     "right": "SELECT COUNT(*) AS permit_count FROM permits WHERE party = 'crew'"
+    },
+    {
+     "id": "prm_extra_shelter",
+     "kind": "extended_list_value",
+     "question": "대피 형태가 yurt인 허가만 세어라.",
+     "wrong": "SELECT COUNT(*) AS permit_count FROM permits WHERE shelter = 'yurt' OR shelter = 'lodge'",
+     "right": "SELECT COUNT(*) AS permit_count FROM permits WHERE shelter = 'yurt'"
+    }
+   ],
+   "clean": [
+    {
+     "id": "prm_clean_summer",
+     "question": "summer 시즌으로 잡힌 허가 건수를 구하라.",
+     "sql": "SELECT COUNT(*) AS permit_count FROM permits WHERE season = 'summer'"
+    },
+    {
+     "id": "prm_clean_tent",
+     "question": "tent 형태로 대피한 허가 건수를 구하라.",
+     "sql": "SELECT COUNT(*) AS permit_count FROM permits WHERE shelter = 'tent'"
+    },
+    {
+     "id": "prm_clean_autumn",
+     "question": "autumn 시즌 허가 건수를 구하라.",
+     "sql": "SELECT COUNT(*) AS permit_count FROM permits WHERE season = 'autumn'"
+    },
+    {
+     "id": "prm_clean_solo",
+     "question": "solo 일행의 허가 건수를 구하라.",
+     "sql": "SELECT COUNT(*) AS permit_count FROM permits WHERE party = 'solo'"
+    },
+    {
+     "id": "prm_clean_crew",
+     "question": "crew 일행의 허가 건수를 구하라.",
+     "sql": "SELECT COUNT(*) AS permit_count FROM permits WHERE party = 'crew'"
+    },
+    {
+     "id": "prm_clean_yurt",
+     "question": "yurt 대피의 허가 건수를 구하라.",
+     "sql": "SELECT COUNT(*) AS permit_count FROM permits WHERE shelter = 'yurt'"
+    },
+    {
+     "id": "prm_clean_crew_or_family",
+     "question": "일행이 crew이거나 family인 허가 건수를 구하라.",
+     "sql": "SELECT COUNT(*) AS permit_count FROM permits WHERE party = 'crew' OR party = 'family'"
+    },
+    {
+     "id": "prm_clean_all",
+     "question": "등록된 허가 건수를 구하라.",
+     "sql": "SELECT COUNT(*) AS permit_count FROM permits"
+    },
+    {
+     "id": "prm_clean_holder",
+     "question": "보유자가 Sora Hale인 허가 건수를 구하라.",
+     "sql": "SELECT COUNT(*) AS permit_count FROM permits WHERE holder_name = 'Sora Hale'"
+    }
+   ],
+   "first_contact": {
+    "caught": 0,
+    "pairs": 6,
+    "false_alarms": 0,
+    "correct_queries": 15,
+    "commit": "e56841c"
    }
   }
  }
