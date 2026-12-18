@@ -24,7 +24,7 @@ SETS = json.loads(bench.ITEMS_PATH.read_text(encoding="utf-8"))["sets"]
 
 @pytest.mark.parametrize(("name", "least"), [
     ("dev", 1.0), ("holdout", 1.0), ("blind", 0.8), ("blind2", 0.7), ("blind3", 0.8), ("blind4", 0.7),
-    ("blind5", 0.3),
+    ("blind5", 0.5),
     ("blind6", 1.0),
 ])
 def test_the_baseline_holds_without_a_false_alarm(name, least):
@@ -110,6 +110,16 @@ def test_ci_runs_the_benchmark_with_thresholds():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     for name in bench.SETS:  # each set its own gate: one overfit score cannot hide in a combined run
         assert re.search(rf"sql_pitfalls.py --set {name} .*--min-recall .*--max-false-positives 0", ci), name
+
+
+def test_ci_keeps_the_blind5_recall_floor():
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert re.search(
+        r"^\s*run: uv run python benchmarks/sql_pitfalls\.py --set blind5 "
+        r"--min-recall 0\.5 --max-false-positives 0 --max-mean-ms 50$",
+        ci,
+        re.MULTILINE,
+    )
 
 
 CLINIC_SCHEMA = """
