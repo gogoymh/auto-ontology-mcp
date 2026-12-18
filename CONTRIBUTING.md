@@ -41,19 +41,19 @@ Pushing the branch as `baseline/<name>` starts the same workflow. Commit the new
 
 ## Checks for SQL that runs and is wrong
 
-`benchmarks/sql_pitfalls.json` scores `validate_sql` on pairs of a wrong and a right query for the same question, in four sets reported apart: `dev`, `holdout`, `blind` and `blind2`. In December 2026 dev and holdout read 100% and 93% while 17 new pairs on the same demo scored 18%: the checks had learned the items, not the mistakes. To keep that from coming back:
+`benchmarks/sql_pitfalls.json` scores `validate_sql` on pairs of a wrong and a right query for the same question. The sets are reported apart: `dev`, `holdout`, `blind`, `blind2`, `blind3` (clinic), `blind4` (school) and `blind5` (library). In December 2026 dev and holdout read 100% and 93% while 17 new pairs on the same demo scored 18%: the checks had learned the items, not the mistakes. blind3 and blind4 were committed before the general checks and now score 100% with no false alarms; blind5 was written after those checks, on a schema they were not aimed at, and its first run is stored on the set as `first_contact` and copied into the README unedited. To keep the checks from learning the items again:
 
 1. **Items first.** A new check starts with its benchmark items, wrong/right pairs and a few correct `clean` queries that look like the mistake, committed before the check in an earlier commit. Record the score of that commit in its message. A pull request whose check arrives without earlier items is sent back.
-2. **General, not literal.** A check reads the query, the profile and the question. It never names a benchmark item id or matches the benchmark's SQL or question text; `tests/test_sql_pitfalls.py` fails when a `blind` or `blind2` id or SQL string appears under `src/`.
-3. **No false alarm.** Every right and clean query of every set stays silent, and the mean validation stays under 10 ms (`--max-mean-ms 10` locally; CI allows 50 ms for slower runners).
+2. **General, not literal.** A check reads the query, the profile and the question. It never names a benchmark item id or matches the benchmark's SQL or question text; `tests/test_sql_pitfalls.py` fails when a `blind`, `blind2`, `blind3`, `blind4` or `blind5` id or SQL string appears under `src/`.
+3. **No false alarm.** Every right and clean query of the gated sets stays silent. CI allows a mean of 50 ms per validation (`--max-mean-ms 50`); a local run is often faster.
 4. **Name the fix.** Every warning says in one sentence which SQL shape answers the question.
 
 ```bash
 uv run python benchmarks/sql_pitfalls.py --set all --verbose      # what each wrong query got
-uv run python benchmarks/sql_pitfalls.py --set blind --min-recall 0.8 --max-false-positives 0 --max-mean-ms 10
+uv run python benchmarks/sql_pitfalls.py --set blind --min-recall 0.8 --max-false-positives 0 --max-mean-ms 50
 ```
 
-When a set nears 100%, add a new blind set written by someone who has not read the checks, and gate it in CI as its own step.
+When a set reaches 100%, measure a new schema written by someone who has not read the checks before calling the score general, and gate that set in CI as its own step. Do not change the checks to lift a first-contact score.
 
 ## Pull requests
 

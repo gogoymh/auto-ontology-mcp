@@ -17,6 +17,7 @@ only the test item. The two scores are always reported apart.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import random
 import sqlite3
@@ -33,7 +34,7 @@ from auto_ontology_mcp.demo import build_demo_database
 from auto_ontology_mcp.service import OntologyService
 
 ITEMS_PATH = Path(__file__).resolve().parent / "sql_pitfalls.json"
-SETS = ("dev", "holdout", "blind", "blind2", "blind3", "blind4")
+SETS = ("dev", "holdout", "blind", "blind2", "blind3", "blind4", "blind5")
 
 # Joins a person reviews once per database, as the benchmark of the demo does (tasks.json "setup").
 DEMO_REVIEW: tuple[dict[str, Any], ...] = (
@@ -865,11 +866,24 @@ def _require_anchors(conn: sqlite3.Connection) -> None:
         raise RuntimeError("completed share is not a partial fraction")
 
 
+def _load_sibling(module_name: str, filename: str):
+    """Load a builder next to this file. The script and the test import both need it."""
+    path = Path(__file__).resolve().parent / filename
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_library = _load_sibling("aom_library_builder", "library_builder.py")
+
 BUILDERS = {
     "demo": build_demo_database,
     "subscriptions": build_subscriptions_database,
     "clinic": build_clinic_database,
     "school": build_school_database,
+    "library": _library.build_library_database,
 }
 
 

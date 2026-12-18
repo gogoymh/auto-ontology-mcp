@@ -454,6 +454,18 @@ The files are read into a private SQLite copy under `~/.auto-ontology-mcp/files`
 
 For Parquet, create a DuckDB file with a view over it and connect that.
 
+### One query, several sources
+
+Qualify each table with the datasource it lives in. The statement runs in SQLite: a SQLite file or a file datasource is attached read-only, and a PostgreSQL, DuckDB, MySQL or Oracle table is copied for that query only.
+
+```sql
+SELECT s.state_name, t.goal
+FROM demo.states s
+JOIN targets.targets t ON t.state = s.state_name
+```
+
+A schema of the current datasource wins when a datasource has the same name. Unqualified names still use the `datasource` argument. Above `AUTO_ONTOLOGY_CROSS_SOURCE_ROWS` the copy is refused, not truncated.
+
 The test suite runs against SQLite, PostgreSQL 17 and DuckDB, and against Oracle when `AO_TEST_ORACLE_URL` is set. MySQL goes through the same SQLAlchemy and sqlglot code paths but has not been tested against a live server yet.
 
 ### Large schemas
@@ -746,8 +758,11 @@ A wrong answer without an error is the worst kind. `benchmarks/sql_pitfalls.py` 
 | holdout: another schema, committed before the checks | 30 of 30 | 1 of 30 | 0 of 50 correct queries |
 | blind: the demo, written by someone who never read the checks | 17 of 17 | 3 of 17 | 0 of 35 correct queries |
 | blind2: the holdout schema, only mistake kinds no other set has | 18 of 18 | 2 of 18 | 0 of 38 correct queries |
+| blind3: a clinic schema, committed before any check for it | 29 of 29 | 9 of 29 | 0 of 49 correct queries |
+| blind4: a school schema, a third of the questions in Korean, committed before any check for it | 22 of 22 | 5 of 22 | 0 of 43 correct queries |
+| blind5: a library schema, written after the checks by someone who had not read them | 6 of 18 | first run | 0 of 30 correct queries |
 
-The "before" column is the score on the day each set was committed, before any check for it existed. dev and holdout once read 100% and 93% while the blind set, new SQL on the same demo, scored 18%: the checks knew the items, not the mistakes. So every new check now starts with benchmark items committed ahead of it (see CONTRIBUTING), CI gates each set on its own, and a test fails if a blind item's id or SQL appears in the source. All four sets were still written by the project, so expect a lower score on your own SQL.
+The "before" column is the score on the day each set was committed, before any check for it existed. dev and holdout once read 100% and 93% while the blind set, new SQL on the same demo, scored 18%: the checks knew the items, not the mistakes. blind3 and blind4 were written on new schemas before any check for them and now score 100% with no false alarms (before: 9 of 29 with 1 false alarm on 49 correct queries, and 5 of 22 with 2 false alarms on 43 correct queries). That score does not carry over to a schema the checks were not aimed at. blind5 was written after those checks, on a library schema, by someone who had not read them. The first run caught 6 of 18 with 0 false alarms on 30 correct queries (mean 69.1 ms on that run), and no check was changed afterwards. Every new check starts with benchmark items committed ahead of it (see CONTRIBUTING), CI gates each set on its own, and a test fails if a blind item's id or SQL appears in the source.
 
 **Answers that cite numbers their rows do not hold.** A query can be right and the reply still wrong: it quotes an earlier query, a draft's guess, or nothing at all. `check_answer(answer, query_id)` holds every figure the reply cites against the rows `run_sql` returned. A figure counts as backed when it is a cell, the row count, a column's sum or mean, or a difference, ratio or share of the rows, within the precision it is written with. `K`/`M`/`B`, thousand/million, 천/만/억/조 and percentages are read; years, dates, ranks (top 5, 3위), small counts and numbers the question or SQL states are skipped, and a truncated result lends no totals. It fails (`ok: false`) only when none of the checked figures is backed and the reply cites none of the rows' values, when the result is empty, or when a figure comes from the `earlier` draft you pass; figures it cannot place beside backed ones come back as `unbacked`, a note to recheck your own arithmetic. Idea from Auto Ontology's answer-number check, reimplemented for an MCP client. It also catches facts the knowledge store has retired: a figure that only a superseded or retracted record (or an old value in its history) holds, or a quoted superseded or retracted passage, returns `verdict: "retired"` with the current value or the retraction reason and the source; call it without `query_id` to check an answer written from `search` or `fetch` results.
 
@@ -784,6 +799,7 @@ Over HTTP, a token is required to reach the server from anywhere but localhost: 
 | `AUTO_ONTOLOGY_VAULT` | unset | Your Obsidian vault. Originals and generated pages go to its `auto-ontology/` folder, and `original` paths are relative to it. Unset: `$AUTO_ONTOLOGY_HOME/wiki/knowledge` is the vault |
 | `AUTO_ONTOLOGY_MAX_ROWS` | `500` | Upper bound on rows `run_sql` returns |
 | `AUTO_ONTOLOGY_QUERY_TIMEOUT_S` | `30` | Per-query timeout in seconds |
+| `AUTO_ONTOLOGY_CROSS_SOURCE_ROWS` | `100000` | Rows copied from one non-SQLite table into a cross-source query; above this the query is refused |
 | `AUTO_ONTOLOGY_SCAN_TABLES` | unset | Default table filter for scans, comma-separated globs (`SALES_*,HR.EMP*,!*_LOG`). Unset: every table. See [Large schemas](#large-schemas) |
 | `AUTO_ONTOLOGY_PII_COLUMNS` | unset | Columns holding personal data on every datasource, comma-separated globs (`email,users.phone,!users.nickname`). Their values are never sampled, stored or probed. Columns named like `email` or `ssn` are tagged without it (not in the knowledge store); `!pattern` turns that off. See [Safety](#safety) |
 | `AUTO_ONTOLOGY_ORACLE_CLIENT_LIB` | unset | Oracle thick mode (for native network encryption): Instant Client directory, or `1` for the client on the library path. Unset: thin mode. Both need Oracle 12.1+ |

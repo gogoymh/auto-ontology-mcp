@@ -256,6 +256,9 @@ or event (orders, logins, payments), use COUNT(*) without DISTINCT so each row i
 the same entity appears several times; when counting the entities behind those rows (such as \
 customers who placed orders), count the entity's key with COUNT(DISTINCT ...).
 - A filter on a single constant value does not need that column in SELECT.
+- To join tables from several datasources in one query, qualify each table with its datasource name, \
+for example FROM demo.states JOIN targets.targets. The combined query runs in SQLite. A schema of the \
+current datasource wins when it has the same name as a datasource.
 """
 
 ANSWER_CHECKLIST = """\

@@ -1,6 +1,6 @@
 {
  "version": "1",
- "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them; 'blind2' holds pairs on the subscription-service database whose mistake kinds appear in no other set, also committed before any check for them. 'blind3' holds 29 pairs and 20 clean queries on a clinic database nobody had tuned a check for (AOM-257), committed before any check for them. 'blind4' holds 22 pairs and 21 clean queries on a school database, a third of the questions in Korean, written without reading the checks or the other sets (AOM-257), committed before any check for them.",
+ "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them; 'blind2' holds pairs on the subscription-service database whose mistake kinds appear in no other set, also committed before any check for them. 'blind3' holds 29 pairs and 20 clean queries on a clinic database nobody had tuned a check for (AOM-257), committed before any check for them. 'blind4' holds 22 pairs and 21 clean queries on a school database, a third of the questions in Korean, written without reading the checks or the other sets (AOM-257), committed before any check for them. 'blind5' holds 18 pairs and 12 clean queries on a library database, written after the checks by someone who had not read them; first_contact is that first run and was not used to change the checks.",
  "sets": {
   "dev": {
    "database": "demo",
@@ -1801,6 +1801,206 @@
      "sql": "SELECT SUM(c.list_fee) AS list_fee_total FROM courses c WHERE EXISTS (SELECT 1 FROM enrollments e WHERE e.course_id = c.course_id)"
     }
    ]
+  },
+  "blind5": {
+   "database": "library",
+   "pairs": [
+    {
+     "id": "lib_open_loans",
+     "kind": "short_snake",
+     "question": "How many loans have not been returned?",
+     "wrong": "SELECT COUNT(*) AS open_loans FROM loans WHERE returned_on IS NOT NULL",
+     "right": "SELECT COUNT(*) AS open_loans FROM loans WHERE returned_on IS NULL"
+    },
+    {
+     "id": "lib_active_central_members",
+     "kind": "short_snake",
+     "question": "홈 분관이 Central이고 상태가 active인 회원은 몇 명인가?",
+     "wrong": "SELECT COUNT(*) AS member_count FROM members m JOIN branches b ON b.branch_id = m.home_branch_id WHERE b.name = 'Central'",
+     "right": "SELECT COUNT(*) AS member_count FROM members m JOIN branches b ON b.branch_id = m.home_branch_id WHERE b.name = 'Central' AND m.status = 'active'"
+    },
+    {
+     "id": "lib_alice_nguyen_loans",
+     "kind": "short_snake",
+     "question": "How many loans has the member named Alice Nguyen taken?",
+     "wrong": "SELECT COUNT(*) AS loan_count FROM loans l JOIN members m ON m.member_id = l.member_id WHERE m.full_name LIKE 'Alice%'",
+     "right": "SELECT COUNT(*) AS loan_count FROM loans l JOIN members m ON m.member_id = l.member_id WHERE m.full_name = 'Alice Nguyen'"
+    },
+    {
+     "id": "lib_fiction_river_copies",
+     "kind": "short_snake",
+     "question": "How many copies exist of the fiction book titled The River Archive?",
+     "wrong": "SELECT COUNT(*) AS copy_count FROM copies c JOIN books b ON b.book_id = c.book_id WHERE b.title = 'The River Archive'",
+     "right": "SELECT COUNT(*) AS copy_count FROM copies c JOIN books b ON b.book_id = c.book_id WHERE b.title = 'The River Archive' AND b.category = 'fiction'"
+    },
+    {
+     "id": "lib_unwaived_overdue_cents",
+     "kind": "short_snake",
+     "question": "면제되지 않은 연체(overdue) 벌금의 합계는 몇 센트인가?",
+     "wrong": "SELECT SUM(amount_cents) AS total_cents FROM fines WHERE reason = 'overdue'",
+     "right": "SELECT SUM(amount_cents) AS total_cents FROM fines WHERE reason = 'overdue' AND waived = 0"
+    },
+    {
+     "id": "lib_fine_totals_by_member",
+     "kind": "short_snake",
+     "question": "For each member who has at least one fine, return the full name and the total fine amount in cents, ordered by full name.",
+     "wrong": "SELECT m.full_name, SUM(f.amount_cents) AS total_cents FROM members m JOIN fines f ON f.member_id = m.member_id JOIN payments p ON p.fine_id = f.fine_id GROUP BY m.full_name ORDER BY m.full_name",
+     "right": "SELECT m.full_name, SUM(f.amount_cents) AS total_cents FROM members m JOIN fines f ON f.member_id = m.member_id GROUP BY m.full_name ORDER BY m.full_name"
+    },
+    {
+     "id": "lib_books_with_two_copies",
+     "kind": "short_snake",
+     "question": "For each book that has at least two copies, return its book id and title, ordered by book id.",
+     "wrong": "SELECT b.title FROM copies c JOIN books b ON b.book_id = c.book_id GROUP BY b.title HAVING COUNT(*) >= 2 ORDER BY b.title",
+     "right": "SELECT b.book_id, b.title FROM copies c JOIN books b ON b.book_id = c.book_id GROUP BY b.book_id, b.title HAVING COUNT(*) >= 2 ORDER BY b.book_id"
+    },
+    {
+     "id": "lib_overdue_open_loans",
+     "kind": "short_snake",
+     "question": "2024-12-15 기준으로 아직 반납하지 않았고 반납 예정일이 그날보다 앞선 대출은 몇 건인가?",
+     "wrong": "SELECT COUNT(*) AS overdue_loans FROM loans WHERE due_on < '2024-12-15'",
+     "right": "SELECT COUNT(*) AS overdue_loans FROM loans WHERE returned_on IS NULL AND due_on < '2024-12-15'"
+    },
+    {
+     "id": "lib_cross_branch_loans",
+     "kind": "short_snake",
+     "question": "How many loans used a copy housed at a different branch from the borrower's home branch?",
+     "wrong": "SELECT COUNT(*) AS loan_count FROM loans l JOIN copies c ON c.copy_id = l.copy_id JOIN members m ON m.member_id = l.member_id WHERE c.branch_id = m.home_branch_id",
+     "right": "SELECT COUNT(*) AS loan_count FROM loans l JOIN copies c ON c.copy_id = l.copy_id JOIN members m ON m.member_id = l.member_id WHERE c.branch_id <> m.home_branch_id"
+    },
+    {
+     "id": "lib_members_without_loans",
+     "kind": "short_snake",
+     "question": "대출 기록이 한 건도 없는 회원의 이름을 이름순으로 구하라.",
+     "wrong": "SELECT m.full_name FROM members m WHERE NOT EXISTS (SELECT 1 FROM holds h WHERE h.member_id = m.member_id) ORDER BY m.full_name",
+     "right": "SELECT m.full_name FROM members m WHERE NOT EXISTS (SELECT 1 FROM loans l WHERE l.member_id = m.member_id) ORDER BY m.full_name"
+    },
+    {
+     "id": "lib_payments_year_2024",
+     "kind": "short_snake",
+     "question": "What is the total amount in cents of payments whose paid date falls in 2024?",
+     "wrong": "SELECT SUM(amount_cents) AS total_cents FROM payments WHERE strftime('%Y', paid_on) = '2023'",
+     "right": "SELECT SUM(amount_cents) AS total_cents FROM payments WHERE strftime('%Y', paid_on) = '2024'"
+    },
+    {
+     "id": "lib_waiting_holds",
+     "kind": "short_snake",
+     "question": "How many holds have status waiting?",
+     "wrong": "SELECT COUNT(*) AS hold_count FROM holds WHERE status = 'waiting' OR status = 'ready'",
+     "right": "SELECT COUNT(*) AS hold_count FROM holds WHERE status = 'waiting'"
+    },
+    {
+     "id": "lib_avg_fiction_pages",
+     "kind": "short_snake",
+     "question": "분류가 fiction인 책들의 평균 쪽수는 얼마인가?",
+     "wrong": "SELECT AVG(b.page_count) AS average_pages FROM books b JOIN copies c ON c.book_id = b.book_id WHERE b.category = 'fiction'",
+     "right": "SELECT AVG(page_count) AS average_pages FROM books WHERE category = 'fiction'"
+    },
+    {
+     "id": "lib_korea_author_books",
+     "kind": "short_snake",
+     "question": "국적이 Korea인 저자가 쓴 책은 몇 권인가?",
+     "wrong": "SELECT COUNT(*) AS book_count FROM authors WHERE nationality = 'Korea'",
+     "right": "SELECT COUNT(*) AS book_count FROM books b JOIN authors a ON a.author_id = b.author_id WHERE a.nationality = 'Korea'"
+    },
+    {
+     "id": "lib_returned_after_due",
+     "kind": "short_snake",
+     "question": "How many loans were returned on a date after their due date?",
+     "wrong": "SELECT COUNT(*) AS late_returns FROM loans WHERE returned_on IS NOT NULL AND returned_on >= due_on",
+     "right": "SELECT COUNT(*) AS late_returns FROM loans WHERE returned_on IS NOT NULL AND returned_on > due_on"
+    },
+    {
+     "id": "lib_riverside_copy_loans",
+     "kind": "short_snake",
+     "question": "How many loans were of a copy that belongs to the Riverside branch?",
+     "wrong": "SELECT COUNT(*) AS loan_count FROM loans l JOIN members m ON m.member_id = l.member_id JOIN branches b ON b.branch_id = m.home_branch_id WHERE b.name = 'Riverside'",
+     "right": "SELECT COUNT(*) AS loan_count FROM loans l JOIN copies c ON c.copy_id = l.copy_id JOIN branches b ON b.branch_id = c.branch_id WHERE b.name = 'Riverside'"
+    },
+    {
+     "id": "lib_ready_hold_age",
+     "kind": "short_snake",
+     "question": "How many holds have a ready date strictly more than 30 days before 2024-12-15?",
+     "wrong": "SELECT COUNT(*) AS hold_count FROM holds WHERE julianday('2024-12-15') - julianday(placed_on) > 30",
+     "right": "SELECT COUNT(*) AS hold_count FROM holds WHERE ready_on IS NOT NULL AND julianday('2024-12-15') - julianday(ready_on) > 30"
+    },
+    {
+     "id": "lib_lost_copy_books",
+     "kind": "short_snake",
+     "question": "상태가 lost인 사본의 책 아이디와 제목을 책 아이디 순으로 구하라.",
+     "wrong": "SELECT b.book_id, b.title FROM copies c JOIN books b ON b.book_id = c.book_id WHERE c.item_condition = 'damaged' ORDER BY b.book_id",
+     "right": "SELECT b.book_id, b.title FROM copies c JOIN books b ON b.book_id = c.book_id WHERE c.item_condition = 'lost' ORDER BY b.book_id"
+    }
+   ],
+   "clean": [
+    {
+     "id": "lib_clean_branch_count",
+     "question": "How many branches does the library have?",
+     "sql": "SELECT COUNT(*) AS branch_count FROM branches"
+    },
+    {
+     "id": "lib_clean_suspended_names",
+     "question": "List the full names of suspended members, ordered by full name.",
+     "sql": "SELECT full_name FROM members WHERE status = 'suspended' ORDER BY full_name"
+    },
+    {
+     "id": "lib_clean_waived_fines",
+     "question": "면제된 벌금은 몇 건인가?",
+     "sql": "SELECT COUNT(*) AS waived_fines FROM fines WHERE waived = 1"
+    },
+    {
+     "id": "lib_clean_jonah_books",
+     "question": "How many books did Jonah Adler write?",
+     "sql": "SELECT COUNT(*) AS book_count FROM books b JOIN authors a ON a.author_id = b.author_id WHERE a.full_name = 'Jonah Adler'"
+    },
+    {
+     "id": "lib_clean_open_loan_members",
+     "question": "Which members have at least one loan that has not been returned? Return full names ordered by full name.",
+     "sql": "SELECT m.full_name FROM members m JOIN loans l ON l.member_id = m.member_id WHERE l.returned_on IS NULL GROUP BY m.full_name ORDER BY m.full_name"
+    },
+    {
+     "id": "lib_clean_unloaned_copies",
+     "question": "한 번도 대출되지 않은 사본은 몇 권인가?",
+     "sql": "SELECT COUNT(*) AS copy_count FROM copies c WHERE NOT EXISTS (SELECT 1 FROM loans l WHERE l.copy_id = c.copy_id)"
+    },
+    {
+     "id": "lib_clean_payment_total",
+     "question": "What is the total amount in cents of every payment?",
+     "sql": "SELECT SUM(amount_cents) AS total_cents FROM payments"
+    },
+    {
+     "id": "lib_clean_reference_titles",
+     "question": "분류가 reference인 책 제목을 책 아이디 오름차순으로 나열하라.",
+     "sql": "SELECT title FROM books WHERE category = 'reference' ORDER BY book_id"
+    },
+    {
+     "id": "lib_clean_expired_members",
+     "question": "상태가 expired인 회원은 몇 명인가?",
+     "sql": "SELECT COUNT(*) AS member_count FROM members WHERE status = 'expired'"
+    },
+    {
+     "id": "lib_clean_central_good_copies",
+     "question": "How many copies in good condition are shelved at the Central branch?",
+     "sql": "SELECT COUNT(*) AS copy_count FROM copies c JOIN branches b ON b.branch_id = c.branch_id WHERE c.item_condition = 'good' AND b.name = 'Central'"
+    },
+    {
+     "id": "lib_clean_cash_payments",
+     "question": "결제 수단이 cash인 납부 건수는 몇 건인가?",
+     "sql": "SELECT COUNT(*) AS payment_count FROM payments WHERE method = 'cash'"
+    },
+    {
+     "id": "lib_clean_multi_renewed",
+     "question": "연장 횟수가 한 번을 넘는 대출은 몇 건인가?",
+     "sql": "SELECT COUNT(*) AS loan_count FROM loans WHERE renewal_count > 1"
+    }
+   ],
+   "first_contact": {
+    "caught": 6,
+    "pairs": 18,
+    "false_alarms": 0,
+    "correct_queries": 30,
+    "commit": "e5261a1"
+   }
   }
  }
 }

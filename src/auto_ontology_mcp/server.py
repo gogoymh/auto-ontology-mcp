@@ -721,7 +721,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             Field(description="User question; percentages in it are checked against the scale of filtered columns, and years, time windows, top-N, ordering, shares, scales and distinct counts it states are checked against the query."),
         ] = None,
     ) -> dict[str, Any]:
-        """Validate a single SELECT query without returning rows: enforces the read-only guard, checks table/column names, verifies joins and default roles, flags near-miss literals, percent-vs-fraction scale mismatches, one-to-many fan-out under aggregations, and conditions the question states that the query drops (a year, a time window, top-N, ordering, a share), and runs a database dry run. Always call before run_sql and pass question; use run_sql only after fixing every reported error. Returns ok, errors, warnings, and the draft/certified status of relied-on Terms."""
+        """Validate a single SELECT query without returning rows: enforces the read-only guard, checks table/column names, verifies joins and default roles, flags near-miss literals, percent-vs-fraction scale mismatches, one-to-many fan-out under aggregations, and conditions the question states that the query drops (a year, a time window, top-N, ordering, a share), and runs a database dry run. Qualify each table by datasource (demo.states JOIN targets.targets); it runs in SQLite. Always call before run_sql and pass question; use run_sql only after fixing every error. Returns ok, errors, warnings, and the draft/certified status of relied-on Terms."""
         return svc.validate_sql(sql, datasource, question)
 
     @tool(READ_DB, title="Execute a read-only SQL query")
@@ -743,7 +743,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             Field(description="Set true to answer with what is true now: knowledge-store entity tables, term_relations and passages in the query are limited to rows that are not superseded or retracted (old versions and withdrawn facts stay in the tables otherwise). Unverified and disputed rows stay; authorized=true is stricter. Ignored on other datasources."),
         ] = False,
     ) -> dict[str, Any]:
-        """Execute one read-only SELECT query against a registered datasource and return columns, rows, row_count, truncated flag, relied-on Terms (with draft/certified status), and warnings. Call after validate_sql passes; use lookup_values to inspect single-column values instead. Refuses writes, DDL, multiple statements, and uncataloged tables on a read-only connection, and logs the query with question for provenance."""
+        """Execute one read-only SELECT query against a registered datasource and return columns, rows, row_count, truncated flag, relied-on Terms (with draft/certified status), and warnings. Qualify a table with a registered datasource name (FROM demo.states JOIN targets.targets) to read several sources in one query; the combined query runs in SQLite. Call after validate_sql passes; use lookup_values to inspect single-column values instead. Refuses writes, DDL, multiple statements, and uncataloged tables on a read-only connection, and logs the query with question for provenance."""
         return svc.run_sql(sql, question, max_rows, datasource, authorized=authorized, policy=policy, current=current)
 
     @tool(READ_DB, title="Check an answer's figures against its query rows")
