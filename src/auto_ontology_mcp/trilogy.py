@@ -22,7 +22,7 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 OA_KEYS = ("source", "entities", "records", "concepts", "passages", "glossary", "held")
-LEAN_KEYS = ("term_relations", "relationships", "joins")
+LEAN_KEYS = ("term_relations", "relationships", "joins", "skipped", "fact_conflicts")
 # derived_from.counts of a Meta Ontology Lean export (MOL-114) -> the lists of the export that hold that many items
 LEAN_COUNTED = {"save_concept": ("save_concept", "term_relations"),
                 "set_relationship": ("set_relationship", "relationships"),
@@ -71,6 +71,8 @@ def parse_payload(text: str | dict[str, Any], kind: str) -> dict[str, Any]:
                 raise OntologyError(f"term_relations[{i}] is missing name (the source Term).")
         _need(data.get("relationships"), "relationships", ("source", "target"), "Each needs source and target as 'table.column'.")
         _need(data.get("joins"), "joins", ("source", "target"), "Each needs source and target as 'table.column'.")
+        _need(data.get("skipped"), "skipped", (), "Pass the export unchanged.")
+        _need(data.get("fact_conflicts"), "fact_conflicts", (), "Pass the export unchanged.")
         if data.get("derived_from") is not None and not isinstance(data["derived_from"], dict):
             raise OntologyError("derived_from must be an object, as 'meta-ontology export' writes it. Pass the export unchanged.")
     else:
@@ -371,6 +373,8 @@ def apply_meta_ontology_lean(
     skipped = [s for s in payload.get("skipped") or [] if isinstance(s, dict)]
     if skipped:
         result["joins_skipped"] = [{"source": s.get("source"), "target": s.get("target"), "reason": s.get("reason")} for s in skipped]
+    if fact_conflicts := payload.get("fact_conflicts"):
+        result["fact_conflicts"] = fact_conflicts
     if derived is not None:
         result["derived_from"] = derived
     if warnings:

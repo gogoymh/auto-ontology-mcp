@@ -945,10 +945,10 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
 
     @tool(WRITE_DB, title="Apply Meta Ontology Lean mappings")
     def apply_lean_mappings(
-        mappings: Annotated[str, Field(description="JSON of checked mappings from Meta Ontology Lean, as 'meta-ontology export' writes it: term_relations [{name, relation, target}], relationships [{source, target}] as 'table.column', skipped and derived_from.")],
+        mappings: Annotated[str, Field(description="JSON from 'meta-ontology export --to auto-ontology-mcp': term_relations [{name, relation, target}], relationships [{source, target}] as 'table.column', skipped, fact_conflicts and derived_from.")],
         datasource: Annotated[str, Field(description="Datasource the joins belong to.")] = "knowledge",
     ) -> dict[str, Any]:
-        """Save Term relations and joins proved in Meta Ontology Lean. Run ingest_ontology_anything or scan_datasource for the tables first. Returns mapping_verification (proved in Lean) apart from data_verification (live containment of each join), since a proved mapping can still meet dirty rows; joins_skipped with reasons; and derived_from (the report and source files the export was made from, by SHA-256) with a warning when the export no longer matches its own counts."""
+        """Save Term relations and joins checked in Meta Ontology Lean. Run ingest_ontology_anything or scan_datasource for the tables first. Returns mapping_verification from Lean and data_verification from live join containment. Review any joins_skipped and fact_conflicts in the result. The tool also accepts exports containing only these diagnostics. When present, derived_from lists report and source hashes and warns about count mismatches."""
         return trilogy.apply_meta_ontology_lean(svc, trilogy.parse_payload(mappings, "lean"), datasource=datasource)
 
     # ------------------------------------------- ChatGPT connectors / research
