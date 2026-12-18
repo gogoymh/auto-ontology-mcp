@@ -8,6 +8,7 @@ from __future__ import annotations
 import difflib
 import json
 import logging
+import sqlite3
 import threading
 import time
 from collections import OrderedDict, defaultdict
@@ -17,7 +18,7 @@ from typing import Any, Callable
 import yaml
 from sqlglot import exp
 
-from . import __version__, answers, cross_source, files, guidance, partitions, structure
+from . import __version__, answers, cross_source, files, guidance, impact, partitions, structure
 from .catalog import PiiPatterns, Scanner, TableFilter
 from .config import Settings, split_patterns
 from .datasources import (
@@ -639,8 +640,13 @@ class OntologyService:
 
     def _scan(self, ds: dict[str, Any], schemas: list[str] | None = None, profile: bool = True, tables: list[str] | None = None) -> dict[str, Any]:
         table_filter, filter_source = self._table_filter(ds, tables)
+
+        def record_schema_change(diff: dict[str, Any], con: sqlite3.Connection) -> str:
+            return impact.record_schema_change(self, ds, diff, con)
+
         summary = self.scanner.scan(
-            ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds), auto_pii=_tags_by_name(ds)
+            ds, schemas=schemas, profile=profile, tables=table_filter, pii=self._pii_patterns(ds), auto_pii=_tags_by_name(ds),
+            on_schema_change=record_schema_change if ds.get("scanned_at") else None,
         )
         self._mask_stored_queries()
         self.store.scrub()
