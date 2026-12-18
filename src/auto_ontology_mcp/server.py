@@ -297,6 +297,8 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
                     datasource=ds_arg if isinstance(ds_arg, str) and ds_arg else None,
                     tool=fn.__name__,
                 )
+                if not annotations.read_only_hint and fn.__name__ != "stage_changes":
+                    svc.staging.check_write_access()  # before any file is written; the stores check again at commit
                 return fn(*args, **kwargs)
 
             return mcp.tool(annotations=annotations, **kw)(_tool_errors(guarded))
@@ -848,10 +850,10 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         ] = None,
         force: Annotated[bool, Field(description="With commit or recover: force commit without verify or recover a live session.")] = False,
         owner: Annotated[str | None, Field(description="Optional owner identifier for staging ownership enforcement.")] = None,
-        exclusive: Annotated[bool, Field(description="With begin: reject writes from other sessions while staging is open.")] = False,
+        exclusive: Annotated[bool, Field(description="With begin: refuse every write of other sessions while staging is open; they can still read.")] = False,
         policy: Annotated[Literal["explore", "verify", "report"] | None, Field(description="With verify or finish: 'report' enforces max_disputed_increase=0.")] = None,
     ) -> dict[str, Any]:
-        """Run autonomous writes as a transaction: begin snapshots the ontology and knowledge stores, then write with define_entity, add_records or save_table_terms; verify runs every save_golden_query check and flags a surge of disputed facts; commit keeps the changes and rollback restores the snapshot while preserving other writers' committed rows. finish does verify and then commit or rollback in one call."""
+        """Run autonomous writes as a transaction: begin snapshots the ontology and knowledge stores, then write with define_entity, add_records or save_table_terms; verify runs every save_golden_query check and flags a surge of disputed facts; commit keeps the changes; rollback restores the snapshot, keeps every row other sessions saved meanwhile, and lists in conflicts each row both sides changed (the other session's value stays). finish does verify and then commit or rollback in one call."""
         st = svc.staging
         if action == "begin":
             return st.begin(label, owner=owner, exclusive=exclusive)

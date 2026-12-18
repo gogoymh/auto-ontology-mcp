@@ -1,15 +1,15 @@
 """Staging: a snapshot to fall back to while an AI writes mappings, records and schema on its own.
 
 begin copies the ontology store and the knowledge store aside (SQLite's online backup, so a write in
-flight is never half copied), under a cross-process file lock. The AI then writes through the usual
-tools. Concurrent committed writes from other sessions/processes are isolated (blocked when
-exclusive=True, or tracked in an external write journal and replayed if the stager rolls back so
-other writers never lose committed rows).
+flight is never half copied) and starts a journal of changed rows in both files (see journal.py). The
+AI then writes through the usual tools. Writes of other sessions are refused when exclusive=True, and
+otherwise kept: the journal knows which rows are theirs, whichever tool wrote them.
 
 verify runs the golden queries (row counts, expected values with tolerance, duplicate rates, and
 ledger reconciliation) against the staged state and compares the number of disputed facts with the
 one at begin (0 new disputes allowed when policy='report'). commit drops the snapshot; rollback
-copies it back, replays any external committed writes, and rebuilds FTS/vector indexes.
+builds the snapshot plus the other sessions' rows aside, swaps it in, reports every row both sides
+had changed, and rebuilds the FTS and vector indexes.
 
 Only the two SQLite stores are snapshotted: originals copied into the Obsidian vault and registered
 external databases are outside the staging snapshot (reported in recovery_scope).
@@ -23,7 +23,7 @@ import os
 import shutil
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -32,6 +32,7 @@ try:
 except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
+from . import journal
 from .datasources import short_error
 from .errors import OntologyError
 from .knowledge import q
@@ -46,7 +47,7 @@ logger = logging.getLogger(__name__)
 STATE = "state.json"
 STORE_COPY = "ontology.db"
 KNOWLEDGE_COPY = "knowledge.sqlite"
-EXTERNAL_WRITES = "external_writes.jsonl"
+PRE_ROLLBACK = "pre_rollback"
 LOCK_FILE = ".store.lock"
 # A rise in disputed facts above this many (or half the count at begin, if more) fails verify.
 DISPUTED_RISE_FLOOR = 5
@@ -134,53 +135,87 @@ class Staging:
         self.store = svc.store
         self.dir = svc.settings.store_path.parent / "staging"
         self.lock_path = svc.settings.store_path.parent / LOCK_FILE
+        self._state_path = str(self.dir / STATE)
+        self.store.gate = self
 
     @contextmanager
     def _process_lock(self) -> Iterator[None]:
         with self.store._lock, file_lock(self.lock_path):
             yield
 
-    # ------------------------------------------------------------ external write guard & journal
-    def check_write_access(self, owner: str | None = None) -> None:
-        """Enforce exclusive staging write lock for non-owners when exclusive mode is active."""
+    # ------------------------------------------------------------ who writes
+    def open(self) -> bool:
+        """Whether a staging is open: one file check, all that a store operation pays outside a staging."""
+        return os.path.exists(self._state_path)
+
+    @staticmethod
+    def _authenticated() -> str | None:
+        """The user the HTTP transport authenticated for this call."""
+        from .security import REQUEST_PRINCIPAL  # noqa: PLC0415 (circular import)
+
+        return REQUEST_PRINCIPAL.get()
+
+    def _is_stager(self, state: dict[str, Any]) -> bool:
+        """Whether this call belongs to the session that opened the staging.
+
+        HTTP clients share one process and session_id, so the authenticated user tells them apart. The
+        owner label is only a name someone typed: it never stands in for an authenticated user.
+        """
+        user = self._authenticated()
+        if user is not None or state.get("authenticated"):
+            return bool(state.get("authenticated")) and user == state.get("principal")
+        if getattr(self.svc, "session_id", None) == state.get("session_id"):
+            return True
+        who = getattr(self.svc, "principal", None)
+        return who is not None and who == state.get("owner")
+
+    def _locked_by_other(self, state: dict[str, Any] | None) -> bool:
+        return bool(state and state.get("exclusive") and _pid_alive(state.get("pid")) and not self._is_stager(state))
+
+    @staticmethod
+    def _refuse(state: dict[str, Any]) -> OntologyError:
+        return OntologyError(
+            f"Store is exclusively locked by staging {state['id']} (owner={state.get('owner')}, pid={state.get('pid')}). "
+            "Nothing was saved; try again after it commits or rolls back."
+        )
+
+    def check_write_access(self) -> None:
+        """Refuse early, before files or rows are touched, when another session staged exclusively."""
+        if self.open():
+            state = self._state()
+            if self._locked_by_other(state):
+                raise self._refuse(state)  # type: ignore[arg-type]
+
+    def before_commit(self, con: sqlite3.Connection, store: str) -> None:
+        """The gate of every write transaction of both stores: refuse it, or record whose rows it wrote."""
         state = self._state()
         if state is None:
             return
-        if not state.get("exclusive"):
+        if not journal.installed(con):
+            if store == journal.ONTOLOGY or state["knowledge"]:
+                return  # rolled back or committed while this transaction was waiting
+            # The knowledge store did not exist at begin: everything in it belongs to its writers.
+            journal.install(con, store, new_file=True)
+        tables = journal.pending(con, store)
+        if not tables:
             return
-        if not _pid_alive(state.get("pid")):
-            return
-        if self._is_same_owner(state, owner):
-            return
-        raise OntologyError(
-            f"Store is exclusively locked by staging {state['id']} (owner={state.get('owner')}, pid={state.get('pid')})."
-        )
-
-    def _is_same_owner(self, state: dict[str, Any], owner: str | None = None) -> bool:
-        eff_owner = owner or getattr(self.svc, "principal", None)
-        state_owner = state.get("owner")
-        if state_owner is not None:
-            if eff_owner is not None:
-                return eff_owner == state_owner
-            return getattr(self.svc, "session_id", None) == state.get("session_id")
-        # Legacy/anonymous staging: same session_id owns it.
-        return getattr(self.svc, "session_id", None) == state.get("session_id")
+        if tables - journal.LOG_TABLES and self._locked_by_other(state):
+            logger.info("Staging %s: refused a write to %s from another session", state["id"], ", ".join(sorted(tables)))
+            raise self._refuse(state)
+        journal.stamp(con, store, self._is_stager(state), new_id("w"))
 
     def _can_manage(self, state: dict[str, Any], owner: str | None = None, recover: bool = False) -> bool:
-        if recover:
+        if recover or not _pid_alive(state.get("pid")):
             return True
-        owner_alive = _pid_alive(state.get("pid"))
-        if not owner_alive:
-            return True
+        if self._authenticated() is not None or state.get("authenticated"):
+            return self._is_stager(state)
         if state.get("owner") is not None:
-            eff_owner = owner or getattr(self.svc, "principal", None)
-            if eff_owner is not None:
-                return eff_owner == state.get("owner")
-            return getattr(self.svc, "session_id", None) == state.get("session_id")
+            who = owner or getattr(self.svc, "principal", None)
+            if who is not None and who != state.get("principal"):
+                return who == state.get("owner")
+            return who is not None or getattr(self.svc, "session_id", None) == state.get("session_id")
         # No explicit owner set: allow same session or same-PID restart (backwards compatible).
-        if getattr(self.svc, "session_id", None) == state.get("session_id"):
-            return True
-        return os.getpid() == state.get("pid")
+        return getattr(self.svc, "session_id", None) == state.get("session_id") or os.getpid() == state.get("pid")
 
     def _assert_can_manage(self, state: dict[str, Any], owner: str | None = None, recover: bool = False) -> None:
         if not self._can_manage(state, owner=owner, recover=recover):
@@ -189,89 +224,25 @@ class Staging:
                 f"(pid {state.get('pid')}); pass the matching owner or wait until it finishes."
             )
 
-    def record_external_knowledge_rows(
-        self,
-        table: str,
-        rows: list[dict[str, Any]],
-        *,
-        ddl: str | None = None,
-        owner: str | None = None,
-    ) -> None:
-        """Record committed knowledge rows written by a non-stager session so rollback preserves them."""
-        if not rows:
-            return
-        state = self._state()
-        if state is None:
-            return
-        if self._is_same_owner(state, owner):
-            return
-        entry = {
-            "store": "knowledge",
-            "table": table,
-            "ddl": ddl,
-            "rows": rows,
-            "session_id": getattr(self.svc, "session_id", None),
-            "owner": owner or getattr(self.svc, "principal", None),
-            "pid": os.getpid(),
-            "at": now(),
-        }
-        journal = self.dir / EXTERNAL_WRITES
-        with self._process_lock():
-            if not self.dir.exists() or self._state() is None:
-                return
-            with journal.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+    def _paths(self) -> dict[str, Path]:
+        return {journal.ONTOLOGY: self.store.path, journal.KNOWLEDGE: self.svc.knowledge.path}
 
-    def _replay_external_writes(self) -> int:
-        journal = self.dir / EXTERNAL_WRITES
-        if not journal.exists():
-            return 0
-        entries: list[dict[str, Any]] = []
-        for line in journal.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
+    def _journal_all(self, action: str) -> None:
+        """install or uninstall the journal, or name the writes nobody was named for, in both live files."""
+        for store, path in self._paths().items():
+            if not path.exists():
                 continue
-            try:
-                entries.append(json.loads(line))
-            except ValueError:
-                continue
-        if not entries:
-            return 0
-        replayed = 0
-        kpath = self.svc.knowledge.path
-        knowledge_entries = [e for e in entries if e.get("store") == "knowledge"]
-        if knowledge_entries:
-            kpath.parent.mkdir(parents=True, exist_ok=True)
-            con = sqlite3.connect(kpath, timeout=30)
-            try:
-                con.execute("PRAGMA foreign_keys = OFF")
-                for entry in knowledge_entries:
-                    table = entry["table"]
-                    ddl = entry.get("ddl")
-                    if ddl:
-                        existing = con.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-                        ).fetchone()
-                        if not existing:
-                            con.execute(ddl)
-                    cols_info = {r[1] for r in con.execute(f"PRAGMA table_info({q(table)})").fetchall()}
-                    if not cols_info:
-                        continue
-                    for row in entry.get("rows", []):
-                        cols = [c for c in row.keys() if c in cols_info]
-                        if not cols:
-                            continue
-                        col_sql = ", ".join(q(c) for c in cols)
-                        placeholders = ", ".join("?" for _ in cols)
-                        con.execute(
-                            f"INSERT OR REPLACE INTO {q(table)} ({col_sql}) VALUES ({placeholders})",
-                            [row[c] for c in cols],
-                        )
-                        replayed += 1
-                con.commit()
-            finally:
-                con.close()
-        return replayed
+            with closing(sqlite3.connect(path, timeout=30, isolation_level=None)) as con:
+                con.execute("BEGIN IMMEDIATE")
+                if action == "install":
+                    journal.uninstall(con)  # leftovers of a staging that crashed, or of a restored copy
+                    journal.install(con, store)
+                elif action == "uninstall":
+                    journal.uninstall(con)
+                elif journal.installed(con):
+                    journal.pending(con, store)
+                    journal.stamp(con, store, False, new_id("w"))
+                con.execute("COMMIT")
 
     # ------------------------------------------------------------ golden queries
     def save_golden_query(
@@ -567,25 +538,37 @@ class Staging:
             shutil.rmtree(self.dir, ignore_errors=True)  # leftovers of a begin that crashed before its state was written
             self.dir.mkdir(parents=True)
             kpath = self.svc.knowledge.path
+            user = self._authenticated()
+            principal = user or getattr(self.svc, "principal", None)
+            golden = self.run_golden()
+            disputed = self.disputed()
+            # The journal starts before the copy: a row in both is put back unchanged, a row in neither is lost.
+            self._journal_all("install")
             _copy(self.store.path, self.dir / STORE_COPY)
             if kpath.exists():
                 _copy(kpath, self.dir / KNOWLEDGE_COPY)
-            eff_owner = owner or getattr(self.svc, "principal", None)
             state = {
                 "id": new_id("stg"),
                 "label": label,
                 "started_at": now(),
-                "knowledge": kpath.exists(),
+                "knowledge": (self.dir / KNOWLEDGE_COPY).exists(),
                 "revision": self.store.revision(),
-                "disputed": self.disputed(),
-                "owner": eff_owner,
+                "disputed": disputed,
+                "owner": owner or principal,
+                "principal": principal,
+                "authenticated": user is not None,
                 "session_id": getattr(self.svc, "session_id", None),
                 "pid": os.getpid(),
                 "exclusive": bool(exclusive),
             }
-            golden = self.run_golden()
             state["golden_failing_at_begin"] = [g["name"] for g in golden if not g["passed"]]
             self._save_state(state)
+            if not state["knowledge"] and kpath.exists():  # another session created it meanwhile
+                self._journal_all("install")
+                _copy(kpath, self.dir / KNOWLEDGE_COPY)
+                state["knowledge"] = True
+                self._save_state(state)
+            self._journal_all("stamp")  # writes that committed before the state file showed
         logger.info("Staging %s began (%s): %d golden queries, %d disputed", state["id"], label or "no label", len(golden), state["disputed"])
         out: dict[str, Any] = {
             "staging": state["id"],
@@ -593,6 +576,7 @@ class Staging:
             "owner": state["owner"] or state["session_id"],
             "pid": state["pid"],
             "exclusive": state["exclusive"],
+            "sessions": self._sessions_note(state),
             "golden_queries": len(golden),
             "disputed": state["disputed"],
             "recovery_scope": {
@@ -607,6 +591,20 @@ class Staging:
         if not golden:
             out["note"] = "No golden queries are registered; verify then only checks the disputed count. Add some with save_golden_query."
         return out
+
+    def _sessions_note(self, state: dict[str, Any]) -> str:
+        """Which writes count as this staging's own, and what cannot be told apart."""
+        if state["authenticated"]:
+            return (
+                f"Every write by the user {state['principal']!r} counts as this staging's own, from any of their "
+                "clients; writes by other users are kept on rollback."
+            )
+        if self.svc.serves_http:
+            return (
+                "Clients of this HTTP server share one token and cannot be told apart: a rollback also undoes what other "
+                "clients of this server write meanwhile. Give each user a token of their own in AUTO_ONTOLOGY_ACCESS_POLICY."
+            )
+        return "Writes of this session count as the staging's own; writes of other sessions are kept on rollback."
 
     def verify(
         self,
@@ -657,6 +655,8 @@ class Staging:
                 if v["revision"] != self.store.revision():
                     raise OntologyError("The stores changed after the last verify; verify again before committing.")
             changes = self.store.revision() - state["revision"]
+            (self.dir / STATE).unlink()  # first: from here on writes are not journaled
+            self._journal_all("uninstall")
             shutil.rmtree(self.dir, ignore_errors=True)
             self.store.log("staging", state["id"], "commit", {"label": state.get("label"), "forced": force and not (v or {}).get("passed")})
         logger.info("Staging %s committed (%d writes)", state["id"], changes)
@@ -672,42 +672,149 @@ class Staging:
         with self._process_lock():
             state = self._active()
             self._assert_can_manage(state, owner=owner, recover=recover)
-            kpath = self.svc.knowledge.path
-            live = self.store.revision()
-            changes = live - state["revision"]
-            _copy(self.dir / STORE_COPY, self.store.path)
-            if state["knowledge"]:
-                _copy(self.dir / KNOWLEDGE_COPY, kpath)
-            else:
-                _drop(kpath)
-            replayed = self._replay_external_writes()
+            try:
+                replay, changes, live = self._restore(state)
+            except Exception as exc:
+                logger.error("Staging %s could not be rolled back: %s", state["id"], short_error(exc), exc_info=True)
+                raise OntologyError(
+                    f"Rollback failed and nothing was undone ({short_error(exc)}). Every session's writes are still in "
+                    f"{self.store.path} and {self.svc.knowledge.path}, with the journal in their table {journal.JOURNAL}; "
+                    f"the snapshot of begin and the files from before this rollback are in {self.dir}. "
+                    "Roll back again, or commit with force=true to keep the changes."
+                ) from exc
+            (self.dir / STATE).unlink()
+            kept = replay.kept if replay else 0
+            conflicts = replay.conflicts if replay else []
             with self.store.tx() as con:
                 # Past every revision a cache may have seen while staged: the restored rows are new to it.
                 con.execute("UPDATE meta SET value = ? WHERE key = 'revision'", (live + 1,))
+                if replay and replay.touched[journal.ONTOLOGY] & {"catalog_column", "datasource"}:
+                    # Another session may have tagged personal data: look through the restored text again.
+                    self.store.mark_mask(con)
+                    self.store.mark_scrub(con)
                 self.store.log(
                     "staging",
                     state["id"],
                     "rollback",
-                    {"label": state.get("label"), "reason": reason, "recovered": recover, "preserved_external_writes": replayed},
+                    {"label": state.get("label"), "reason": reason, "recovered": recover,
+                     "preserved_external_writes": kept, "conflicts": len(conflicts)},
                     con,
                 )
+            if replay:
+                self._refresh_after(replay)
             self._forget_caches()
             shutil.rmtree(self.dir, ignore_errors=True)
-        logger.info("Staging %s rolled back %d writes (preserved %d external): %s", state["id"], changes, replayed, reason or "asked")
+        logger.info(
+            "Staging %s rolled back %d writes (preserved %d external rows, %d conflicts): %s",
+            state["id"], changes, kept, len(conflicts), reason or "asked",
+        )
         return {
             "staging": state["id"],
             "rolled_back": True,
             "changes_undone": changes,
-            "preserved_external_writes": replayed,
+            "preserved_external_writes": kept,
+            "conflicts": conflicts,
+            **({"conflicts_note": "Rows both sides touched, or that another session's rows need. Read them and tell the user."} if conflicts else {}),
             "recovery_scope": {
                 "restored": ["ontology.db", *(["knowledge.sqlite"] if state["knowledge"] else [])],
-                "preserved_external_writes": replayed,
+                "preserved_external_writes": kept,
                 "rebuilt": ["fts_index", "vector_index"],
                 "not_in_snapshot": ["vault_originals", "registered_databases"],
             },
             **({"reason": reason} if reason else {}),
             **({"recovered": True} if recover else {}),
         }
+
+    def _restore(self, state: dict[str, Any]) -> tuple[journal.Replay | None, int, int]:
+        """Swap in the snapshots plus the other sessions' rows.
+
+        Returns the replay (None when no other session wrote), how many writes were undone, and the
+        store's revision just before the swap.
+
+        Both live files stay locked from reading the journal to the swap, so no write slips between. The new
+        files are built aside first: any failure leaves the live stores and the journal as they were.
+        """
+        copies = {journal.ONTOLOGY: self.dir / STORE_COPY, journal.KNOWLEDGE: self.dir / KNOWLEDGE_COPY}
+        before = self.dir / PRE_ROLLBACK
+        shutil.rmtree(before, ignore_errors=True)
+        before.mkdir()
+        live: dict[str, sqlite3.Connection] = {}
+        new: dict[str, sqlite3.Connection] = {}
+        try:
+            for store, path in self._paths().items():
+                if not path.exists():
+                    continue
+                con = live[store] = sqlite3.connect(path, timeout=30, isolation_level=None)
+                con.execute("PRAGMA locking_mode = EXCLUSIVE").fetchall()
+                con.execute("BEGIN EXCLUSIVE")
+                con.execute("COMMIT")  # the lock stays with the connection
+                if not journal.installed(con):
+                    if store == journal.ONTOLOGY or state["knowledge"]:
+                        # An earlier rollback swapped this file and stopped before the other one.
+                        logger.warning("Staging %s: %s was already restored", state["id"], path.name)
+                        con.close()
+                        del live[store]
+                        continue
+                    journal.install(con, store, new_file=True)
+                journal.pending(con, store)
+                journal.stamp(con, store, False, new_id("w"))
+            foreign = changes = 0
+            revision = None
+            if journal.ONTOLOGY in live:
+                revision = live[journal.ONTOLOGY].execute("SELECT value FROM meta WHERE key = 'revision'").fetchone()[0]
+            for store, con in live.items():
+                f, own = journal.counts(con)
+                foreign, changes = foreign + f, changes + own
+                new[store] = sqlite3.connect(self.dir / f"new_{store}.sqlite")
+                if copies[store].exists():
+                    with closing(sqlite3.connect(copies[store])) as copy:
+                        copy.backup(new[store])
+                journal.uninstall(new[store])
+                new[store].commit()
+                with closing(sqlite3.connect(before / self._paths()[store].name)) as dst:
+                    con.backup(dst)
+            others = any(
+                con.execute(f"SELECT 1 FROM {journal.JOURNAL} WHERE own = 0 LIMIT 1").fetchone() for con in live.values()
+            )
+            replay = None
+            if others:
+                logger.info("Staging %s: replaying %d rows of other sessions onto the snapshot", state["id"], foreign)
+                replay = journal.Replay({s: (live[s], new[s]) for s in live})
+                replay.run()
+            swapped: list[str] = []
+            try:
+                for store in live:
+                    swapped.append(store)
+                    self._swap(new[store], live[store])
+            except BaseException:
+                for store in swapped:
+                    with closing(sqlite3.connect(before / self._paths()[store].name)) as src:
+                        src.backup(live[store])
+                raise
+            empty = journal.KNOWLEDGE in new and not journal.base_tables(new[journal.KNOWLEDGE], journal.KNOWLEDGE)
+        finally:
+            for con in (*new.values(), *live.values()):
+                con.close()
+        if empty and not state["knowledge"]:
+            _drop(self.svc.knowledge.path)
+        return replay, changes, int(revision) if revision is not None else self.store.revision()
+
+    @staticmethod
+    def _swap(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
+        src.backup(dst)
+
+    def _refresh_after(self, replay: journal.Replay) -> None:
+        """Bring the knowledge catalog (row counts, samples) in line with the rows that were kept."""
+        k = self.svc.knowledge
+        k.index._ready = None
+        touched = replay.touched.get(journal.KNOWLEDGE) or set()
+        if not touched or not k.path.exists():
+            return
+        ds = k.ds(create=False)
+        if ds is not None:
+            k._refresh(ds, tuple(sorted(touched)))
+            if k._find_term(ds, "Source") is None:  # the stager had created the store's built-in Terms
+                k._ensure_source_term(ds)
 
     def recover(self, reason: str | None = None, *, force: bool = False) -> dict[str, Any]:
         """Recover a staging session left behind by an abnormal termination (dead PID)."""
@@ -741,10 +848,12 @@ class Staging:
         if state is None:
             return {"open": False, "golden_queries": golden}
         alive = _pid_alive(state.get("pid"))
-        journal = self.dir / EXTERNAL_WRITES
         ext_count = 0
-        if journal.exists():
-            ext_count = sum(1 for ln in journal.read_text(encoding="utf-8").splitlines() if ln.strip())
+        for path in self._paths().values():
+            if path.exists():
+                with closing(sqlite3.connect(path, timeout=30)) as con:
+                    if journal.installed(con):
+                        ext_count += journal.counts(con)[0]
         return {
             "open": True,
             "staging": state["id"],

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .errors import OntologyError
+from . import journal
 from .staging import _copy, _drop
 from .store import now
 
@@ -63,6 +64,17 @@ def _copy_tree(src: Path, dst: Path) -> list[Path]:
     return copied
 
 
+def _forget_staging(path: Path) -> None:
+    """A backup taken while a staging is open must not go on journaling after a restore."""
+    con = sqlite3.connect(path, timeout=30)
+    try:
+        if journal.installed(con):
+            journal.uninstall(con)
+        con.commit()
+    finally:
+        con.close()
+
+
 def create_backup(svc: "OntologyService", dest: str | Path, *, label: str | None = None) -> dict[str, Any]:
     """Create a consistent, checksummed backup of both SQLite stores and vault originals."""
     dest_path = Path(dest).expanduser().resolve()
@@ -74,6 +86,7 @@ def create_backup(svc: "OntologyService", dest: str | Path, *, label: str | None
         with svc.staging._process_lock():
             ont_dst = tmp_dir / "ontology.db"
             _copy(svc.store.path, ont_dst)
+            _forget_staging(ont_dst)
             files["ontology.db"] = {"sha256": _sha256(ont_dst), "bytes": ont_dst.stat().st_size}
 
             kpath = svc.knowledge.path
@@ -81,6 +94,7 @@ def create_backup(svc: "OntologyService", dest: str | Path, *, label: str | None
             if has_knowledge:
                 k_dst = tmp_dir / "knowledge.sqlite"
                 _copy(kpath, k_dst)
+                _forget_staging(k_dst)
                 files["knowledge.sqlite"] = {"sha256": _sha256(k_dst), "bytes": k_dst.stat().st_size}
                 included.append("knowledge.sqlite")
 
@@ -181,6 +195,8 @@ def restore_backup(
     fail_hook: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Restore SQLite stores and vault originals from backup, rebuilding indexes and rolling back on failure."""
+    if svc.staging.open():
+        raise OntologyError("A staging is open; commit it or roll it back before restoring a backup. Nothing was changed.")
     check = verify_backup(backup_dir)
     if not check["valid"]:
         raise OntologyError("Backup verification failed; nothing was changed: " + "; ".join(check["problems"]))

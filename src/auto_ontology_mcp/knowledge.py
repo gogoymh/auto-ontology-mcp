@@ -42,7 +42,7 @@ from .naming import (
     term_key,
     to_label,
 )
-from .store import new_id, now
+from .store import connect, gated, new_id, now
 from .textindex import INDEX_TABLES, TextIndex
 
 logger = logging.getLogger(__name__)
@@ -767,12 +767,13 @@ class Knowledge:
     @contextmanager
     def _write(self, foreign_keys: bool = True) -> Iterator[sqlite3.Connection]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(self.path, timeout=30)
+        con = connect(self.path, self.store.gate)
         con.row_factory = sqlite3.Row
         if foreign_keys:
             con.execute("PRAGMA foreign_keys = ON")
         try:
             yield con
+            gated(con, self.store.gate, KNOWLEDGE_DS)
             con.commit()
         except BaseException:
             con.rollback()
@@ -1845,23 +1846,6 @@ class Knowledge:
                         result["unchanged"].remove(rid)
                         result["updated"].append(rid)
         self._refresh(ds, tuple(touched))
-        if self.svc.staging._state() is not None:
-            written_ids = list(result["inserted"]) + list(result["updated"])
-            if written_ids:
-                with self._write(foreign_keys=False) as con:
-                    ddl_row = con.execute(
-                        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-                    ).fetchone()
-                    ddl = ddl_row[0] if ddl_row else None
-                    marks = ",".join("?" for _ in written_ids)
-                    committed_rows = [
-                        dict(r) for r in con.execute(f"SELECT * FROM {q(table)} WHERE id IN ({marks})", written_ids)
-                    ]
-                    if batch_source is not None:
-                        srow = con.execute(f"SELECT * FROM {SOURCES_TABLE} WHERE id = ?", (batch_source,)).fetchone()
-                        if srow is not None:
-                            self.svc.staging.record_external_knowledge_rows(SOURCES_TABLE, [dict(srow)])
-                self.svc.staging.record_external_knowledge_rows(table, committed_rows, ddl=ddl)
         log_counts = {k: len(v) for k, v in result.items()}
         if flagged:
             log_counts["flagged"] = len(flagged)
