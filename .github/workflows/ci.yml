@@ -71,6 +71,8 @@ jobs:
         run: uv run python benchmarks/sql_pitfalls.py --set blind2 --min-recall 0.7 --max-false-positives 0 --max-mean-ms 50
       - name: Check silent-wrong SQL detection on the blind3 set
         run: uv run python benchmarks/sql_pitfalls.py --set blind3 --min-recall 0.8 --max-false-positives 0 --max-mean-ms 50
+      - name: Check silent-wrong SQL detection on the blind4 set
+        run: uv run python benchmarks/sql_pitfalls.py --set blind4 --min-recall 0.7 --max-false-positives 0 --max-mean-ms 50
       - name: Run governance, isolation, and E2E evaluation regression suite
         run: >-
           uv run pytest -q

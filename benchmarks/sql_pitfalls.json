@@ -1,6 +1,6 @@
 {
  "version": "1",
- "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them; 'blind2' holds pairs on the subscription-service database whose mistake kinds appear in no other set, also committed before any check for them. 'blind3' holds 29 pairs and 20 clean queries on a clinic database nobody had tuned a check for (AOM-257), committed before any check for them.",
+ "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them; 'blind2' holds pairs on the subscription-service database whose mistake kinds appear in no other set, also committed before any check for them. 'blind3' holds 29 pairs and 20 clean queries on a clinic database nobody had tuned a check for (AOM-257), committed before any check for them. 'blind4' holds 22 pairs and 21 clean queries on a school database, a third of the questions in Korean, written without reading the checks or the other sets (AOM-257), committed before any check for them.",
  "sets": {
   "dev": {
    "database": "demo",
@@ -1533,6 +1533,272 @@
      "id": "doctors_with_the_most_visits",
      "question": "Doctors with the most visits",
      "sql": "SELECT d.doctor_id, d.full_name, COUNT(*) n FROM visits v JOIN doctors d ON d.doctor_id=v.doctor_id GROUP BY d.doctor_id, d.full_name ORDER BY n DESC LIMIT 3"
+    }
+   ]
+  },
+  "blind4": {
+   "database": "school",
+   "pairs": [
+    {
+     "id": "sch_mix_fee",
+     "kind": "currency_mix",
+     "question": "What is the total amount received from payments, reported separately for each currency?",
+     "wrong": "SELECT SUM(amount) FROM payments WHERE kind = 'payment'",
+     "right": "SELECT currency, SUM(amount) FROM payments WHERE kind = 'payment' GROUP BY currency"
+    },
+    {
+     "id": "sch_refund",
+     "kind": "refund_as_positive",
+     "question": "환불을 차감한 순 결제 금액은 얼마인가?",
+     "wrong": "SELECT SUM(amount) FROM payments",
+     "right": "SELECT SUM(CASE WHEN kind = 'refund' THEN -amount ELSE amount END) FROM payments"
+    },
+    {
+     "id": "sch_int_share",
+     "kind": "integer_share",
+     "question": "What fraction of enrollments are completed?",
+     "wrong": "SELECT SUM(status = 'completed') / COUNT(*) FROM enrollments",
+     "right": "SELECT 1.0 * SUM(status = 'completed') / COUNT(*) FROM enrollments"
+    },
+    {
+     "id": "sch_both_courses",
+     "kind": "both_via_in",
+     "question": "Algorithms와 Databases를 모두 수강한 학생은 누구인가?",
+     "wrong": "SELECT DISTINCT e.student_id FROM enrollments e JOIN courses c ON c.course_id = e.course_id WHERE c.course_name IN ('Algorithms', 'Databases')",
+     "right": "SELECT e.student_id FROM enrollments e JOIN courses c ON c.course_id = e.course_id WHERE c.course_name IN ('Algorithms', 'Databases') GROUP BY e.student_id HAVING COUNT(DISTINCT c.course_name) = 2"
+    },
+    {
+     "id": "sch_never_ethics",
+     "kind": "inequality_as_never",
+     "question": "Which students never took Ethics?",
+     "wrong": "SELECT DISTINCT s.student_id FROM students s JOIN enrollments e ON e.student_id = s.student_id JOIN courses c ON c.course_id = e.course_id WHERE c.course_name <> 'Ethics'",
+     "right": "SELECT s.student_id FROM students s WHERE NOT EXISTS (SELECT 1 FROM enrollments e JOIN courses c ON c.course_id = e.course_id WHERE e.student_id = s.student_id AND c.course_name = 'Ethics')"
+    },
+    {
+     "id": "sch_seat_term",
+     "kind": "snapshot_across_terms",
+     "question": "2024-1 학기에 각 과목의 좌석 수는 얼마인가?",
+     "wrong": "SELECT course_id, SUM(seats) FROM sections GROUP BY course_id",
+     "right": "SELECT course_id, seats FROM sections WHERE term = '2024-1'"
+    },
+    {
+     "id": "sch_month_trend",
+     "kind": "month_bucket",
+     "question": "How have total attendance hours changed from month to month across years?",
+     "wrong": "SELECT strftime('%m', met_on) AS month, SUM(hours) AS hours FROM attendance GROUP BY strftime('%m', met_on)",
+     "right": "SELECT strftime('%Y-%m', met_on) AS year_month, SUM(hours) AS hours FROM attendance GROUP BY strftime('%Y-%m', met_on)"
+    },
+    {
+     "id": "sch_new_2024",
+     "kind": "returning_counted_new",
+     "question": "2024년에 처음으로 등록한 학생은 누구인가?",
+     "wrong": "SELECT DISTINCT student_id FROM enrollments WHERE enrolled_on >= '2024-01-01'",
+     "right": "SELECT student_id FROM enrollments GROUP BY student_id HAVING MIN(enrolled_on) >= '2024-01-01'"
+    },
+    {
+     "id": "sch_employed",
+     "kind": "employed_without_null",
+     "question": "재직 중인 교사는 누구인가?",
+     "wrong": "SELECT teacher_id, full_name FROM teachers",
+     "right": "SELECT teacher_id, full_name FROM teachers WHERE left_on IS NULL"
+    },
+    {
+     "id": "sch_paid_march",
+     "kind": "enrolled_date_for_cash",
+     "question": "2024년 3월에 입금된 KRW 결제액의 합계는 얼마인가?",
+     "wrong": "SELECT SUM(p.amount) FROM payments p JOIN enrollments e ON e.enrollment_id = p.enrollment_id WHERE p.kind = 'payment' AND p.currency = 'KRW' AND e.enrolled_on >= '2024-03-01' AND e.enrolled_on < '2024-04-01'",
+     "right": "SELECT SUM(amount) FROM payments WHERE kind = 'payment' AND currency = 'KRW' AND paid_on >= '2024-03-01' AND paid_on < '2024-04-01'"
+    },
+    {
+     "id": "sch_for_credit",
+     "kind": "omit_for_credit",
+     "question": "학점으로 인정된 완료 등록의 수업료 합계는 얼마인가?",
+     "wrong": "SELECT SUM(tuition) FROM enrollments WHERE status = 'completed'",
+     "right": "SELECT SUM(tuition) FROM enrollments WHERE status = 'completed' AND is_for_credit = 1"
+    },
+    {
+     "id": "sch_qty_charged",
+     "kind": "scale_line_total",
+     "question": "What is the total amount charged for supplies?",
+     "wrong": "SELECT SUM(qty * charged) FROM supplies",
+     "right": "SELECT SUM(charged) FROM supplies"
+    },
+    {
+     "id": "sch_unit_price",
+     "kind": "ignore_stored_charge",
+     "question": "할인 반영 후 공급품 청구액의 합계는 얼마인가?",
+     "wrong": "SELECT SUM(qty * unit_price) FROM supplies",
+     "right": "SELECT SUM(charged) FROM supplies"
+    },
+    {
+     "id": "sch_age18",
+     "kind": "age_from_year",
+     "question": "Which students are aged 18 or older on 2024-09-01?",
+     "wrong": "SELECT student_id, full_name FROM students WHERE 2024 - CAST(substr(birth_date, 1, 4) AS INTEGER) >= 18",
+     "right": "SELECT student_id, full_name FROM students WHERE birth_date <= '2006-09-01'"
+    },
+    {
+     "id": "sch_growth",
+     "kind": "growth_on_new_base",
+     "question": "중도 포기를 제외하고 2023년 대비 2024년 수업료 합계의 증가율은 얼마인가?",
+     "wrong": "SELECT (t2024 - t2023) * 1.0 / t2024 FROM (SELECT SUM(CASE WHEN term LIKE '2024%' THEN tuition ELSE 0 END) AS t2024, SUM(CASE WHEN term LIKE '2023%' THEN tuition ELSE 0 END) AS t2023 FROM enrollments WHERE status <> 'dropped') AS totals",
+     "right": "SELECT (t2024 - t2023) * 1.0 / t2023 FROM (SELECT SUM(CASE WHEN term LIKE '2024%' THEN tuition ELSE 0 END) AS t2024, SUM(CASE WHEN term LIKE '2023%' THEN tuition ELSE 0 END) AS t2023 FROM enrollments WHERE status <> 'dropped') AS totals"
+    },
+    {
+     "id": "sch_headcount",
+     "kind": "enrollment_count_as_students",
+     "question": "학과별 학생 수는 얼마인가?",
+     "wrong": "SELECT c.dept_id, COUNT(e.student_id) AS student_count FROM enrollments e JOIN courses c ON c.course_id = e.course_id GROUP BY c.dept_id",
+     "right": "SELECT c.dept_id, COUNT(DISTINCT e.student_id) AS student_count FROM enrollments e JOIN courses c ON c.course_id = e.course_id GROUP BY c.dept_id"
+    },
+    {
+     "id": "sch_dept_top",
+     "kind": "global_limit_top",
+     "question": "학과별 상위 3명을 완료 성적 합계가 높은 순으로 구하라.",
+     "wrong": "SELECT dept_id, student_id, total_points FROM (SELECT c.dept_id AS dept_id, e.student_id AS student_id, SUM(e.grade_points) AS total_points FROM enrollments e JOIN courses c ON c.course_id = e.course_id WHERE e.status = 'completed' GROUP BY c.dept_id, e.student_id) AS scored ORDER BY total_points DESC, student_id LIMIT 3",
+     "right": "SELECT dept_id, student_id, total_points FROM (SELECT dept_id, student_id, total_points, ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY total_points DESC, student_id) AS rn FROM (SELECT c.dept_id AS dept_id, e.student_id AS student_id, SUM(e.grade_points) AS total_points FROM enrollments e JOIN courses c ON c.course_id = e.course_id WHERE e.status = 'completed' GROUP BY c.dept_id, e.student_id) AS scored) AS ranked WHERE rn <= 3"
+    },
+    {
+     "id": "sch_drop_fee",
+     "kind": "dropped_left_in",
+     "question": "중도 포기한 등록을 제외한 수업료 합계는 얼마인가?",
+     "wrong": "SELECT SUM(tuition) FROM enrollments",
+     "right": "SELECT SUM(tuition) FROM enrollments WHERE status <> 'dropped'"
+    },
+    {
+     "id": "sch_last_day",
+     "kind": "closed_date_range",
+     "question": "How many attendance hours were recorded in March 2024, including classes held later on the last day?",
+     "wrong": "SELECT SUM(hours) FROM attendance WHERE met_on BETWEEN '2024-03-01' AND '2024-03-31'",
+     "right": "SELECT SUM(hours) FROM attendance WHERE met_on >= '2024-03-01' AND met_on < '2024-04-01'"
+    },
+    {
+     "id": "sch_same_name",
+     "kind": "group_by_shared_name",
+     "question": "동명이인을 구분하여 교사별 담당 분반 수를 구하라.",
+     "wrong": "SELECT t.full_name, COUNT(*) AS section_count FROM sections s JOIN teachers t ON t.teacher_id = s.teacher_id GROUP BY t.full_name",
+     "right": "SELECT t.teacher_id, t.full_name, COUNT(*) AS section_count FROM sections s JOIN teachers t ON t.teacher_id = s.teacher_id GROUP BY t.teacher_id"
+    },
+    {
+     "id": "sch_empty_dept",
+     "kind": "inner_join_omits_empty",
+     "question": "How many teachers does each department have, including departments with none?",
+     "wrong": "SELECT d.dept_id, d.dept_name, COUNT(t.teacher_id) AS teacher_count FROM departments d JOIN teachers t ON t.dept_id = d.dept_id GROUP BY d.dept_id, d.dept_name",
+     "right": "SELECT d.dept_id, d.dept_name, COUNT(t.teacher_id) AS teacher_count FROM departments d LEFT JOIN teachers t ON t.dept_id = d.dept_id GROUP BY d.dept_id, d.dept_name"
+    },
+    {
+     "id": "sch_pay_fanout",
+     "kind": "one_to_many_sum",
+     "question": "결제가 있는 등록의 수업료를 등록 한 건당 한 번만 합산하면 얼마인가?",
+     "wrong": "SELECT SUM(e.tuition) FROM enrollments e JOIN payments p ON p.enrollment_id = e.enrollment_id",
+     "right": "SELECT SUM(e.tuition) FROM enrollments e WHERE EXISTS (SELECT 1 FROM payments p WHERE p.enrollment_id = e.enrollment_id)"
+    }
+   ],
+   "clean": [
+    {
+     "id": "sch_clean_currency",
+     "question": "결제만 모아 통화별 금액 합계를 구하라.",
+     "sql": "SELECT currency, SUM(amount) AS total_amount FROM payments WHERE kind = 'payment' GROUP BY currency"
+    },
+    {
+     "id": "sch_clean_net",
+     "question": "What is the net amount collected when refunds are subtracted?",
+     "sql": "SELECT SUM(CASE WHEN kind = 'refund' THEN -amount ELSE amount END) AS net_amount FROM payments"
+    },
+    {
+     "id": "sch_clean_share",
+     "question": "What share of enrollments are completed? Return a real fraction.",
+     "sql": "SELECT 1.0 * SUM(status = 'completed') / COUNT(*) AS completed_share FROM enrollments"
+    },
+    {
+     "id": "sch_clean_both",
+     "question": "Algorithms와 Databases를 둘 다 수강한 학생 번호를 구하라.",
+     "sql": "SELECT e.student_id FROM enrollments e JOIN courses c ON c.course_id = e.course_id WHERE c.course_name IN ('Algorithms', 'Databases') GROUP BY e.student_id HAVING COUNT(DISTINCT c.course_name) = 2"
+    },
+    {
+     "id": "sch_clean_never",
+     "question": "Which students have no Ethics enrollment at all?",
+     "sql": "SELECT s.student_id, s.full_name FROM students s WHERE NOT EXISTS (SELECT 1 FROM enrollments e JOIN courses c ON c.course_id = e.course_id WHERE e.student_id = s.student_id AND c.course_name = 'Ethics')"
+    },
+    {
+     "id": "sch_clean_seats",
+     "question": "2024-1 학기만 사용하여 과목별 평균 좌석 수를 구하라.",
+     "sql": "SELECT course_id, AVG(seats) AS avg_seats FROM sections WHERE term = '2024-1' GROUP BY course_id"
+    },
+    {
+     "id": "sch_clean_ym",
+     "question": "출석 시간을 연-월별로 합산하라.",
+     "sql": "SELECT strftime('%Y-%m', met_on) AS year_month, SUM(hours) AS total_hours FROM attendance GROUP BY strftime('%Y-%m', met_on)"
+    },
+    {
+     "id": "sch_clean_first",
+     "question": "학생마다 처음 등록한 날짜를 구하라.",
+     "sql": "SELECT student_id, MIN(enrolled_on) AS first_enrolled_on FROM enrollments GROUP BY student_id"
+    },
+    {
+     "id": "sch_clean_active",
+     "question": "재직 중인 교사의 번호와 이름을 구하라.",
+     "sql": "SELECT teacher_id, full_name, dept_id FROM teachers WHERE left_on IS NULL"
+    },
+    {
+     "id": "sch_clean_paid",
+     "question": "How much KRW was paid in March 2024?",
+     "sql": "SELECT SUM(amount) AS krw_paid FROM payments WHERE kind = 'payment' AND currency = 'KRW' AND paid_on >= '2024-03-01' AND paid_on < '2024-04-01'"
+    },
+    {
+     "id": "sch_clean_credit",
+     "question": "학점 인정 등록의 수업료만 합산하라.",
+     "sql": "SELECT SUM(tuition) AS credit_tuition FROM enrollments WHERE is_for_credit = 1"
+    },
+    {
+     "id": "sch_clean_charged",
+     "question": "What is the sum of the stored supply line totals?",
+     "sql": "SELECT SUM(charged) AS supply_total FROM supplies"
+    },
+    {
+     "id": "sch_clean_age",
+     "question": "2024-09-01 기준 만 18세 이상인 학생은 누구인가?",
+     "sql": "SELECT student_id, full_name, birth_date FROM students WHERE birth_date <= '2006-09-01'"
+    },
+    {
+     "id": "sch_clean_growth",
+     "question": "포기 등록을 빼고 2023년 수업료를 기준으로 2024년 증가율을 구하라.",
+     "sql": "SELECT (t2024 - t2023) * 1.0 / t2023 AS growth FROM (SELECT SUM(CASE WHEN term LIKE '2024%' THEN tuition ELSE 0 END) AS t2024, SUM(CASE WHEN term LIKE '2023%' THEN tuition ELSE 0 END) AS t2023 FROM enrollments WHERE status <> 'dropped') AS totals"
+    },
+    {
+     "id": "sch_clean_distinct",
+     "question": "등록 건수가 아니라 서로 다른 학생 수를 구하라.",
+     "sql": "SELECT COUNT(DISTINCT student_id) AS student_count FROM enrollments"
+    },
+    {
+     "id": "sch_clean_rank",
+     "question": "학과별로 완료 성적 합계가 가장 높은 학생 3명을 구하라.",
+     "sql": "SELECT dept_id, student_id, total_points FROM (SELECT dept_id, student_id, total_points, ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY total_points DESC, student_id) AS rn FROM (SELECT c.dept_id AS dept_id, e.student_id AS student_id, SUM(e.grade_points) AS total_points FROM enrollments e JOIN courses c ON c.course_id = e.course_id WHERE e.status = 'completed' GROUP BY c.dept_id, e.student_id) AS scored) AS ranked WHERE rn <= 3"
+    },
+    {
+     "id": "sch_clean_status",
+     "question": "Sum tuition for enrollments that are not dropped.",
+     "sql": "SELECT SUM(tuition) AS active_tuition FROM enrollments WHERE status <> 'dropped'"
+    },
+    {
+     "id": "sch_clean_dates",
+     "question": "Sum March 2024 attendance hours by the calendar date of each meeting.",
+     "sql": "SELECT SUM(hours) AS march_hours FROM attendance WHERE date(met_on) BETWEEN '2024-03-01' AND '2024-03-31'"
+    },
+    {
+     "id": "sch_clean_teacher",
+     "question": "How many sections does each teacher id have?",
+     "sql": "SELECT teacher_id, COUNT(*) AS section_count FROM sections GROUP BY teacher_id"
+    },
+    {
+     "id": "sch_clean_left",
+     "question": "교사가 한 명도 없는 학과를 포함해 학과별 교사 수를 구하라.",
+     "sql": "SELECT d.dept_id, d.dept_name, COUNT(t.teacher_id) AS teacher_count FROM departments d LEFT JOIN teachers t ON t.dept_id = d.dept_id GROUP BY d.dept_id, d.dept_name"
+    },
+    {
+     "id": "sch_clean_once",
+     "question": "Sum each course list fee once, and only when that course has an enrollment.",
+     "sql": "SELECT SUM(c.list_fee) AS list_fee_total FROM courses c WHERE EXISTS (SELECT 1 FROM enrollments e WHERE e.course_id = c.course_id)"
     }
    ]
   }
