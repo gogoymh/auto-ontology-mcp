@@ -10,7 +10,8 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
-from .errors import OntologyError
+from . import vault
+from .errors import KnowledgeError, OntologyError
 from .impact import ingest_document_revision
 from .knowledge import MAX_RECORDS, RETIRED_STATUSES
 
@@ -122,11 +123,29 @@ def _record_chunks(rows: list[Any]) -> list[list[Any]]:
     return [ordered[i:i + MAX_RECORDS] for i in range(0, len(ordered), MAX_RECORDS)]
 
 
+def _link_note(svc: "OntologyService", source: dict[str, Any] | None) -> tuple[dict[str, Any] | None, list[str]]:
+    """The source with its vault note (``source.original``, contract 1.6) only when this server's vault has it.
+
+    The extractor may have read another vault, or the note has moved since: its facts are still worth keeping."""
+    if not source or not source.get("original"):
+        return source, []
+    try:
+        vault.link_existing(svc.knowledge.vault_root, str(source["original"]))
+    except KnowledgeError as exc:
+        warning = (
+            f"The note was saved without its vault link: {exc} Set AUTO_ONTOLOGY_VAULT to the folder given as "
+            "--vault-root and ingest it again, or index_vault will index the note a second time."
+        )
+        logger.warning("trilogy: %s", warning)
+        return {k: v for k, v in source.items() if k != "original"}, [warning]
+    return source, []
+
+
 def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) -> dict[str, Any]:
     """Ingest an ``ontology-anything -f auto_ontology_mcp`` JSON payload with deduplication and rule audit."""
     k = svc.knowledge
     k.ds()
-    source = payload.get("source")
+    source, warnings = _link_note(svc, payload.get("source"))
     passages = payload.get("passages") or []
 
     source_id: int | None = None
@@ -218,6 +237,7 @@ def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) ->
         "held_facts_count": len(held),
         "held_facts": held,
         "stale_facts": stale_facts,
+        **({"warnings": warnings} if warnings else {}),
         "rule_audit": {
             "enforced_rules": rule_audit["enforced_rules"],
             "stored_only_rules": rule_audit["stored_only_rules"],

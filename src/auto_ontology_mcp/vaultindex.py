@@ -44,7 +44,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-NOTE_KIND = "vault_note"
+NOTE_KIND = vault.INDEXED_NOTE_KIND
 NOTE_EXTENSIONS = (".md", ".markdown")
 LINK_RELATION = "links_to"
 NOTE_LOCATOR = "whole note"  # term_source.locator of the Term a note became

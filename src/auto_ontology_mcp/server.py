@@ -938,7 +938,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
     def ingest_ontology_anything(
         payload: Annotated[str, Field(description="JSON printed by 'ontology-anything -f auto_ontology_mcp': source, entities, records, concepts, passages, glossary, held.")],
     ) -> dict[str, Any]:
-        """Import Ontology Anything's extraction into the knowledge store: defines entities, upserts records, saves concepts and replaces the source's passages. Re-sending the same document is deduplicated; a revised one records a change event (then call revalidate_impacted with its source_id). Keys match the current record, not superseded or retracted ones; an older value is never written back over it but listed in stale_facts (apply a real change with edit_records supersede). Returns what was stored, held facts and the rule audit."""
+        """Import Ontology Anything's extraction into the knowledge store: defines entities, upserts records, saves concepts and replaces the source's passages. Re-sending the same document is deduplicated; a revised one records a change event (then call revalidate_impacted with its source_id). Keys match the current record, not superseded or retracted ones; an older value is never written back over it but listed in stale_facts (apply a real change with edit_records supersede). Returns what was stored, held facts, the rule audit, and warnings when a vault note could not be linked."""
         return trilogy.ingest_ontology_anything(svc, trilogy.parse_payload(payload, "ontology_anything"))
 
     @tool(WRITE_DB, title="Apply Meta Ontology Lean mappings")
