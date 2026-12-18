@@ -119,6 +119,47 @@ auto-ontology-mcp impact --source-id 3 --table orders --revalidate  # re-run onl
 auto-ontology-mcp impact --term "Net Revenue" --datasource sales
 ```
 
+## Sync Conflict After the Branches Have Converged
+
+Fetch `origin/main` and compare it with the mission branch before resolving a sync conflict:
+
+```sh
+git fetch origin main
+git merge-base HEAD origin/main
+git log --left-right --oneline HEAD...origin/main -- MEMORY.md scripts/check_ship_guard_workflow.py scripts/ship_guard.sh tests/test_ship_guard.py
+git log --oneline HEAD..origin/main
+git merge origin/main
+```
+
+In workflow run #351 (AOM-265), the mission and `origin/main` both started at
+`4be7f52df09e71e61bd7870bba882ff81f0fede4`, their common ancestor. The file logs
+were empty on both sides and there were no main-only missions. Git reported
+`Already up to date.` and produced no merge commit.
+
+The run log identifies `ship/preconquer-gogoymh/797772d` as the stale ref it
+tried to rebase. The commit in that name, `797772d`, is an ancestor of
+`4be7f52`. Compared with that commit, main contains missions 177 through 184.
+The stale remote ref was gone by the time of the investigation, so its exact tip
+could not be verified.
+
+| Conflict file | Original AOM-244 commit (`33511c3`) | Changes already in main |
+| --- | --- | --- |
+| `MEMORY.md` | Recorded the ship guard workflow rule. | `9d50df4` added the citation rule, `2734c1d` required one sync PR, and `3f672c8` added the blind evaluation rule. The original first rule survived. |
+| `scripts/check_ship_guard_workflow.py` | Checked the registered ship guard and the PR sync step. | `2734c1d` updated its description and output for the single sync PR. |
+| `scripts/ship_guard.sh` | Skipped shipping when the work branch changed no files. | `2734c1d` kept the no-change path and pending-marker cleanup, and stopped invoking the ship tool when a change was waiting. |
+| `tests/test_ship_guard.py` | Covered the empty ship PR loop. | `2734c1d` covered the single PR path, repeat runs, branch divergence and fetch failure. |
+
+Replaying the AOM-244 patch produces the same four conflicts as run #351:
+
+```sh
+git merge-tree --write-tree --merge-base=33511c3^ 4be7f52 33511c3
+```
+
+With both refs at the same commit, the ship guard leaves existing remote refs
+alone and clears any pending sync marker. The regression test
+`test_converged_branches_ignore_conflicting_stale_ship_branch` checks that
+behavior with a stale ship branch that edits the same rule as main.
+
 ## Ontology Trilogy
 
 ```bash
