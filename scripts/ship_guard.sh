@@ -26,7 +26,7 @@ fi
 if [ -z "$LOCAL" ] || [ "$LOCAL" = "$REMOTE" ] || holds "$MAIN" "$LOCAL"; then
   echo "[ship-guard] no local commit of $BR to push; step 3 syncs origin/$BR through one pull request"
 elif [ -z "$REMOTE" ] || holds "$LOCAL" "$REMOTE"; then
-  git push -q origin "$LOCAL:refs/heads/$BR" || exit 1
+  git push -q origin "${LOCAL}:refs/heads/$BR" || exit 1
   echo "[ship-guard] pushed $BR at $(git rev-parse --short "$LOCAL"); step 3 syncs it through one pull request"
 elif holds "$REMOTE" "$LOCAL"; then
   echo "[ship-guard] local $BR is behind origin/$BR; step 3 syncs origin/$BR through one pull request"
