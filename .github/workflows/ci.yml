@@ -46,6 +46,11 @@ jobs:
           fetch-tags: true
       - uses: astral-sh/setup-uv@v10.4.0
       - run: uv sync --extra postgres --extra duckdb
+      - name: Install zsh for ship guard tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zsh
+          zsh --version
       - run: uv run pytest -q
         env:
           AO_TEST_PG_URL: postgresql+psycopg://postgres:pw@127.0.0.1:5432/postgres
