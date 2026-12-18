@@ -22,7 +22,7 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 OA_KEYS = ("source", "entities", "records", "concepts", "passages", "glossary", "held")
-LEAN_KEYS = ("term_relations", "relationships", "joins")
+LEAN_KEYS = ("term_relations", "relationships", "joins", "skipped", "fact_conflicts")
 # derived_from.counts of a Meta Ontology Lean export (MOL-114) -> the lists of the export that hold that many items
 LEAN_COUNTED = {"save_concept": ("save_concept", "term_relations"),
                 "set_relationship": ("set_relationship", "relationships"),
@@ -71,6 +71,8 @@ def parse_payload(text: str | dict[str, Any], kind: str) -> dict[str, Any]:
                 raise OntologyError(f"term_relations[{i}] is missing name (the source Term).")
         _need(data.get("relationships"), "relationships", ("source", "target"), "Each needs source and target as 'table.column'.")
         _need(data.get("joins"), "joins", ("source", "target"), "Each needs source and target as 'table.column'.")
+        _need(data.get("skipped"), "skipped", (), "Pass the export unchanged.")
+        _need(data.get("fact_conflicts"), "fact_conflicts", (), "Pass the export unchanged.")
         if data.get("derived_from") is not None and not isinstance(data["derived_from"], dict):
             raise OntologyError("derived_from must be an object, as 'meta-ontology export' writes it. Pass the export unchanged.")
     else:
@@ -295,11 +297,19 @@ def apply_meta_ontology_lean(
 ) -> dict[str, Any]:
     """Apply Meta Ontology Lean checked mappings (term relations + joins) and separate mapping vs data verification."""
     k = svc.knowledge
-    ds = svc.ds(datasource)
+    term_relations = payload.get("term_relations") or []
+    joins = payload.get("relationships") or payload.get("joins") or []
+    datasource_name = None
+    if term_relations or joins:
+        try:
+            datasource_name = svc.ds(datasource)["name"]
+        except OntologyError:
+            if joins:
+                raise
     derived, warnings = _lean_derived_from(payload)
 
     relations_applied: list[dict[str, Any]] = []
-    for rel in payload.get("term_relations") or []:
+    for rel in term_relations:
         src_term = rel.get("name") or rel.get("source_term") or rel.get("from")
         rel_type = rel["relation"]
         target = rel["target"]
@@ -321,7 +331,7 @@ def apply_meta_ontology_lean(
 
     joins_applied: list[dict[str, Any]] = []
     data_checks: list[dict[str, Any]] = []
-    for j in payload.get("relationships") or payload.get("joins") or []:
+    for j in joins:
         src_col = j["source"]
         tgt_col = j["target"]
         desc = j.get("description") or "checked mapping (meta-ontology-lean)"
@@ -357,7 +367,7 @@ def apply_meta_ontology_lean(
 
     result: dict[str, Any] = {
         "stage": "meta_ontology_lean_apply",
-        "datasource": ds["name"],
+        "datasource": datasource_name,
         "mapping_verification": {
             "layer": "lean_mapping_verified",
             "relations_applied": relations_applied,
@@ -371,6 +381,8 @@ def apply_meta_ontology_lean(
     skipped = [s for s in payload.get("skipped") or [] if isinstance(s, dict)]
     if skipped:
         result["joins_skipped"] = [{"source": s.get("source"), "target": s.get("target"), "reason": s.get("reason")} for s in skipped]
+    if fact_conflicts := payload.get("fact_conflicts"):
+        result["fact_conflicts"] = fact_conflicts
     if derived is not None:
         result["derived_from"] = derived
     if warnings:
