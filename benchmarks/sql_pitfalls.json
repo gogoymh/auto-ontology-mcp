@@ -2094,7 +2094,14 @@
      "question": "보유자가 Sora Hale인 허가 건수를 구하라.",
      "sql": "SELECT COUNT(*) AS permit_count FROM permits WHERE holder_name = 'Sora Hale'"
     }
-   ]
+   ],
+   "first_contact": {
+    "caught": 0,
+    "pairs": 6,
+    "false_alarms": 0,
+    "correct_queries": 15,
+    "commit": "e56841c"
+   }
   }
  }
 }
