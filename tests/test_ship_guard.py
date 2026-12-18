@@ -115,6 +115,35 @@ def _heads(repo: Path) -> dict[str, str]:
     return {ref.removeprefix("refs/heads/"): sha for sha, ref in rows}
 
 
+def test_converged_branches_ignore_conflicting_stale_ship_branch(repo: Path) -> None:
+    """Run #351 attempted to replay a stale ship branch after both refs converged."""
+    stale = f"ship/{BR}/stale"
+    _git(repo, "checkout", "-qb", stale)
+    memory = repo / "MEMORY.md"
+    memory.write_text("1. Keep the first rule.\n2. Original ship guard.\n")
+    _git(repo, "add", memory.name)
+    _git(repo, "commit", "-qm", "original ship guard")
+    _git(repo, "push", "-q", "origin", stale)
+
+    _git(repo, "checkout", "-q", "main")
+    memory.write_text("1. Keep the first rule.\n2. Use one sync pull request.\n")
+    _git(repo, "add", memory.name)
+    _git(repo, "commit", "-qm", "keep one sync pull request")
+    _git(repo, "branch", BR, "main")
+    _git(repo, "push", "-q", "origin", "main", BR)
+    before = _heads(repo)
+    marker = repo / ".git" / MARKER
+    marker.write_text("pending")
+
+    proc, calls = _run(repo)
+
+    assert proc.returncode == 0, proc.stderr
+    assert calls == []
+    assert before["main"] == before[BR] != before[stale]
+    assert _heads(repo) == before
+    assert not marker.exists()
+
+
 def test_local_change_is_pushed_for_the_one_sync_pr(repo: Path) -> None:
     """A mission merged into local preconquer-gogoymh; origin's copy is behind, then deleted."""
     _git(repo, "push", "-q", "origin", f"main:{BR}")
