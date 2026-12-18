@@ -38,6 +38,7 @@ from .textindex import (
     query_words,
 )
 from .structure import (
+    TRUNCATING_DIALECTS,
     _conjuncts,
     _group_expressions,
     _in_primary_key,
@@ -2833,6 +2834,724 @@ def average_skips_empty_groups(q: Query) -> Iterator[Finding]:
             )
 
 
+# ------------------------------------------------------- measures that change meaning
+_DISCRIMINATOR = re.compile(r"^(?:currency|unit|uom|currency_code)$|_(?:currency|unit|uom)$", re.IGNORECASE)
+_LEVEL = re.compile(r"^(?:headcount|balance|seats|stock|stock_on_hand|inventory|on_hand)$", re.IGNORECASE)
+_PERIOD = re.compile(r"^(?:month|term|period|year_month|as_of_month)$", re.IGNORECASE)
+_REVERSING = re.compile(r"refund|reversal|chargeback|환불", re.IGNORECASE)
+_KIND_COL = re.compile(r"^(?:kind|entry_kind|txn_kind|record_kind)$", re.IGNORECASE)
+_BOTH_Q = re.compile(r"\bboth\b|모두")
+_NEVER_Q = re.compile(r"\bnever\b|\bwithout\b|없는|않은", re.IGNORECASE)
+_SHARE_Q = re.compile(r"\b(?:percentage|proportion|ratio|fraction|share|percent)\b|비율|비중|퍼센트", re.IGNORECASE)
+_TREND_Q = re.compile(r"\btrend\b|month to month|across years|추이|추세", re.IGNORECASE)
+_FIRST_Q = re.compile(
+    r"\bfirst\s+(?:visit|order|time|purchase|event|enrollment|registration)\b|처음|최초",
+    re.IGNORECASE,
+)
+_EVENT_DATE = re.compile(r"(?:_on|_at|_date|date|_in)$", re.IGNORECASE)
+_WANTS_LIST = re.compile(r"before\s+discount|list\s+price|\bgross\b|정가|할인\s*전", re.IGNORECASE)
+_EXCLUDE = re.compile(r"제외|빼고|뺀|말고|except|exclud|without|other\s+than", re.IGNORECASE)
+_CURRENT_Q = re.compile(r"\bcurrently\b|\bemployed\b|재직", re.IGNORECASE)
+_END_COL = re.compile(r"^(?:left_on|end_date|ended_on|ends_on|valid_to|closed_on|retired_on)$", re.IGNORECASE)
+_GROWTH_Q = re.compile(r"\bgrowth\b|증가율|증가", re.IGNORECASE)
+_QTY_COL = re.compile(r"^(?:qty|quantity|units)$", re.IGNORECASE)
+_DATE_COL = re.compile(r"(?:_on|_at|_date|date)$", re.IGNORECASE)
+_YEAR_IN = re.compile(r"(?:19|20)\d{2}")
+_KO_ENTITY = {"환자": "patient", "학생": "student", "고객": "customer", "의사": "doctor", "교사": "teacher"}
+_DROP_WORD = (
+    (re.compile(r"포기|dropped|withdrawn|중도", re.IGNORECASE), ("dropped", "withdrawn")),
+    (re.compile(r"취소|cancel+ed", re.IGNORECASE), ("cancelled", "canceled")),
+    (re.compile(r"\bvoid\b", re.IGNORECASE), ("void",)),
+)
+_DATE_STEM = (
+    (re.compile(r"received|입금|수납|현금", re.IGNORECASE), ("received", "paid")),
+    (re.compile(r"billed|청구", re.IGNORECASE), ("billed",)),
+)
+_FLAG_WORD = (
+    ("is_primary", re.compile(r"\bprimary\b", re.IGNORECASE), re.compile(r"primary\s+key", re.IGNORECASE)),
+    ("is_for_credit", re.compile(r"for\s+credit|학점", re.IGNORECASE), None),
+)
+
+
+def _sample_list(col: dict[str, Any]) -> list[Any]:
+    values = col.get("sample_values") or []
+    if isinstance(values, str):
+        try:
+            values = json.loads(values)
+        except ValueError:
+            return []
+    return list(values) if isinstance(values, list) else []
+
+
+def _many_distinct(col: dict[str, Any]) -> bool:
+    counted = col.get("distinct_in_sample")
+    if isinstance(counted, int) and counted > 1:
+        return True
+    return len({str(v) for v in _sample_list(col) if v is not None}) > 1
+
+
+def _used_names(q: Query) -> set[str]:
+    return {c.name.casefold() for c in q.find(exp.Column) if c.name}
+
+
+def _grouped_names(select: exp.Select) -> set[str]:
+    group = select.args.get("group")
+    if group is None:
+        return set()
+    names: set[str] = set()
+    for expr in group.expressions or []:
+        names.update(c.name.casefold() for c in expr.find_all(exp.Column) if c.name)
+    return names
+
+
+def _grain_table(select: exp.Select) -> str | None:
+    """The real table name of the first FROM item, ignoring its alias."""
+    from_ = select.args.get("from_")
+    node = from_.this if from_ is not None else None
+    return node.name.casefold() if isinstance(node, exp.Table) and node.name else None
+
+
+def _held_to_one_value(tree: exp.Expression, name: str) -> bool:
+    """True when *name* is pinned with ``=`` or a one-value IN, not a pattern or a range."""
+    for node in tree.find_all(exp.EQ):
+        sides = (node.left, node.right)
+        if any(isinstance(s, exp.Column) and s.name.casefold() == name for s in sides) and any(
+            isinstance(s, exp.Literal) for s in sides
+        ):
+            return True
+    for node in tree.find_all(exp.In):
+        if isinstance(node.this, exp.Column) and node.this.name.casefold() == name and len(node.expressions or []) == 1:
+            return True
+    return False
+
+
+def _agg_column(agg: exp.Expression) -> exp.Column | None:
+    arg = _unparen(agg.this) if agg.this is not None else None
+    return arg if isinstance(arg, exp.Column) else None
+
+
+def mixed_measure(q: Query) -> Iterator[Finding]:
+    """SUM/AVG of a measure while a currency or unit column on the same table still has several values."""
+    for scope, select in q.selects:
+        grouped = _grouped_names(select)
+        for agg in _own(select, exp.Sum, exp.Avg):
+            column = _agg_column(agg)
+            col = _column_meta(q, column) if column is not None else None
+            if col is None:
+                continue
+            for other in _table_columns(q, col["table_name"]).values():
+                if other["name"].casefold() == col["name"].casefold() or not _DISCRIMINATOR.search(other["name"]):
+                    continue
+                if not _many_distinct(other):
+                    continue
+                key = other["name"].casefold()
+                if key in grouped or _held_to_one_value(select, key):
+                    continue
+                yield Finding(
+                    "mixed_measure",
+                    f"{q.sql(agg)} adds up {_name(col)} while {_name(other)} still has more than one value, so the "
+                    f"numbers are not in one unit. Group by {_name(other)} or keep a single value of it.",
+                )
+                return
+
+
+def signed_kind(q: Query) -> Iterator[Finding]:
+    """A refund, reversal or 환불 added by SUM as if it were money coming in."""
+    for _scope, select in q.selects:
+        for agg in _own(select, exp.Sum):
+            column = _agg_column(agg)
+            col = _column_meta(q, column) if column is not None else None
+            if col is None:
+                continue
+            for other in _table_columns(q, col["table_name"]).values():
+                if not _KIND_COL.search(other["name"]):
+                    continue
+                reversing = [str(v) for v in _sample_list(other) if isinstance(v, str) and _REVERSING.search(v)]
+                if not reversing or _reversal_handled(select, other["name"], reversing):
+                    continue
+                shown = reversing[0]
+                yield Finding(
+                    "signed_kind",
+                    f"{q.sql(agg)} adds {_name(col)} while {_name(other)} contains {shown!r}, which reverses the sign, "
+                    f"so those rows increase the total. Negate them (CASE WHEN {_name(other)} = '{shown}' THEN "
+                    f"-{_name(col)} ELSE {_name(col)} END) or filter them out.",
+                )
+                return
+
+
+def _reversal_handled(tree: exp.Expression, kind: str, reversing: list[str]) -> bool:
+    lows = {v.casefold() for v in reversing}
+    name = kind.casefold()
+    for node in tree.find_all(exp.EQ, exp.NEQ):
+        sides = (node.left, node.right)
+        col = next((s for s in sides if isinstance(s, exp.Column) and s.name.casefold() == name), None)
+        lit = next((s for s in sides if isinstance(s, exp.Literal) and s.is_string), None)
+        if col is None or lit is None:
+            continue
+        text = str(lit.this).casefold()
+        if isinstance(node, exp.NEQ) and text in lows:
+            return True
+        if isinstance(node, exp.EQ) and text not in lows:
+            return True
+    for case in tree.find_all(exp.Case):
+        mentioned = any(c.name.casefold() == name for c in case.find_all(exp.Column))
+        negated = any(isinstance(n, (exp.Neg, exp.Sub)) for n in case.walk())
+        if mentioned and negated and any(v.casefold() in case.sql().casefold() for v in reversing):
+            return True
+    return False
+
+
+def integer_share(q: Query) -> Iterator[Finding]:
+    """A share asked for with integer division, including SUM of a yes/no comparison."""
+    if (q.dialect or "").lower() not in TRUNCATING_DIALECTS or not _SHARE_Q.search(q.question or ""):
+        return
+    for div in q.find(exp.Div):
+        if isinstance(div.parent, exp.Div) and div.parent.left is div:
+            continue
+        if not (_share_side_is_int(q, div.left) and _share_side_is_int(q, div.right)):
+            continue
+        yield Finding(
+            "integer_share",
+            f"The question asks for a share, but both sides of {q.sql(div)} are whole numbers, so the fraction is "
+            f"dropped. Multiply one side by 1.0 or cast it to REAL.",
+        )
+        return
+
+
+def _share_side_is_int(q: Query, node: exp.Expression | None) -> bool:
+    node = _unparen(node) if node is not None else None
+    if isinstance(node, exp.Neg):
+        return _share_side_is_int(q, node.this)
+    if isinstance(node, exp.Mul):
+        factors = _mul_factors(node)
+        if any(isinstance(f, exp.Literal) and not f.is_string and any(c in f.this for c in ".eE") for f in factors):
+            return False
+        return all(_share_side_is_int(q, f) for f in factors)
+    if isinstance(node, exp.Literal):
+        return not node.is_string and not any(c in node.this for c in ".eE")
+    if isinstance(node, exp.Count):
+        return True
+    if isinstance(node, exp.Sum):
+        arg = _unparen(node.this)
+        if isinstance(arg, COMPARISONS):
+            return True
+        return _share_side_is_int(q, arg)
+    if isinstance(node, exp.Cast):
+        return _coarse_type(node.to.sql()) == "BIGINT"
+    if isinstance(node, exp.Column):
+        col = _column_meta(q, node)
+        return bool(col) and _coarse_type(col.get("data_type")) == "BIGINT"
+    return False
+
+
+def both_values(q: Query) -> Iterator[Finding]:
+    """'Both A and B' answered with IN or OR, which keeps a row that has only one of them."""
+    if not _BOTH_Q.search(q.question or "") or q.tree.find(exp.Having) is not None:
+        return
+    exists = list(q.find(exp.Exists))
+    if len(exists) >= 2:
+        return
+    question = q.question.casefold()
+    for node in q.find(exp.In):
+        lits = [str(e.this) for e in node.expressions or [] if isinstance(e, exp.Literal) and e.is_string]
+        if len(lits) >= 2 and all(lit.casefold() in question for lit in lits):
+            shown = ", ".join(repr(lit) for lit in lits[:4])
+            yield Finding(
+                "both_values",
+                f"The question wants both of {shown}, but {q.sql(node)} keeps a row that has only one of them. "
+                f"Group by the entity and keep HAVING COUNT(DISTINCT {q.sql(node.this)}) = {len(lits)}.",
+            )
+            return
+
+
+def never_through_join(q: Query) -> Iterator[Finding]:
+    """'Never X' answered with <> X on a table joined one-to-many, which still keeps the other rows."""
+    if not _NEVER_Q.search(q.question or ""):
+        return
+    question = q.question.casefold()
+    for scope, select in q.selects:
+        if not select.args.get("joins"):
+            continue
+        grain = _grain_table(select)
+        for node in _own(select, exp.NEQ):
+            sides = (_unparen(node.left), _unparen(node.right))
+            column = next((s for s in sides if isinstance(s, exp.Column)), None)
+            lit = next((s for s in sides if isinstance(s, exp.Literal) and s.is_string), None)
+            col = _column_meta(q, column) if column is not None else None
+            if col is None or lit is None or str(lit.this).casefold() not in question:
+                continue
+            if grain is not None and col["table_name"].casefold() == grain:
+                continue  # a status filter on the row itself, not on its children
+            yield Finding(
+                "never_through_join",
+                f"The question says never {lit.this!r}, but {q.sql(node)} only drops the matching child rows, so an "
+                f"entity that also has another row still remains. Keep the entity with NOT EXISTS "
+                f"(... AND {q.sql(column)} = '{lit.this}').",
+            )
+            return
+
+
+def snapshot_level(q: Query) -> Iterator[Finding]:
+    """A headcount, balance or seat count summed across the periods that each row already snapshots."""
+    for _scope, select in q.selects:
+        grouped = _grouped_names(select)
+        for agg in _own(select, exp.Sum):
+            column = _agg_column(agg)
+            col = _column_meta(q, column) if column is not None else None
+            if col is None or not _LEVEL.search(col["name"]):
+                continue
+            for other in _table_columns(q, col["table_name"]).values():
+                if not _PERIOD.search(other["name"]):
+                    continue
+                key = other["name"].casefold()
+                if key in grouped or _held_to_one_value(select, key):
+                    continue
+                yield Finding(
+                    "snapshot_level",
+                    f"{q.sql(agg)} adds {_name(col)} across more than one {_name(other)}, and each row is already the "
+                    f"level for that period, so periods are piled on each other. Filter to one period, average the "
+                    f"level, or group by {_name(other)}.",
+                )
+                return
+
+
+def month_trend(q: Query) -> Iterator[Finding]:
+    """A trend grouped by the month or weekday number alone, which stacks different years together."""
+    if not _TREND_Q.search(q.question or ""):
+        return
+    for _scope, select in q.selects:
+        group = select.args.get("group")
+        if group is None:
+            continue
+        for expr in group.expressions or []:
+            text = expr.sql(dialect=q.dialect).casefold()
+            if "%m" not in text and "%w" not in text and "%d" not in text:
+                continue
+            if "%y" in text:
+                continue
+            yield Finding(
+                "month_trend",
+                f"The question asks for a trend, but {expr.sql(dialect=q.dialect)} groups by a month or weekday number "
+                f"and stacks different years into one bucket. Group by the year and the month together, for example "
+                f"strftime('%Y-%m', <date>).",
+            )
+            return
+
+
+def first_without_min(q: Query) -> Iterator[Finding]:
+    """'First' or '처음' answered with a date filter, which also keeps entities that started earlier."""
+    if not _FIRST_Q.search(q.question or "") or q.tree.find(exp.Min) is not None:
+        return
+    for scope, select in q.selects:
+        dates = []
+        for node in select.find_all(exp.Column):
+            if node.find_ancestor(exp.Select) is not select:
+                continue
+            col = q.meta(scope, node) if scope is not None else _column_meta(q, node)
+            if col and _EVENT_DATE.search(col["name"]) and node.find_ancestor(exp.Where, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like):
+                dates.append(col)
+        if not dates:
+            continue
+        yield Finding(
+            "first_without_min",
+            f"The question asks for the first time, but the filter on {_name(dates[0])} also keeps rows of an entity "
+            f"that started earlier. Keep the entity whose MIN({_name(dates[0])}) falls in the window.",
+        )
+        return
+
+
+def current_without_end(q: Query) -> Iterator[Finding]:
+    """'Currently' or '재직' while a left_on or end_date column, NULL for current rows, is unused."""
+    if not _CURRENT_Q.search(q.question or ""):
+        return
+    used = _used_names(q)
+    for table in _read_tables(q):
+        for col in _table_columns(q, table).values():
+            if not _END_COL.search(col["name"]) or col["name"].casefold() in used:
+                continue
+            yield Finding(
+                "current_without_end",
+                f"The question asks who is current, and {_name(col)} is NULL for those rows, but the query never "
+                f"uses it. Add {_name(col)} IS NULL.",
+            )
+            return
+
+
+def wrong_date_column(q: Query) -> Iterator[Finding]:
+    """The question names one date (received, 입금) and the filter uses a different date column."""
+    if not q.question:
+        return
+    used = _used_names(q)
+    compared = set()
+    for node in q.find(exp.Column):
+        if node.find_ancestor(exp.Where, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like, exp.Between) is not None:
+            compared.add(node.name.casefold())
+    for pattern, fragments in _DATE_STEM:
+        if pattern.search(q.question) is None:
+            continue
+        preferred = []
+        for table in _read_tables(q):
+            for col in _table_columns(q, table).values():
+                lname = col["name"].casefold()
+                if _DATE_COL.search(col["name"]) and any(part in lname for part in fragments):
+                    preferred.append(col)
+        if not preferred or any(c["name"].casefold() in used for c in preferred):
+            continue
+        if not compared or any(c["name"].casefold() in compared for c in preferred):
+            continue
+        other = next((n for n in compared if _DATE_COL.search(n)), None)
+        if other is None:
+            continue
+        named = pattern.search(q.question)
+        yield Finding(
+            "wrong_date_column",
+            f"The question is about {named.group(0) if named else 'that date'}, but the filter uses {other} and never "
+            f"{_name(preferred[0])}. Filter on {_name(preferred[0])}.",
+        )
+        return
+
+
+def named_flag(q: Query) -> Iterator[Finding]:
+    """A flag the question names (primary, for credit, 학점) that the query never reads."""
+    if not q.question:
+        return
+    used = _used_names(q)
+    for column, pattern, block in _FLAG_WORD:
+        if pattern.search(q.question) is None or (block is not None and block.search(q.question)):
+            continue
+        for table in _read_tables(q):
+            col = _table_columns(q, table).get(column)
+            if col is None or col["name"].casefold() in used:
+                continue
+            yield Finding(
+                "named_flag",
+                f"The question names {column.replace('_', ' ')}, and {_name(col)} is on {table}, but the query never "
+                f"reads it. Filter with {_name(col)} = 1.",
+            )
+            return
+
+
+def dropped_status(q: Query) -> Iterator[Finding]:
+    """The question sets aside dropped or cancelled rows and the status column is never filtered."""
+    if not q.question or _EXCLUDE.search(q.question) is None:
+        return
+    used = _used_names(q)
+    for pattern, values in _DROP_WORD:
+        if pattern.search(q.question) is None:
+            continue
+        wanted = {v.casefold() for v in values}
+        for table in _read_tables(q):
+            for col in _table_columns(q, table).values():
+                if col["name"].casefold() in used or not re.search(r"status|state|kind", col["name"], re.IGNORECASE):
+                    continue
+                found = [str(v) for v in _sample_list(col) if str(v).casefold() in wanted]
+                if not found:
+                    continue
+                yield Finding(
+                    "dropped_status",
+                    f"The question sets aside {found[0]!r} rows, and that is a value of {_name(col)}, but the query "
+                    f"never filters it. Add {_name(col)} <> '{found[0]}'.",
+                )
+                return
+
+
+def age_from_year(q: Query) -> Iterator[Finding]:
+    """Age from subtracting birth years, which is wrong for a birthday later in the year."""
+    if not re.search(r"\bage[ds]?\b|나이|만\s*\d|세\s*이상|or\s+older", q.question or "", re.IGNORECASE):
+        return
+    for node in q.find(exp.Sub):
+        text = node.sql(dialect=q.dialect).casefold()
+        if "substr" not in text and "substring" not in text:
+            continue
+        cols = [c for c in node.find_all(exp.Column)]
+        if not cols:
+            continue
+        yield Finding(
+            "age_from_year",
+            f"{q.sql(node)} subtracts only the year of {_name(_column_meta(q, cols[0]) or {'table_name': cols[0].table, 'name': cols[0].name})}, "
+            f"so a birthday later in the year is a year off. Compare the full date with the as-of date minus the age.",
+        )
+        return
+
+
+def duration_from_part(q: Query) -> Iterator[Finding]:
+    """A duration taken from the hour or day number instead of the two full timestamps."""
+    if not re.search(r"\b(?:hours?|duration|length of stay)\b|시간|체류", q.question or "", re.IGNORECASE):
+        return
+    for node in q.find(exp.Sub):
+        parts = [s for s in node.walk() if isinstance(s, exp.TimeToStr) or (
+            isinstance(s, exp.Anonymous) and str(s.name).casefold() == "strftime"
+        )]
+        formats = {
+            str(lit.this).casefold()
+            for part in parts
+            for lit in part.find_all(exp.Literal)
+            if lit.is_string
+        }
+        if not formats & {"%h", "%d", "%j"}:
+            continue
+        yield Finding(
+            "duration_from_part",
+            f"{q.sql(node)} subtracts the hour or day number, so a stay that crosses noon or midnight has the wrong "
+            f"length. Subtract the full timestamps and scale, for example (julianday(end) - julianday(start)) * 24.",
+        )
+        return
+
+
+def growth_on_new_period(q: Query) -> Iterator[Finding]:
+    """Percent growth divided by the later period instead of the earlier one."""
+    if not _GROWTH_Q.search(q.question or ""):
+        return
+    for div in q.find(exp.Div):
+        if isinstance(div.parent, exp.Div) and div.parent.left is div:
+            continue
+        left, right = _YEAR_IN.findall(div.left.sql(dialect=q.dialect)), _YEAR_IN.findall(div.right.sql(dialect=q.dialect))
+        if len(set(left)) < 2 or not right:
+            continue
+        if max(right) >= max(left) and min(left) < max(left):
+            earlier = min(set(left))
+            yield Finding(
+                "growth_on_new_period",
+                f"The question asks for growth, but {q.sql(div)} divides by the later period. Divide by the earlier "
+                f"period ({earlier}) so the rate is the change from where it started.",
+            )
+            return
+
+
+def unit_in_name(q: Query) -> Iterator[Finding]:
+    """A centimetre column used as metres because the formula forgot the scale the name states."""
+    for div in q.find(exp.Div):
+        denom = _unparen(div.right)
+        factors = _mul_factors(denom) if isinstance(denom, exp.Mul) else [denom]
+        cols = [f for f in factors if isinstance(f, exp.Column)]
+        if len(cols) < 2 or len({c.name.casefold() for c in cols}) != 1:
+            continue
+        col = _column_meta(q, cols[0])
+        if col is None or not re.search(r"_cm$|_mm$", col["name"], re.IGNORECASE):
+            continue
+        if any(isinstance(n, exp.Div) for n in denom.find_all(exp.Div)):
+            continue
+        scale = 100 if col["name"].casefold().endswith("_cm") else 1000
+        yield Finding(
+            "unit_in_name",
+            f"{_name(col)} is in {col['name'].rsplit('_', 1)[-1]} by its name, but {q.sql(div)} uses it as the base "
+            f"unit. Divide {_name(col)} by {scale} before squaring it.",
+        )
+        return
+
+
+def count_entities_ko(q: Query) -> Iterator[Finding]:
+    """'환자 수' or '학생 수' counted as child rows instead of distinct entities."""
+    if not q.question:
+        return
+    stem = next((en for ko, en in _KO_ENTITY.items() if re.search(rf"{ko}\s*수", q.question)), None)
+    if stem is None:
+        return
+    for scope, select in q.selects:
+        for agg in _own(select, exp.Count):
+            if agg.args.get("distinct") or isinstance(_unparen(agg.this) if agg.this is not None else None, exp.Distinct):
+                continue
+            column = _unparen(agg.this) if agg.this is not None else None
+            tables = []
+            if isinstance(column, exp.Column):
+                meta = _column_meta(q, column)
+                if meta:
+                    tables.append(meta["table_name"])
+            else:
+                grain = _grain_table(select)
+                if grain:
+                    tables.append(grain)
+            for table in tables:
+                if table.casefold().startswith(stem):
+                    continue  # one row per entity already
+                chosen = None
+                for col in _table_columns(q, table).values():
+                    lname = col["name"].casefold()
+                    if not lname.startswith(stem) or col.get("is_unique") or _in_primary_key(col):
+                        continue
+                    if chosen is None or lname.endswith("_id"):
+                        chosen = col
+                        if lname.endswith("_id"):
+                            break
+                if chosen is None:
+                    continue
+                yield Finding(
+                    "count_entities",
+                    f"The question counts {stem}s, but {q.sql(agg)} counts rows, so one {stem} in several rows "
+                    f"counts more than once. Write COUNT(DISTINCT {chosen['table_name']}.{chosen['name']}).",
+                )
+                return
+
+
+def per_group_top_ko(q: Query) -> Iterator[Finding]:
+    """'X별 상위 N' answered with one LIMIT over the whole result."""
+    hit = re.search(r"별[^\n]{0,24}상위\s*(\d+)", q.question or "")
+    if hit is None or q.tree.find(exp.Window) is not None:
+        return
+    for _scope, select in q.selects:
+        limit = select.args.get("limit")
+        if limit is None:
+            continue
+        n = hit.group(1)
+        yield Finding(
+            "per_group_top",
+            f"The question asks for the top {n} in each group, but LIMIT {n} keeps {n} rows of the whole result. "
+            f"Rank inside the group: ROW_NUMBER() OVER (PARTITION BY the group ORDER BY the measure DESC) and keep "
+            f"the rank <= {n}.",
+        )
+        return
+
+
+def line_amount(q: Query) -> Iterator[Finding]:
+    """Quantity times a column that already is the line total, or times a list price the line does not charge."""
+    if q.probe is None:
+        return
+    for node in q.find(exp.Mul):
+        if isinstance(node.parent, exp.Mul) or (isinstance(node.parent, exp.Paren) and isinstance(node.parent.parent, exp.Mul)):
+            continue
+        factors = _mul_factors(node)
+        if len(factors) != 2:
+            continue  # a discount term is part of the formula, not a second charge of the line
+        metas = [(f, _column_meta(q, f)) for f in factors if isinstance(f, exp.Column)]
+        qty = next(((f, m) for f, m in metas if m and _QTY_COL.search(m["name"])), None)
+        if qty is None:
+            continue
+        qty_expr, qty_meta = qty
+        others = [(f, m) for f, m in metas if m and m is not qty_meta]
+        if len(others) != 1:
+            continue
+        price_expr, price_meta = others[0]
+        rows = _paired_rows(q, qty_expr, price_expr)
+        if rows is None:
+            continue
+        qx = [r[0] for r in rows]
+        px = [r[1] for r in rows]
+        if _median(qx) is not None and _median(qx) > 1 and _correlates(qx, px):
+            yield Finding(
+                "line_amount",
+                f"{_name(price_meta)} already moves with {_name(qty_meta)}, so {q.sql(node)} counts the quantity twice. "
+                f"Sum {_name(price_meta)} as it is.",
+            )
+            return
+        if _WANTS_LIST.search(q.question or ""):
+            continue
+        charge = _stored_charge(q, qty_meta, price_meta, qty_expr, price_expr)
+        if charge is not None:
+            yield Finding(
+                "line_amount",
+                f"{q.sql(node)} rebuilds the amount from {_name(price_meta)}, but {_name(charge)} on the line is the "
+                f"amount actually charged and it differs. Sum {_name(charge)}.",
+            )
+            return
+
+
+def _paired_rows(q: Query, left: exp.Column, right: exp.Column) -> list[tuple[float, float]] | None:
+    select = left.find_ancestor(exp.Select)
+    if not isinstance(select, exp.Select):
+        return None
+    probed = _probe_select(q, select, [left, right])
+    if not probed:
+        return None
+    rows = []
+    for row in probed:
+        if len(row) < 2:
+            continue
+        a, b = _number(row[0]), _number(row[1])
+        if a is None or b is None:
+            continue
+        rows.append((a, b))
+    return rows or None
+
+
+def _probe_select(q: Query, select: exp.Select, columns: list[exp.Column]) -> list[list[Any]] | None:
+    cloned = select.copy()
+    cloned.set("expressions", [c.copy() for c in columns])
+    for key in ("group", "order", "having", "limit", "qualify"):
+        cloned.set(key, None)
+    cloned.set("limit", exp.Limit(expression=exp.Literal.number(200)))
+    return _probe_rows(q, cloned)
+
+
+def _median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def _correlates(xs: list[float], ys: list[float]) -> bool:
+    n = len(xs)
+    if n < 12 or len(ys) != n:
+        return False
+    mx, my = sum(xs) / n, sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    dx = sum((x - mx) ** 2 for x in xs) ** 0.5
+    dy = sum((y - my) ** 2 for y in ys) ** 0.5
+    if dx == 0 or dy == 0:
+        return False
+    return num / (dx * dy) >= 0.5
+
+
+def _stored_charge(
+    q: Query, qty: dict[str, Any], price: dict[str, Any], qty_expr: exp.Column, price_expr: exp.Column
+) -> dict[str, Any] | None:
+    """A numeric column on the quantity's table that is not qty × price on the sampled rows."""
+    if price["table_id"] != qty["table_id"]:
+        return _foreign_price_charge(q, qty, qty_expr)
+    select = qty_expr.find_ancestor(exp.Select)
+    if not isinstance(select, exp.Select):
+        return None
+    for col in _table_columns(q, qty["table_name"]).values():
+        if col["name"].casefold() in (qty["name"].casefold(), price["name"].casefold()):
+            continue
+        if not _is_number_column(col) or re.search(r"(?:^|_)id$", col["name"], re.IGNORECASE):
+            continue
+        charge = exp.column(col["name"], qty_expr.table or None)
+        probed = _probe_select(q, select, [qty_expr, price_expr, charge])
+        if not probed:
+            continue
+        pairs = []
+        for row in probed:
+            if len(row) < 3:
+                continue
+            a, b, c = _number(row[0]), _number(row[1]), _number(row[2])
+            if a is None or b is None or c is None:
+                continue
+            pairs.append((a * b, c))
+        quantities = [a for a, _prod in pairs]
+        charges = [c for _prod, c in pairs]
+        if len(pairs) >= 12 and any(abs(prod - got) > 0.02 + 1e-6 * abs(got) for prod, got in pairs) and _correlates(quantities, charges):
+            return col
+    return None
+
+
+def _foreign_price_charge(q: Query, qty: dict[str, Any], qty_expr: exp.Column) -> dict[str, Any] | None:
+    select = qty_expr.find_ancestor(exp.Select)
+    if not isinstance(select, exp.Select):
+        return None
+    for col in _table_columns(q, qty["table_name"]).values():
+        if col["name"].casefold() == qty["name"].casefold() or not _is_number_column(col):
+            continue
+        if re.search(r"(?:^|_)id$", col["name"], re.IGNORECASE):
+            continue
+        charge = exp.column(col["name"], qty_expr.table or None)
+        probed = _probe_select(q, select, [qty_expr, charge])
+        if not probed:
+            continue
+        xs, ys = [], []
+        for row in probed:
+            if len(row) < 2:
+                continue
+            a, b = _number(row[0]), _number(row[1])
+            if a is None or b is None:
+                continue
+            xs.append(a)
+            ys.append(b)
+        if _median(xs) is not None and _median(xs) > 1 and _correlates(xs, ys):
+            return col
+    return None
+
+
 CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     null_comparison,
     contradiction,
@@ -2886,4 +3605,23 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     window_range_frame,
     middle_row_offset,
     average_skips_empty_groups,
+    mixed_measure,
+    signed_kind,
+    integer_share,
+    both_values,
+    never_through_join,
+    snapshot_level,
+    month_trend,
+    first_without_min,
+    current_without_end,
+    wrong_date_column,
+    named_flag,
+    dropped_status,
+    age_from_year,
+    duration_from_part,
+    growth_on_new_period,
+    unit_in_name,
+    count_entities_ko,
+    per_group_top_ko,
+    line_amount,
 )
