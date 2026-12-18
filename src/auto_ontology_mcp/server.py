@@ -343,7 +343,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             tables: Annotated[list[str] | None, Field(description=TABLES_ARG + " Applies to this scan only.")] = None,
             pii_columns: Annotated[list[str] | None, Field(description=PII_ARG)] = None,
         ) -> dict[str, Any]:
-            """Re-read a registered database's (or changed data files') tables, columns, declared keys, column profiles (samples, uniqueness, formats, small value sets), and name-inferred joins verified by value containment. Use after schema changes or to refresh stale profiles; use add_datasource for new databases and get_modeling_worklist to inspect unmodeled tables afterwards. Connects read-only to the database, preserves existing Terms, reviewed relationships, and SQL attributes, refreshes unreviewed inferred joins, and returns counts of newly discovered tables and columns."""
+            """Re-read a registered database or changed data files to refresh schema, profiles, and inferred joins. Use get_modeling_worklist to inspect unmodeled tables afterwards. The schema_diff reports added or removed tables and columns and before/after values for table kind, declared primary keys, column types, and nullability. Changes after the first scan have a change_event_id you can find in list_change_events. Connects read-only to the database and preserves modeling for unchanged catalog objects."""
             return svc.scan_datasource(datasource, schemas, profile, tables, pii_columns)
 
     # ------------------------------------------------------------- modeling
