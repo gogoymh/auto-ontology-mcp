@@ -86,8 +86,8 @@ async def test_mapping_argument_shapes(settings):
     assert apply_tool["properties"]["datasource"].get("default") == "knowledge"
 
 
-@pytest.mark.parametrize("with_mapping", [True, False])
-async def test_apply_lean_mappings_returns_export_diagnostics(settings, with_mapping):
+@pytest.mark.parametrize(("with_mapping", "with_datasource"), [(True, True), (True, False), (False, False)])
+async def test_apply_lean_mappings_returns_export_diagnostics(settings, with_mapping, with_datasource):
     conflict = {
         "id": "fc1",
         "entity_key": "Ada",
@@ -104,11 +104,11 @@ async def test_apply_lean_mappings_returns_export_diagnostics(settings, with_map
         "relationships": [],
     }
     async with Client(build_server(settings, OntologyService(settings))) as client:
-        if with_mapping:
+        if with_datasource:
             await _groups(client)
         result = (await client.call_tool("apply_lean_mappings", {"mappings": json.dumps(export)})).data
 
-    assert result["datasource"] == ("knowledge" if with_mapping else None)
+    assert result["datasource"] == ("knowledge" if with_datasource else None)
     assert result["fact_conflicts"] == [conflict]
     assert result["joins_skipped"] == [skip]
     assert len(result["mapping_verification"]["relations_applied"]) == int(with_mapping)

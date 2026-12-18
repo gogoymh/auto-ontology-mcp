@@ -948,7 +948,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         mappings: Annotated[str, Field(description="JSON from 'meta-ontology export --to auto-ontology-mcp': term_relations [{name, relation, target}], relationships [{source, target}] as 'table.column', skipped, fact_conflicts and derived_from.")],
         datasource: Annotated[str, Field(description="Datasource the joins belong to.")] = "knowledge",
     ) -> dict[str, Any]:
-        """Save Term relations and joins checked in Meta Ontology Lean. Run ingest_ontology_anything or scan_datasource for the tables first. Returns mapping_verification from Lean and data_verification from live join containment. Review any joins_skipped and fact_conflicts in the result. The tool also accepts exports containing only these diagnostics. When present, derived_from lists report and source hashes and warns about count mismatches."""
+        """Save Term relations and joins checked in Meta Ontology Lean. Before applying joins, run ingest_ontology_anything or scan_datasource for their tables. You can apply Term relations and review diagnostics before registering a datasource. Returns mapping_verification from Lean and data_verification from live join containment. Review any joins_skipped and fact_conflicts in the result. When present, derived_from lists report and source hashes and warns about count mismatches."""
         return trilogy.apply_meta_ontology_lean(svc, trilogy.parse_payload(mappings, "lean"), datasource=datasource)
 
     # ------------------------------------------- ChatGPT connectors / research

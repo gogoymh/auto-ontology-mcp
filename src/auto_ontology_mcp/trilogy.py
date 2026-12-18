@@ -299,7 +299,13 @@ def apply_meta_ontology_lean(
     k = svc.knowledge
     term_relations = payload.get("term_relations") or []
     joins = payload.get("relationships") or payload.get("joins") or []
-    datasource_name = svc.ds(datasource)["name"] if term_relations or joins else None
+    datasource_name = None
+    if term_relations or joins:
+        try:
+            datasource_name = svc.ds(datasource)["name"]
+        except OntologyError:
+            if joins:
+                raise
     derived, warnings = _lean_derived_from(payload)
 
     relations_applied: list[dict[str, Any]] = []
