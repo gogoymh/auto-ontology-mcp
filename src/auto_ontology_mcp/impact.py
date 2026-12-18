@@ -17,10 +17,12 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any
 
+from . import vault
 from .errors import OntologyError
 from .knowledge import SOURCES_TABLE
 from .sqlcheck import SqlGuardError, guard_readonly
 from .store import new_id, now
+from .textindex import MAX_PASSAGES
 
 if TYPE_CHECKING:  # pragma: no cover
     from .service import OntologyService
@@ -366,20 +368,31 @@ def ingest_document_revision(
     existing_id: int | None = None
     existing_hash: str | None = None
     old_passages: list[dict[str, Any]] = []
+    original = source.get("original")
     with k._write() as con:
         k._ensure_source_columns(con)
-        row = None
-        if uri:
-            row = con.execute(f"SELECT id, content_hash FROM {SOURCES_TABLE} WHERE uri = ?", (uri,)).fetchone()
-        if row is None and title:
-            row = con.execute(
-                f"SELECT id, content_hash FROM {SOURCES_TABLE} WHERE lower(title) = lower(?)", (title,)
-            ).fetchone()
+        if original:
+            original = vault.link_existing(k.vault_root, str(original))
+        row = k._find_source(con, title, {"uri": uri, "kind": source.get("kind"), "original": original}, any_kind=True) if uri or title else None
+        replaced_ids: list[int] = []
         if row is not None:
             existing_id = int(row["id"])
             existing_hash = row["content_hash"]
+            replaced_ids.append(existing_id)
+            if original and existing_hash == new_hash and row["original"] != original:
+                # The same text at a new vault path, or linked for the first time: index_vault looks the path up.
+                k._source_id(con, {"id": existing_id, "original": original})
+                logger.info("ingest: source %d now links to %s (was %s)", existing_id, original, row["original"])
+        if original:  # the copy index_vault made of this note; its next run drops the emptied source
+            replaced_ids += [
+                int(r["id"]) for r in con.execute(
+                    f"SELECT id FROM {SOURCES_TABLE} WHERE original = ? AND kind = ?", (original, vault.INDEXED_NOTE_KIND)
+                )
+            ]
+        if replaced_ids:
+            marks = ",".join("?" for _ in replaced_ids)
             old_passages = [
-                dict(r) for r in con.execute("SELECT id, heading, text FROM passages WHERE source_id = ?", (existing_id,)).fetchall()
+                dict(r) for r in con.execute(f"SELECT id, heading, text FROM passages WHERE source_id IN ({marks})", replaced_ids)
             ]
 
     if existing_id is not None and existing_hash == new_hash:
@@ -392,18 +405,17 @@ def ingest_document_revision(
             "change_event_id": None,
         }
 
-    # On revision, clear old passages for this source so revised passages replace them with 0 duplicates.
-    if existing_id is not None:
-        with k._write() as con:
-            old_ids = [r[0] for r in con.execute("SELECT id FROM passages WHERE source_id = ?", (existing_id,)).fetchall()]
-            if old_ids:
-                marks = ",".join("?" for _ in old_ids)
-                con.execute(f"DELETE FROM passage_terms WHERE passage_id IN ({marks})", old_ids)
-                con.execute(f"DELETE FROM passages WHERE id IN ({marks})", old_ids)
-    saved = k.save_passages(passages, source=source)
-    sid = saved["source_id"]
+    # Save every passage before dropping the old ones, so a refused passage leaves the earlier version as it was.
+    sid: int | None = None
+    kept: set[int] = set()
+    for i in range(0, len(passages), MAX_PASSAGES):
+        saved = k.save_passages(passages[i:i + MAX_PASSAGES], source=source if sid is None else sid)
+        sid = saved["source_id"]
+        kept.update(saved["inserted"], saved["updated"], saved["unchanged"])
+    stale = [p["id"] for p in old_passages if p["id"] not in kept]
+    for i in range(0, len(stale), MAX_PASSAGES):
+        k.save_passages(delete_ids=stale[i:i + MAX_PASSAGES])
     with k._write() as con:
-        k._ensure_source_columns(con)
         con.execute(f"UPDATE {SOURCES_TABLE} SET content_hash = ? WHERE id = ?", (new_hash, sid))
 
     rec_out = None

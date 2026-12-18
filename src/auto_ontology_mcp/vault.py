@@ -33,6 +33,7 @@ ORIGINAL_EXTENSIONS = frozenset(
 )
 MAX_ORIGINAL_BYTES = 100 * 1024 * 1024
 SAVED_BY = "auto-ontology-mcp"
+INDEXED_NOTE_KIND = "vault_note"  # sources.kind of a note index_vault read; one a model or extractor saved is "note"
 _UNSAFE = re.compile(r'[\\/:*?"<>|#^\[\]]+')
 _HEADING_UNSAFE = re.compile(r"[#|\[\]^]+")
 
