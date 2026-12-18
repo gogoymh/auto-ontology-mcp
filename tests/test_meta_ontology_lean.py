@@ -86,6 +86,36 @@ async def test_mapping_argument_shapes(settings):
     assert apply_tool["properties"]["datasource"].get("default") == "knowledge"
 
 
+@pytest.mark.parametrize(("with_mapping", "with_datasource"), [(True, True), (True, False), (False, False)])
+async def test_apply_lean_mappings_returns_export_diagnostics(settings, with_mapping, with_datasource):
+    conflict = {
+        "id": "fc1",
+        "entity_key": "Ada",
+        "property": "email",
+        "left": {"source": "group-a", "value": "ada@example.org"},
+        "right": {"source": "group-b", "value": "ada@example.net"},
+        "level": "execution check",
+    }
+    skip = {"source": "Person", "target": "Employee", "reason": "no shared key column"}
+    export = {
+        "skipped": [skip],
+        "fact_conflicts": [conflict],
+        "term_relations": [{"name": "Person", "relation": "same_as", "target": "Employee"}] if with_mapping else [],
+        "relationships": [],
+    }
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        if with_datasource:
+            await _groups(client)
+        result = (await client.call_tool("apply_lean_mappings", {"mappings": json.dumps(export)})).data
+
+    assert result["datasource"] == ("knowledge" if with_datasource else None)
+    assert result["fact_conflicts"] == [conflict]
+    assert result["joins_skipped"] == [skip]
+    assert len(result["mapping_verification"]["relations_applied"]) == int(with_mapping)
+    assert result["mapping_verification"]["joins_applied"] == []
+    assert result["data_verification"]["checked_joins"] == []
+
+
 async def test_apply_lean_mappings_accepts_full_export_aom_idempotently(settings):
     """Full exportAom output (MOL-66) applies term_relations (with evidence/proof_id) and relationships idempotently."""
     export_aom = {
