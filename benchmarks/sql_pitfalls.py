@@ -33,7 +33,7 @@ from auto_ontology_mcp.demo import build_demo_database
 from auto_ontology_mcp.service import OntologyService
 
 ITEMS_PATH = Path(__file__).resolve().parent / "sql_pitfalls.json"
-SETS = ("dev", "holdout", "blind", "blind2")
+SETS = ("dev", "holdout", "blind", "blind2", "blind3")
 
 # Joins a person reviews once per database, as the benchmark of the demo does (tasks.json "setup").
 DEMO_REVIEW: tuple[dict[str, Any], ...] = (
@@ -134,6 +134,133 @@ def build_subscriptions_database(path: Path, *, seed: int = 11) -> Path:
     return path
 
 
+CLINIC_SCHEMA = """
+CREATE TABLE departments (dept_id INTEGER PRIMARY KEY, dept_name TEXT NOT NULL, floor INTEGER, annual_budget REAL NOT NULL);
+CREATE TABLE doctors (
+    doctor_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, dept_id INTEGER NOT NULL REFERENCES departments(dept_id),
+    hired_on TEXT NOT NULL, left_on TEXT
+);
+CREATE TABLE patients (
+    patient_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, sex TEXT NOT NULL, birth_date TEXT NOT NULL, region TEXT,
+    height_cm REAL, weight_kg REAL
+);
+CREATE TABLE visits (
+    visit_id INTEGER PRIMARY KEY, patient_id INTEGER NOT NULL REFERENCES patients(patient_id),
+    doctor_id INTEGER NOT NULL REFERENCES doctors(doctor_id), checked_in TEXT NOT NULL, checked_out TEXT,
+    visit_type TEXT NOT NULL, outcome TEXT NOT NULL
+);
+CREATE TABLE diagnoses (
+    diagnosis_id INTEGER PRIMARY KEY, visit_id INTEGER NOT NULL REFERENCES visits(visit_id), code TEXT NOT NULL,
+    is_primary INTEGER NOT NULL
+);
+CREATE TABLE drugs (drug_id INTEGER PRIMARY KEY, drug_name TEXT NOT NULL, list_price REAL NOT NULL);
+CREATE TABLE prescriptions (
+    prescription_id INTEGER PRIMARY KEY, visit_id INTEGER NOT NULL REFERENCES visits(visit_id),
+    drug_id INTEGER NOT NULL REFERENCES drugs(drug_id), qty INTEGER NOT NULL, charged REAL NOT NULL
+);
+CREATE TABLE bills (
+    bill_id INTEGER PRIMARY KEY, visit_id INTEGER NOT NULL REFERENCES visits(visit_id), currency TEXT NOT NULL,
+    total REAL NOT NULL, status TEXT NOT NULL, billed_on TEXT NOT NULL
+);
+CREATE TABLE receipts (
+    receipt_id INTEGER PRIMARY KEY, bill_id INTEGER NOT NULL REFERENCES bills(bill_id), kind TEXT NOT NULL,
+    amount REAL NOT NULL, received_on TEXT NOT NULL
+);
+CREATE TABLE lab_results (
+    result_id INTEGER PRIMARY KEY, visit_id INTEGER NOT NULL REFERENCES visits(visit_id), test_name TEXT NOT NULL,
+    value REAL, unit TEXT NOT NULL, taken_at TEXT NOT NULL
+);
+CREATE TABLE staffing (
+    dept_id INTEGER NOT NULL REFERENCES departments(dept_id), month TEXT NOT NULL, headcount INTEGER NOT NULL,
+    PRIMARY KEY (dept_id, month)
+);
+"""
+
+
+def build_clinic_database(path: Path, *, seed: int = 5) -> Path:
+    """A clinic: departments, doctors, patients, visits, diagnoses, prescriptions, bills in two currencies, lab results."""
+    rng = random.Random(seed)
+    path.unlink(missing_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(CLINIC_SCHEMA)
+    stamp = "%Y-%m-%d %H:%M:%S"
+    for i, name in enumerate(["Cardiology", "Oncology", "Pediatrics", "Orthopedics", "Emergency"], 1):
+        con.execute("INSERT INTO departments VALUES (?,?,?,?)", (i, name, rng.choice([1, 2, 3]), rng.choice([1.2, 2.5, 3.1]) * 1e6))
+    con.execute("INSERT INTO departments VALUES (6, 'Dermatology', NULL, 800000)")
+    # Two doctors share a name, as people do.
+    names = ["Kim Jisoo", "Lee Minho", "Park Sora", "Choi Dana", "Jung Haneul", "Kim Jisoo", "Han Yuri", "Oh Taemin", "Seo Jin",
+             "Yoon Ara", "Bae Noah", "Lim Eun"]
+    for i, name in enumerate(names, 1):
+        dept, hired = rng.randint(1, 5), (date(2015, 1, 1) + timedelta(days=rng.randint(0, 3000))).isoformat()
+        con.execute("INSERT INTO doctors VALUES (?,?,?,?,?)", (i, name, dept, hired, "2024-05-31" if i in (3, 8) else None))
+    for i in range(1, 401):
+        con.execute("INSERT INTO patients VALUES (?,?,?,?,?,?,?)", (
+            i, f"Patient {rng.randint(1, 330)}", rng.choice("FM"),
+            (date(1940, 1, 1) + timedelta(days=rng.randint(0, 30000))).isoformat(), rng.choice(["Seoul", "Busan", "Daegu", None]),
+            rng.choice([None] + [round(rng.uniform(140, 190), 1)] * 5), round(rng.uniform(40, 110), 1)))
+    diagnosis = 0
+    for i in range(1, 1501):
+        begun, ended = datetime(2023, 1, 1) + timedelta(minutes=rng.randint(0, 60 * 24 * 725)), None
+        if rng.random() >= 0.05:
+            ended = (begun + timedelta(minutes=rng.randint(15, 3000))).strftime(stamp)
+        con.execute("INSERT INTO visits VALUES (?,?,?,?,?,?,?)", (
+            i, rng.randint(1, 360), rng.randint(1, 12), begun.strftime(stamp), ended,
+            rng.choice(["outpatient", "inpatient", "emergency"]),
+            rng.choices(["treated", "referred", "no_show", "cancelled"], [7, 1, 1, 1])[0]))
+        for k in range(rng.randint(0, 3)):
+            diagnosis += 1
+            code = rng.choice(["I10", "I20", "I21", "E11", "J45", "M54", "C50"])
+            con.execute("INSERT INTO diagnoses VALUES (?,?,?,?)", (diagnosis, i, code, int(k == 0)))
+    for i in range(1, 16):
+        con.execute("INSERT INTO drugs VALUES (?,?,?)", (i, f"Drug {chr(64 + i)}", round(rng.uniform(2, 80), 2)))
+    prices = dict(con.execute("SELECT drug_id, list_price FROM drugs"))
+    for i in range(1, 2601):
+        drug, qty = rng.randint(1, 15), rng.randint(1, 10)
+        con.execute("INSERT INTO prescriptions VALUES (?,?,?,?,?)", (
+            i, rng.randint(1, 1500), drug, qty, round(prices[drug] * qty * rng.choice([1, 1, 0.9, 0.8]), 2)))
+    receipt = 0
+    for i in range(1, 1401):
+        currency = rng.choices(["KRW", "USD"], [8, 2])[0]
+        total = round(rng.uniform(20, 900) * (1300 if currency == "KRW" else 1), 2)
+        billed = date(2023, 1, 5) + timedelta(days=rng.randint(0, 720))
+        status = rng.choices(["paid", "open", "void"], [7, 2, 1])[0]
+        con.execute("INSERT INTO bills VALUES (?,?,?,?,?,?)", (i, i, currency, total, status, billed.isoformat()))
+        if status != "paid":
+            continue
+        for part in [1] if rng.random() < 0.7 else [0.5, 0.5]:
+            receipt += 1
+            con.execute("INSERT INTO receipts VALUES (?,?,?,?,?)", (
+                receipt, i, "payment", round(total * part, 2), (billed + timedelta(days=rng.randint(0, 40))).isoformat()))
+        if rng.random() < 0.1:
+            receipt += 1
+            con.execute("INSERT INTO receipts VALUES (?,?,?,?,?)", (
+                receipt, i, "refund", round(total * 0.3, 2), (billed + timedelta(days=50)).isoformat()))
+    ranges = {"mg/dL": (70, 200), "mmol/L": (3.5, 11), "%": (4, 12)}
+    for i in range(1, 2001):
+        test = rng.choice(["glucose", "hba1c", "ldl"])
+        unit = rng.choice(["mg/dL", "mmol/L"]) if test != "hba1c" else "%"
+        # The generator the items were written against drew a value in every unit before picking one.
+        value = None if rng.random() < 0.05 else round({u: rng.uniform(*r) for u, r in ranges.items()}[unit], 1)
+        con.execute("INSERT INTO lab_results VALUES (?,?,?,?,?,?)", (
+            i, rng.randint(1, 1500), test, value, unit,
+            (datetime(2023, 1, 1) + timedelta(minutes=rng.randint(0, 60 * 24 * 725))).strftime(stamp)))
+    for dept in range(1, 6):
+        for year in (2023, 2024):
+            for month in range(1, 13):
+                if not (dept == 5 and year == 2023 and month < 4):
+                    con.execute("INSERT INTO staffing VALUES (?,?,?)", (dept, f"{year}-{month:02d}", rng.randint(8, 40)))
+    con.commit()
+    con.close()
+    return path
+
+
+BUILDERS = {
+    "demo": build_demo_database,
+    "subscriptions": build_subscriptions_database,
+    "clinic": build_clinic_database,
+}
+
+
 @dataclass
 class Report:
     name: str
@@ -160,7 +287,7 @@ def open_service(home: Path, database: str) -> tuple[OntologyService, Path]:
     settings = replace(Settings.from_env(), home=home, store_path=home / "ontology.db", token=None, vault=None,
                        semantic_search=False, scan_tables=(), pii_columns=())
     path = home / f"{database}.sqlite"
-    (build_demo_database if database == "demo" else build_subscriptions_database)(path)
+    BUILDERS[database](path)
     svc = OntologyService(settings)
     svc.add_datasource(database, f"sqlite:///{path}")
     for review in DEMO_REVIEW if database == "demo" else ():

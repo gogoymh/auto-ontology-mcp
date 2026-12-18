@@ -1,6 +1,6 @@
 {
  "version": "1",
- "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them; 'blind2' holds pairs on the subscription-service database whose mistake kinds appear in no other set, also committed before any check for them.",
+ "description": "SQL that runs but answers wrongly, paired with the SQL that answers right. Every pair is executed and must return different results. 'dev' runs on the retail demo; 'holdout' runs on a subscription-service database built by sql_pitfalls.py and was written and committed before the checks in pitfalls.py existed. 'clean' lists correct SQL only, to count false alarms. 'blind' holds 17 pairs on the demo written by someone who never read the checks (AOM-234), committed before any check for them; 'blind2' holds pairs on the subscription-service database whose mistake kinds appear in no other set, also committed before any check for them. 'blind3' holds 29 pairs and 20 clean queries on a clinic database nobody had tuned a check for (AOM-257), committed before any check for them.",
  "sets": {
   "dev": {
    "database": "demo",
@@ -1223,6 +1223,316 @@
      "id": "avg_invoices_per_sub",
      "question": "Average number of invoices of subscriptions that have invoices",
      "sql": "SELECT AVG(n) FROM (SELECT subscription_id, COUNT(*) AS n FROM invoices GROUP BY subscription_id)"
+    }
+   ]
+  },
+  "blind3": {
+   "database": "clinic",
+   "pairs": [
+    {
+     "id": "mixed_currency",
+     "kind": "mixed_currency",
+     "question": "How much did we bill in total in 2024?",
+     "wrong": "SELECT SUM(total) FROM bills WHERE billed_on LIKE '2024%' AND status<>'void'",
+     "right": "SELECT currency, SUM(total) FROM bills WHERE billed_on LIKE '2024%' AND status<>'void' GROUP BY currency"
+    },
+    {
+     "id": "mixed_unit",
+     "kind": "mixed_unit",
+     "question": "Average glucose value",
+     "wrong": "SELECT AVG(value) FROM lab_results WHERE test_name='glucose'",
+     "right": "SELECT unit, AVG(value) FROM lab_results WHERE test_name='glucose' GROUP BY unit"
+    },
+    {
+     "id": "refund_added",
+     "kind": "refund_added",
+     "question": "Net cash received in KRW",
+     "wrong": "SELECT SUM(r.amount) FROM receipts r JOIN bills b ON b.bill_id=r.bill_id WHERE b.currency='KRW'",
+     "right": "SELECT SUM(CASE WHEN r.kind='refund' THEN -r.amount ELSE r.amount END) FROM receipts r JOIN bills b ON b.bill_id=r.bill_id WHERE b.currency='KRW'"
+    },
+    {
+     "id": "void_included",
+     "kind": "void_included",
+     "question": "Total billed in KRW excluding void bills",
+     "wrong": "SELECT SUM(total) FROM bills WHERE currency='KRW'",
+     "right": "SELECT SUM(total) FROM bills WHERE currency='KRW' AND status<>'void'"
+    },
+    {
+     "id": "fanout_receipts",
+     "kind": "fanout_receipts",
+     "question": "Total billed amount in USD for bills with a receipt",
+     "wrong": "SELECT SUM(b.total) FROM bills b JOIN receipts r ON r.bill_id=b.bill_id WHERE b.currency='USD'",
+     "right": "SELECT SUM(b.total) FROM bills b WHERE b.currency='USD' AND EXISTS(SELECT 1 FROM receipts r WHERE r.bill_id=b.bill_id)"
+    },
+    {
+     "id": "datetime_eq_date",
+     "kind": "datetime_eq_date",
+     "question": "Visits on 2024-03-05",
+     "wrong": "SELECT COUNT(*) FROM visits WHERE checked_in='2024-03-05'",
+     "right": "SELECT COUNT(*) FROM visits WHERE date(checked_in)='2024-03-05'"
+    },
+    {
+     "id": "datetime_between",
+     "kind": "datetime_between",
+     "question": "Visits in March 2024",
+     "wrong": "SELECT COUNT(*) FROM visits WHERE checked_in BETWEEN '2024-03-01' AND '2024-03-31'",
+     "right": "SELECT COUNT(*) FROM visits WHERE checked_in>='2024-03-01' AND checked_in<'2024-04-01'"
+    },
+    {
+     "id": "not_in_like",
+     "kind": "not_in_like",
+     "question": "Patients never diagnosed with I10",
+     "wrong": "SELECT COUNT(DISTINCT v.patient_id) FROM visits v JOIN diagnoses d ON d.visit_id=v.visit_id WHERE d.code<>'I10'",
+     "right": "SELECT COUNT(*) FROM patients p WHERE NOT EXISTS(SELECT 1 FROM visits v JOIN diagnoses d ON d.visit_id=v.visit_id WHERE v.patient_id=p.patient_id AND d.code='I10')"
+    },
+    {
+     "id": "and_same_row",
+     "kind": "and_same_row",
+     "question": "Patients diagnosed with both I10 and E11",
+     "wrong": "SELECT COUNT(DISTINCT v.patient_id) FROM visits v JOIN diagnoses d ON d.visit_id=v.visit_id WHERE d.code IN('I10','E11')",
+     "right": "SELECT COUNT(*) FROM (SELECT v.patient_id FROM visits v JOIN diagnoses d ON d.visit_id=v.visit_id WHERE d.code IN('I10','E11') GROUP BY 1 HAVING COUNT(DISTINCT d.code)=2)"
+    },
+    {
+     "id": "age_year_diff",
+     "kind": "age_year_diff",
+     "question": "Patients aged 65 or older on 2024-06-30",
+     "wrong": "SELECT COUNT(*) FROM patients WHERE 2024-CAST(substr(birth_date,1,4) AS INTEGER)>=65",
+     "right": "SELECT COUNT(*) FROM patients WHERE birth_date<='1959-06-30'"
+    },
+    {
+     "id": "inner_drops_zero",
+     "kind": "inner_drops_zero",
+     "question": "Number of doctors in every department, including departments with none",
+     "wrong": "SELECT d.dept_name, COUNT(*) FROM departments d JOIN doctors x ON x.dept_id=d.dept_id GROUP BY d.dept_id",
+     "right": "SELECT d.dept_name, COUNT(x.doctor_id) FROM departments d LEFT JOIN doctors x ON x.dept_id=d.dept_id GROUP BY d.dept_id"
+    },
+    {
+     "id": "neq_null",
+     "kind": "neq_null",
+     "question": "Patients not from Seoul",
+     "wrong": "SELECT COUNT(*) FROM patients WHERE region<>'Seoul'",
+     "right": "SELECT COUNT(*) FROM patients WHERE region<>'Seoul' OR region IS NULL"
+    },
+    {
+     "id": "int_div",
+     "kind": "int_div",
+     "question": "Share of visits that were no-shows",
+     "wrong": "SELECT SUM(outcome='no_show')/COUNT(*) FROM visits",
+     "right": "SELECT 1.0*SUM(outcome='no_show')/COUNT(*) FROM visits"
+    },
+    {
+     "id": "same_name_group",
+     "kind": "same_name_group",
+     "question": "Visits per doctor",
+     "wrong": "SELECT d.full_name, COUNT(*) FROM visits v JOIN doctors d ON d.doctor_id=v.doctor_id GROUP BY d.full_name",
+     "right": "SELECT d.doctor_id, d.full_name, COUNT(*) FROM visits v JOIN doctors d ON d.doctor_id=v.doctor_id GROUP BY d.doctor_id"
+    },
+    {
+     "id": "duration_day_floor",
+     "kind": "duration_day_floor",
+     "question": "Average length of stay in hours",
+     "wrong": "SELECT AVG(strftime('%H',checked_out)-strftime('%H',checked_in)) FROM visits WHERE checked_out IS NOT NULL",
+     "right": "SELECT AVG((julianday(checked_out)-julianday(checked_in))*24) FROM visits WHERE checked_out IS NOT NULL"
+    },
+    {
+     "id": "list_price_rev",
+     "kind": "list_price_rev",
+     "question": "Drug revenue",
+     "wrong": "SELECT SUM(p.qty*d.list_price) FROM prescriptions p JOIN drugs d ON d.drug_id=p.drug_id",
+     "right": "SELECT SUM(charged) FROM prescriptions"
+    },
+    {
+     "id": "charged_times_qty",
+     "kind": "charged_times_qty",
+     "question": "Drug revenue by drug",
+     "wrong": "SELECT drug_id, SUM(qty*charged) FROM prescriptions GROUP BY 1",
+     "right": "SELECT drug_id, SUM(charged) FROM prescriptions GROUP BY 1"
+    },
+    {
+     "id": "snapshot_sum",
+     "kind": "snapshot_sum",
+     "question": "Headcount of Cardiology in 2024",
+     "wrong": "SELECT SUM(s.headcount) FROM staffing s JOIN departments d ON d.dept_id=s.dept_id WHERE d.dept_name='Cardiology' AND s.month LIKE '2024%'",
+     "right": "SELECT AVG(s.headcount) FROM staffing s JOIN departments d ON d.dept_id=s.dept_id WHERE d.dept_name='Cardiology' AND s.month LIKE '2024%'"
+    },
+    {
+     "id": "budget_fanout",
+     "kind": "budget_fanout",
+     "question": "Total annual budget of departments that have doctors",
+     "wrong": "SELECT SUM(d.annual_budget) FROM departments d JOIN doctors x ON x.dept_id=d.dept_id",
+     "right": "SELECT SUM(annual_budget) FROM departments WHERE dept_id IN(SELECT dept_id FROM doctors)"
+    },
+    {
+     "id": "month_no_year",
+     "kind": "month_no_year",
+     "question": "Visits per month trend",
+     "wrong": "SELECT strftime('%m',checked_in), COUNT(*) FROM visits GROUP BY 1",
+     "right": "SELECT strftime('%Y-%m',checked_in), COUNT(*) FROM visits GROUP BY 1"
+    },
+    {
+     "id": "first_visit_year",
+     "kind": "first_visit_year",
+     "question": "New patients in 2024 (first visit)",
+     "wrong": "SELECT COUNT(DISTINCT patient_id) FROM visits WHERE checked_in LIKE '2024%'",
+     "right": "SELECT COUNT(*) FROM (SELECT patient_id, MIN(checked_in) m FROM visits GROUP BY 1) WHERE m LIKE '2024%'"
+    },
+    {
+     "id": "wrong_date_col",
+     "kind": "wrong_date_col",
+     "question": "Cash received in 2024",
+     "wrong": "SELECT SUM(r.amount) FROM receipts r JOIN bills b ON b.bill_id=r.bill_id WHERE b.billed_on LIKE '2024%' AND r.kind='payment' AND b.currency='KRW'",
+     "right": "SELECT SUM(r.amount) FROM receipts r JOIN bills b ON b.bill_id=r.bill_id WHERE r.received_on LIKE '2024%' AND r.kind='payment' AND b.currency='KRW'"
+    },
+    {
+     "id": "active_doctors",
+     "kind": "active_doctors",
+     "question": "Doctors currently working",
+     "wrong": "SELECT COUNT(*) FROM doctors",
+     "right": "SELECT COUNT(*) FROM doctors WHERE left_on IS NULL"
+    },
+    {
+     "id": "primary_dx",
+     "kind": "primary_dx",
+     "question": "Visits by primary diagnosis code",
+     "wrong": "SELECT code, COUNT(*) FROM diagnoses GROUP BY 1",
+     "right": "SELECT code, COUNT(*) FROM diagnoses WHERE is_primary=1 GROUP BY 1"
+    },
+    {
+     "id": "latest_by_max_id",
+     "kind": "latest_by_max_id",
+     "question": "Latest glucose value per patient",
+     "wrong": "SELECT v.patient_id, l.value FROM lab_results l JOIN visits v ON v.visit_id=l.visit_id WHERE l.test_name='glucose' AND l.unit='mg/dL' GROUP BY v.patient_id",
+     "right": "SELECT patient_id, value FROM (SELECT v.patient_id, l.value, ROW_NUMBER() OVER (PARTITION BY v.patient_id ORDER BY l.taken_at DESC) n FROM lab_results l JOIN visits v ON v.visit_id=l.visit_id WHERE l.test_name='glucose' AND l.unit='mg/dL') WHERE n=1"
+    },
+    {
+     "id": "bmi_units",
+     "kind": "bmi_units",
+     "question": "Average BMI",
+     "wrong": "SELECT AVG(weight_kg/(height_cm*height_cm)) FROM patients WHERE height_cm IS NOT NULL",
+     "right": "SELECT AVG(weight_kg/((height_cm/100)*(height_cm/100))) FROM patients WHERE height_cm IS NOT NULL"
+    },
+    {
+     "id": "ko_emergency",
+     "kind": "ko_emergency",
+     "question": "2024년 응급 방문 환자 수",
+     "wrong": "SELECT COUNT(*) FROM visits WHERE visit_type='emergency' AND checked_in LIKE '2024%'",
+     "right": "SELECT COUNT(DISTINCT patient_id) FROM visits WHERE visit_type='emergency' AND checked_in LIKE '2024%'"
+    },
+    {
+     "id": "ko_top3",
+     "kind": "ko_top3",
+     "question": "진료과별 매출 상위 3개 약",
+     "wrong": "SELECT d.dept_id, p.drug_id, SUM(p.charged) s FROM prescriptions p JOIN visits v ON v.visit_id=p.visit_id JOIN doctors d ON d.doctor_id=v.doctor_id GROUP BY 1,2 ORDER BY s DESC LIMIT 3",
+     "right": "SELECT * FROM (SELECT d.dept_id, p.drug_id, SUM(p.charged) s, ROW_NUMBER() OVER(PARTITION BY d.dept_id ORDER BY SUM(p.charged) DESC) n FROM prescriptions p JOIN visits v ON v.visit_id=p.visit_id JOIN doctors d ON d.doctor_id=v.doctor_id GROUP BY 1,2) WHERE n<=3"
+    },
+    {
+     "id": "yoy_partial",
+     "kind": "yoy_partial",
+     "question": "Percent growth in visits from 2023 to 2024",
+     "wrong": "SELECT 100.0*(SUM(checked_in LIKE '2024%')-SUM(checked_in LIKE '2023%'))/SUM(checked_in LIKE '2024%') FROM visits",
+     "right": "SELECT 100.0*(SUM(checked_in LIKE '2024%')-SUM(checked_in LIKE '2023%'))/SUM(checked_in LIKE '2023%') FROM visits"
+    }
+   ],
+   "clean": [
+    {
+     "id": "visits_by_type",
+     "question": "Visits by type",
+     "sql": "SELECT visit_type, COUNT(*) FROM visits GROUP BY 1"
+    },
+    {
+     "id": "patients_by_region",
+     "question": "Patients by region",
+     "sql": "SELECT COALESCE(region,'unknown'), COUNT(*) FROM patients GROUP BY 1"
+    },
+    {
+     "id": "average_weight_by_sex",
+     "question": "Average weight by sex",
+     "sql": "SELECT sex, AVG(weight_kg) FROM patients GROUP BY sex"
+    },
+    {
+     "id": "doctors_hired_per_year",
+     "question": "Doctors hired per year",
+     "sql": "SELECT substr(hired_on,1,4) y, COUNT(*) FROM doctors GROUP BY 1 ORDER BY 1"
+    },
+    {
+     "id": "billed_krw_per_department_in_2024",
+     "question": "Billed KRW per department in 2024",
+     "sql": "SELECT dp.dept_name, SUM(b.total) FROM bills b JOIN visits v ON v.visit_id=b.visit_id JOIN doctors d ON d.doctor_id=v.doctor_id JOIN departments dp ON dp.dept_id=d.dept_id WHERE b.currency='KRW' AND b.status<>'void' AND b.billed_on LIKE '2024%' GROUP BY dp.dept_id, dp.dept_name"
+    },
+    {
+     "id": "highest_hba1c_value",
+     "question": "Highest hba1c value",
+     "sql": "SELECT MAX(value) FROM lab_results WHERE test_name='hba1c'"
+    },
+    {
+     "id": "how_many_visits_are_still_open",
+     "question": "How many visits are still open",
+     "sql": "SELECT COUNT(*) FROM visits WHERE checked_out IS NULL"
+    },
+    {
+     "id": "total_quantity_per_drug",
+     "question": "Total quantity per drug",
+     "sql": "SELECT d.drug_name, SUM(p.qty) FROM prescriptions p JOIN drugs d ON d.drug_id=p.drug_id GROUP BY d.drug_id, d.drug_name ORDER BY 2 DESC"
+    },
+    {
+     "id": "top_5_drugs_by_revenue",
+     "question": "Top 5 drugs by revenue",
+     "sql": "SELECT d.drug_name, SUM(p.charged) s FROM prescriptions p JOIN drugs d ON d.drug_id=p.drug_id GROUP BY d.drug_id, d.drug_name ORDER BY s DESC LIMIT 5"
+    },
+    {
+     "id": "average_headcount_by_department",
+     "question": "Average headcount by department",
+     "sql": "SELECT dept_id, AVG(headcount) FROM staffing GROUP BY 1"
+    },
+    {
+     "id": "number_of_diagnoses_per_visit_on_average",
+     "question": "Number of diagnoses per visit on average",
+     "sql": "SELECT AVG(n) FROM (SELECT v.visit_id, COUNT(d.diagnosis_id) n FROM visits v LEFT JOIN diagnoses d ON d.visit_id=v.visit_id GROUP BY v.visit_id)"
+    },
+    {
+     "id": "refund_rate_by_month",
+     "question": "Refund rate by month",
+     "sql": "SELECT strftime('%Y-%m',received_on) m, 1.0*SUM(kind='refund')/COUNT(*) FROM receipts GROUP BY 1"
+    },
+    {
+     "id": "largest_bill_per_currency",
+     "question": "Largest bill per currency",
+     "sql": "SELECT currency, MAX(total) FROM bills GROUP BY currency"
+    },
+    {
+     "id": "ko_monthly_visits",
+     "question": "2024년 월별 방문 건수",
+     "sql": "SELECT substr(checked_in,1,7) m, COUNT(*) FROM visits WHERE checked_in>='2024-01-01' AND checked_in<'2025-01-01' GROUP BY 1 ORDER BY 1"
+    },
+    {
+     "id": "unpaid_bills_count",
+     "question": "Unpaid bills count",
+     "sql": "SELECT COUNT(*) FROM bills WHERE status='open'"
+    },
+    {
+     "id": "visits_by_weekday",
+     "question": "Visits by weekday",
+     "sql": "SELECT strftime('%w',checked_in) d, COUNT(*) FROM visits GROUP BY 1 ORDER BY 1"
+    },
+    {
+     "id": "budget_per_doctor_by_department",
+     "question": "Budget per doctor by department",
+     "sql": "SELECT dp.dept_name, dp.annual_budget/COUNT(d.doctor_id) FROM departments dp JOIN doctors d ON d.dept_id=dp.dept_id GROUP BY dp.dept_id, dp.dept_name, dp.annual_budget"
+    },
+    {
+     "id": "share_of_emergency_visits",
+     "question": "Share of emergency visits",
+     "sql": "SELECT AVG(CASE WHEN visit_type='emergency' THEN 1.0 ELSE 0 END) FROM visits"
+    },
+    {
+     "id": "cumulative_visits_by_month",
+     "question": "Cumulative visits by month",
+     "sql": "SELECT m, SUM(n) OVER (ORDER BY m) FROM (SELECT strftime('%Y-%m',checked_in) m, COUNT(*) n FROM visits GROUP BY 1)"
+    },
+    {
+     "id": "doctors_with_the_most_visits",
+     "question": "Doctors with the most visits",
+     "sql": "SELECT d.doctor_id, d.full_name, COUNT(*) n FROM visits v JOIN doctors d ON d.doctor_id=v.doctor_id GROUP BY d.doctor_id, d.full_name ORDER BY n DESC LIMIT 3"
     }
    ]
   }
