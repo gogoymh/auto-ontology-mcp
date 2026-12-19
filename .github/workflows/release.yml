@@ -1,6 +1,19 @@
 name: release
 
+run-name: ${{ format('Release {0} {1}', inputs.tag || github.ref_name, inputs.commit || github.sha) }}
+concurrency: release-${{ inputs.tag || github.ref_name }}
+
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing annotated version tag
+        required: true
+        type: string
+      commit:
+        description: Expected full commit SHA
+        required: true
+        type: string
   push:
     tags:
       - "v*"
@@ -11,25 +24,50 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      EXPECTED: ${{ inputs.commit || github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       # checkout replaces the pushed annotated tag with a lightweight one; restore the real tag objects.
       - run: git fetch --force --tags origin
+      - name: Check out recovery target
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ && "$RELEASE_TAG" =~ ^v[0-9][0-9A-Za-z.-]*$ ]]
+          remote=$(git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG^{}" | cut -f1)
+          test "$remote" = "$EXPECTED"
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$EXPECTED"
+          git checkout --detach "$EXPECTED"
       - uses: astral-sh/setup-uv@v10.4.0
       - name: Verify tag matches package version
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          TAG_VERSION="${RELEASE_TAG#v}"
           PKG_VERSION="$(uv run python -c 'import auto_ontology_mcp; print(auto_ontology_mcp.__version__)')"
           if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match package version $PKG_VERSION" >&2
+            echo "Tag $RELEASE_TAG does not match package version $PKG_VERSION" >&2
             exit 1
           fi
       - run: uv sync
+      - name: Install zsh
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zsh
+          zsh --version
       - run: uv run pytest -q
       - run: scripts/check.sh
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" --generate-notes --verify-tag
+        run: |
+          remote=$(git ls-remote origin "refs/tags/$RELEASE_TAG^{}" | cut -f1)
+          if [[ -z "$remote" && "$GITHUB_EVENT_NAME" = push ]]; then
+            remote=$(git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG" | cut -f1)
+          fi
+          test "$remote" = "$(git rev-parse HEAD)"
+          if ! gh release view "$RELEASE_TAG" >/dev/null; then
+            gh release create "$RELEASE_TAG" --generate-notes --verify-tag
+          fi
