@@ -615,15 +615,16 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
         limit: Annotated[int, Field(ge=1, le=50, description="Maximum ranked hits to return (1-50).")] = 10,
         authorized: Annotated[bool, Field(description="Set true to return only authorized facts and exclude unverified or disputed hits.")] = False,
     ) -> dict[str, Any]:
-        """Run BM25 full-text, compound-substring, and optional local hybrid vector search across knowledge store passages, Term bodies, and sources. Use when searching inside stored prose or quotes; use search_ontology to search structured schema catalogs across any datasource, and get_source to inspect everything from one source. Strips Korean particles, falls back to any-word matching, and fuses local embeddings via RRF when the semantic extra is installed. Returns ranked snippets, disputed warnings, Obsidian [[links]], fts_query, and a SQL example."""
+        """Run BM25 full-text, compound-substring, and optional local hybrid vector search across knowledge store passages, Term bodies, and sources. Use when searching inside stored prose or quotes; use search_ontology to search structured schema catalogs across any datasource, and get_source to inspect everything from one source. Strips Korean particles, falls back to any-word matching, and fuses local embeddings via RRF when the semantic extra is installed. Passage hits include truncated and passage_ref for reopening the full text with get_source. Returns ranked snippets, disputed warnings, Obsidian [[links]], fts_query, and a SQL example."""
         return svc.knowledge.search_text(query, list(kinds) if kinds else None, limit, source, term, authorized=authorized)
 
     @tool(READ, title="Inspect a knowledge source and provenance")
     def get_source(
         source: Annotated[str, Field(description="Source id (e.g. '3' or 'source:3') or a substring of its title.")],
+        passage_ref: Annotated[str | None, Field(description="Passage reference from search_text. Requires a numeric source id.")] = None,
     ) -> dict[str, Any]:
-        """Retrieve one knowledge source by id or title substring together with its Obsidian original path and every item derived from it (entity records, concepts, relations, and passages). Use to cite provenance or audit what a document contributed; use search_text to find sources by content and describe_table for physical database tables. Fails if no source matches or multiple titles match ambiguously."""
-        return svc.knowledge.get_source(source)
+        """Retrieve one knowledge source by id or title substring together with its Obsidian original path and every item derived from it (entity records, concepts, relations, and passages). Use to cite provenance or audit what a document contributed; use search_text to find sources by content and describe_table for physical database tables. With passage_ref, return the full matching passage, source metadata, current fact status and warnings. Search again if the reference is unavailable."""
+        return svc.knowledge.get_source(source, passage_ref)
 
     @tool(READ, title="List Terms in a datasource")
     def list_terms(
