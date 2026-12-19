@@ -35,3 +35,44 @@ async def test_recorded_versions(tmp_path, reverse, overlap):
         result = await call("read_fact", entity="Contract", keys={"name": "C7"}, field="amount", valid_at="2026-01-15", known_at="2026-01-31T00:00:00Z")
         assert result["status"] == "unknown" and result["unknown_history"]
         assert [f["evidence"] for f in result["facts"]] == ["C7 100"]
+
+
+async def test_ontology_anything_record_time_ingest(settings):
+    # Ontology Anything's contract 1.6 retains the CSV columns alongside row metadata.
+    start = "2026-01-05T00:00:00Z"
+    correction = "2026-02-10T00:00:00Z"
+    first_quote = f"C7,100,2026-01-01,{start},{correction}"
+    second_quote = f"C7,120,2026-01-01,{correction},"
+    rows = [
+        dict(name="C7", amount=100, recorded_at=start, _recorded_at=start,
+             superseded_at=correction, _superseded_at=correction,
+             _locator="row 2", _evidence=first_quote),
+        dict(name="C7", amount=120, recorded_at=correction, _recorded_at=correction,
+             _locator="row 3", _evidence=second_quote),
+    ]
+    columns = {"name": "text", "amount": "integer", "valid_from": "date",
+               "recorded_at": "datetime", "superseded_at": "datetime"}
+    payload = {
+        "meta": {"contract": "auto-ontology-mcp", "contract_version": "1.6"},
+        "source": {"title": "contracts.csv"},
+        "entities": [{"name": "Contract", "keys": ["name"],
+                      "columns": [{"name": k, "type": v} for k, v in columns.items()]}],
+        "records": [{"entity": "Contract", "records": [
+            dict(row, valid_from="2026-01-01", _valid_from="2026-01-01") for row in rows
+        ]}],
+    }
+    async with Client(build_server(settings, OntologyService(settings))) as client:
+        for _ in range(2):
+            await client.call_tool("ingest_ontology_anything", {"payload": json.dumps(payload)})
+        for stamp, expected in [
+            ("2026-01-31T00:00:00Z", (100, "contracts.csv", "row 2", first_quote)),
+            (correction, (120, "contracts.csv", "row 3", second_quote)),
+        ]:
+            response = await client.call_tool("read_fact", {
+                "entity": "Contract", "keys": {"name": "C7"}, "field": "amount",
+                "valid_at": "2026-01-15", "known_at": stamp,
+            })
+            result = json.loads(response.content[0].text)
+            assert result["status"] == "confirmed"
+            assert [(f["value"], f["source"], f["locator"], f["evidence"])
+                    for f in result["facts"]] == [expected]

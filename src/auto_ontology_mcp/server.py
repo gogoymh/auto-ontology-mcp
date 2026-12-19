@@ -487,7 +487,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             list[dict[str, Any]],
             Field(
                 description="List of record objects mapping column names to values. Strings like '12,000원' or '2026/10/03' are normalized; "
-                "ref columns accept an id, name (auto-created when create_missing_refs=true), or object. Optional per record: id (update row), _locator, _evidence, _note, _source."
+                "ref columns accept an id, name (auto-created when create_missing_refs=true), or object. Optional per record: id (update row), _locator, _evidence, _note, _source. _recorded_at is when the source recorded the value and _superseded_at is when it corrected it."
             ),
         ],
         source: SourceArg = None,
@@ -949,7 +949,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
     # ------------------------------------------------ Ontology Trilogy (share)
     @tool(WRITE_DESTRUCTIVE, title="Ingest Ontology Anything output")
     def ingest_ontology_anything(
-        payload: Annotated[str, Field(description="JSON printed by 'ontology-anything -f auto_ontology_mcp': source, entities, records, concepts, passages, glossary, held.")],
+        payload: Annotated[str, Field(description="JSON printed by 'ontology-anything extract <file> -f auto_ontology_mcp': source, entities, records, concepts, passages, glossary, held.")],
     ) -> dict[str, Any]:
         """Import Ontology Anything's extraction into the knowledge store: defines entities, upserts records, saves concepts and replaces the source's passages. Re-sending the same document is deduplicated; a revised one records a change event (then call revalidate_impacted with its source_id). Keys match the current record, not superseded or retracted ones; an older value is never written back over it but listed in stale_facts (apply a real change with edit_records supersede). Returns what was stored, held facts, the rule audit, and warnings when a vault note could not be linked."""
         return trilogy.ingest_ontology_anything(svc, trilogy.parse_payload(payload, "ontology_anything"))

@@ -49,6 +49,10 @@
 > auto-ontology-mcp trilogy ingest alpha.json
 > ```
 >
+> For a folder extracted without `--merge`, send each JSON Lines entry's `ontology` object to `ingest_ontology_anything` in a separate call. Each file keeps its own source. With `--source-uri`, its URI includes its relative path. With `--merge`, the combined document uses the single source title and URI you supply. For vault notes with the same filename, the shortest vault path keeps the short name (for example, `Meeting`), and the others use their vault paths without the extension (for example, `Archive/Meeting`).
+>
+> Each record version can carry its own location and quote. `_recorded_at` is when the source recorded that value, and `_superseded_at` is the first instant it no longer held that value. To retrieve the cited value, call `read_fact` with the entity, all natural-key columns in `keys`, the field, the date the value applies (`valid_at`) and the timestamp at which the source knew it (`known_at`).
+>
 > Send what the store already knows back the other way: export it with `--known-entities` and give the one file to both flags, so the next extraction uses your entity and relation types and reuses the names and keys you saved. Only current records are listed there; superseded and retracted ones go to `retired_entities` with their successor, and a re-extracted old value comes back in `stale_facts` instead of overwriting the current fact. Add `--records` to carry every row with its status and history to another store through `trilogy ingest`.
 >
 > ```bash
@@ -841,7 +845,7 @@ auto-ontology-mcp index-vault [--path P] [--exclude GLOB] [--dry-run]   index AU
 auto-ontology-mcp import NAME ontology.yaml
 auto-ontology-mcp remove NAME
 auto-ontology-mcp config               print client configuration snippets
-auto-ontology-mcp trilogy ingest oa.json          load 'ontology-anything -f auto_ontology_mcp' output
+auto-ontology-mcp trilogy ingest oa.json          load 'ontology-anything extract <file> -f auto_ontology_mcp' output
 auto-ontology-mcp trilogy apply-lean lean.json    apply mappings proved in Meta Ontology Lean
 auto-ontology-mcp impact --table orders --revalidate   re-run only the golden queries and reports a change touches
 auto-ontology-mcp audit-rules --entity Person     records that break an entity's rules
