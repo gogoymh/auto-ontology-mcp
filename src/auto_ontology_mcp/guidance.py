@@ -29,7 +29,8 @@ verified example queries for the Terms you will use.
 6. validate_sql with the user's question, fix every error, take warnings seriously (fan-out, near-miss literals, \
 unverified joins, percent-vs-fraction, NOT IN over a column with NULLs, filters that drop NULL rows or turn \
 a LEFT JOIN inner). A value the question names from a short closed list must not be dropped, swapped for \
-another value of that list, or extended with a list value the question did not name.
+another value of that list, or extended with a list value the question did not name. For an explicit negative state \
+such as "not approved", check that the rows satisfy the suggested predicate (for example, approved = FALSE).
 7. run_sql with the user's question. Check the rows against the question before you answer, \
 show the SQL, and mention truncation and any uncertified (draft) Terms you relied on.
 8. check_answer(answer, query_id) with the answer you drafted: when it returns ok=false, the answer \

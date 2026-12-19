@@ -3380,6 +3380,111 @@ def wrong_date_column(q: Query) -> Iterator[Finding]:
         return
 
 
+# Match the negated event in the question separately from the completed event in the catalog.
+_STATE_EVENTS = (
+    ("returned", "반납", "returned"),
+    ("completed|finished", "완료", "completed|finished|completion"),
+    ("approved", "승인", "approved|approval"),
+    ("waived", "면제", "waived|waiver"),
+    ("applied", "적용", "applied|application"),
+    ("paid", "결제|지급", "paid|payment"),
+    ("processed", "처리", "processed"),
+    ("shipped", "배송|발송", "shipped|shipment"),
+)
+_STATE_PATTERNS = [
+    (re.compile(rf"\b(?:un|not\s+(?:(?:yet|been)\s+)*)(?:{event})\b|"
+                rf"미\s*(?:{ko})|(?:{ko})(?:되지|하지|받지)\s*않[가-힣]*", re.I),
+     re.compile(rf"\b(?:{terms})\b|(?:{ko})", re.I))
+    for event, ko, terms in _STATE_EVENTS
+]
+
+
+def _state_filter(col: dict[str, Any], concept: re.Pattern) -> str | None:
+    if col.get("pii"):
+        return None
+    dtype = str(col.get("data_type", "")).upper()
+    wording = (col["name"] + " " + (col.get("description") or "")).replace("_", " ").lower()
+    if re.search(r"\b(?:not|never|expected|scheduled|planned|due|deadline|required)\b|예정|기한", wording):
+        return None
+    if "BOOL" in dtype:
+        return "= FALSE"
+    values = {str(v) for v in _sample_list(col) if v is not None}
+    name = col["name"].lower().replace("_", " ")
+    flag_name = re.sub(r"^(?:is|was|has been) | (?:flag|yn)$", "", name)
+    flag = concept.fullmatch(flag_name) or re.search(r"\b(?:flag|boolean)\b", col.get("description") or "", re.I)
+    if flag and _coarse_type(dtype) == "BIGINT" and values == {"0", "1"} and (
+        _number(col.get("min_value")) == 0 and _number(col.get("max_value")) == 1
+    ):
+        return "= 0"
+    if (_null_share(col) or 0) > 0 and (
+        "DATE" in dtype or "TIME" in dtype or
+        (is_text_type(dtype) and values and all(_iso_day(v) for v in values))
+    ):
+        return "IS NULL"
+    return None
+
+
+def _opposite_state(term: exp.Expression, column: exp.Column, predicate: str) -> bool:
+    """Recognize only direct tests of the positive state. Other uses need interpretation."""
+    if predicate == "IS NULL":
+        inner = _unparen(term.this) if isinstance(term, exp.Not) else None
+        return isinstance(inner, exp.Is) and inner.this is column and isinstance(inner.expression, exp.Null)
+    if term is column:
+        return True
+    if isinstance(term, (exp.EQ, exp.Is, exp.NEQ)):
+        value = term.expression if term.this is column else term.this if term.expression is column else None
+        if isinstance(value, (exp.Boolean, exp.Literal)) and not value.is_string:
+            return str(value.this).lower() in ({"0", "false"} if isinstance(term, exp.NEQ) else {"1", "true"})
+    return False
+
+
+def negative_state(q: Query) -> Iterator[Finding]:
+    matches = [(m, catalog) for question, catalog in _STATE_PATTERNS if (m := question.search(q.question))]
+    if len(matches) != 1:
+        return
+    phrase, concept = matches[0]
+    # Follow the actual FROM chain. Sibling scalar queries and unused CTEs do not select these rows.
+    chain = []
+    scope = q.scope_of.get(id(q.tree))
+    while scope and isinstance(scope.expression, exp.Select) and len(chain) <= MAX_DEPTH:
+        select = scope.expression
+        sources = _from_sources(select)
+        if len(sources) != 1:
+            return
+        chain.append(select)
+        source = scope.sources.get(sources[0])
+        if isinstance(source, exp.Table):
+            break
+        scope = source if isinstance(source, Scope) else None
+    else:
+        return
+    candidates = [c for c in _table_columns(q, source.name).values()
+                  if concept.search(c["name"].replace("_", " ")) or concept.search(c.get("description") or "")]
+    if len(candidates) != 1:
+        return
+    col = candidates[0]
+    predicate = _state_filter(col, concept)
+    if not predicate:
+        return
+    for select in chain:
+        where = select.args.get("where")
+        for term in _conjuncts(where.this) if where else ():
+            for node in term.find_all(exp.Column):
+                if node.find_ancestor(exp.Select) is not select:
+                    continue
+                meta = _column_meta(q, node)
+                if meta and _name(meta) == _name(col) and not _opposite_state(term, node, predicate):
+                    return
+        # Conditional aggregates may already count just the requested rows.
+        for agg in _own(select, exp.AggFunc, exp.Filter):
+            if not isinstance(agg, exp.Filter) and not agg.find(exp.If, exp.Case):
+                continue
+            if any(_name(meta) == _name(col) for node in agg.find_all(exp.Column)
+                   if node.find_ancestor(exp.Select) is select and (meta := _column_meta(q, node))):
+                return
+    yield Finding("negative_state", f"The question asks for '{phrase.group()}'. Filter rows with {_name(col)} {predicate}.")
+
+
 def named_flag(q: Query) -> Iterator[Finding]:
     """A flag the question names (primary, for credit, 학점) that the query never reads."""
     if not q.question:
@@ -3785,6 +3890,7 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     first_without_min,
     current_without_end,
     wrong_date_column,
+    negative_state,
     named_flag,
     dropped_status,
     age_from_year,

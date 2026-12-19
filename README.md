@@ -102,6 +102,7 @@ Text-to-SQL fails quietly. The query runs, a number comes back, and nothing says
 | Sums a product price after joining to order lines and inflates the total | Gets a fan-out warning for the one-to-many join |
 | Sums a product's order lines and counts its tags in one SELECT, so each line is counted once per tag | Is told that order lines and tags meet only at the product, and to aggregate each in its own subquery |
 | Links two tables because both point to the same parent (an order line and a product tag of the same product) | Hears from `find_join_path` and `check_answerable` that the path only meets at the product and does not say which row belongs to which |
+| Counts all repairs when asked for “unfinished repairs” | With a question in English or Korean and one catalog-backed state column, `validate_sql` and `run_sql` warn about a missing or reversed filter and suggest a predicate such as `completed_at IS NULL`. |
 | Writes `WHERE id NOT IN (SELECT manager_id FROM employees)` and gets no rows, because the CEO has no manager | `validate_sql` says 25% of `manager_id` is NULL, so `NOT IN` is never true, and gives the `NOT EXISTS` form |
 | Writes "1 shipment of 587 units" beside rows that hold 17,999 and 9,550,743 | `check_answer` flags 587 as a figure the rows do not hold, before the answer is sent |
 | Answers "return on ad spend" with whatever revenue column it finds | Hears from `check_answerable` that nothing covers ad spend, and says so |
@@ -768,7 +769,8 @@ A wrong answer without an error is the worst kind. `benchmarks/sql_pitfalls.py` 
 | blind2: the holdout schema, only mistake kinds no other set has | 18 of 18 | 2 of 18 | 0 of 38 correct queries |
 | blind3: a clinic schema, committed before any check for it | 29 of 29 | 9 of 29 | 0 of 49 correct queries |
 | blind4: a school schema, a third of the questions in Korean, committed before any check for it | 22 of 22 | 5 of 22 | 0 of 43 correct queries |
-| blind5: a library schema, written after the checks by someone who had not read them | 9 of 18 | 6 of 18 (first run) | 0 of 30 correct queries |
+| blind5: a library schema, written after the checks by someone who had not read them | 12 of 18 (9 before the negative-state check) | 6 of 18 (first run) | 0 of 30 correct queries |
+| negative_state: a repair schema committed before the negative-state check | 12 of 12 | 0 of 12 | 0 of 12 correct queries |
 | blind6: a trail-permit schema, committed before the list-value check | 6 of 6 | 0 of 6 | 0 of 15 correct queries |
 
 The "before" column shows each set's original score. dev and holdout once read 100% and 93% while the blind set, new SQL on the same demo, scored 18%: the checks knew the items, not the mistakes. blind3 and blind4 were written on new schemas before any check for them and now score 100% with no false alarms (before: 9 of 29 with 1 false alarm on 49 correct queries, and 5 of 22 with 2 false alarms on 43 correct queries). That score does not carry over to a schema the checks were not aimed at. blind5 was written after those checks, on a library schema, by someone who had not read them. The first run caught 6 of 18 wrong queries with 0 false alarms on 30 correct queries (mean 69.1 ms on that run). The current checks catch 9 of 18 with 0 false alarms, and CI requires at least 50% recall on blind5. Every new check starts with benchmark items committed ahead of it (see CONTRIBUTING), CI gates each set on its own, and a test fails if a blind item's id or SQL appears in the source.
