@@ -3224,11 +3224,13 @@ class Knowledge:
             "provenance": f"join {table}._source_id = sources.id to cite where a record came from",
         }
 
-    def get_source(self, source: Any) -> dict[str, Any]:
+    def get_source(self, source: Any, passage_ref: str | None = None) -> dict[str, Any]:
         ds = self.ds(create=False)
         if ds is None or not self.path.exists():
             raise KnowledgeError("The knowledge store is empty.")
         with self._write() as con:
+            if passage_ref is not None:
+                return self.index.open_passage(con, ds, source, passage_ref)
             if isinstance(source, (int,)) or str(source).removeprefix("source:").isdigit():
                 row = con.execute(f"SELECT * FROM {SOURCES_TABLE} WHERE id = ?", (int(str(source).removeprefix("source:")),)).fetchone()
             else:
