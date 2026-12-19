@@ -35,3 +35,12 @@ def test_vault_notes_go_through_index_vault_first():
     assert "index_vault first, then search_text" in text and "never copy vault notes into save_passages" in text
     assert "index_vault" in KNOWLEDGE_RULES
     assert "index_vault" not in server_instructions({"answer"})
+
+
+def test_ontology_anything_record_time_guidance():
+    for groups in ({"share"}, {"knowledge"}, {"share", "knowledge"}, {"answer"}):
+        text = server_instructions(groups)
+        for term in ("ontology-anything extract <file> -f auto_ontology_mcp", "JSON Lines"):
+            assert (term in text) == ("share" in groups)
+        for term in ("read_fact", "valid_at", "known_at", "_recorded_at", "_superseded_at"):
+            assert (term in text) == ("knowledge" in groups)
