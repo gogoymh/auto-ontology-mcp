@@ -21,6 +21,7 @@ found by a LIKE pass that runs next to the FTS query.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -1381,10 +1382,39 @@ class TextIndex:
         return hits
 
     @staticmethod
+    def _passage_ref(row: sqlite3.Row) -> str:
+        fields = [row[key] for key in ("source_id", "id", "kind", "title", "heading", "locator", "text")]
+        version = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+        return f"{row['id']}:{version}"
+
+    def open_passage(self, con, ds, source: str, reference: str) -> dict[str, Any]:
+        error = KnowledgeError("Passage reference unavailable. Run search_text again.")
+        if not isinstance(source, str) or not re.fullmatch(r"(?:source:)?[0-9]+", source):
+            raise error
+        match = re.fullmatch(r"([1-9][0-9]{0,18}):[0-9a-f]{64}", reference)
+        if not match:
+            raise error
+        con.execute("BEGIN")
+        row = con.execute(
+            f"""SELECT p.*, s.title, s.original, s.uri FROM {PASSAGES} p
+                JOIN sources s ON s.id = p.source_id WHERE p.source_id = ? AND p.id = ?""",
+            (source.removeprefix("source:").lstrip("0"), match[1]),
+        ).fetchone()
+        if row is None or self._passage_ref(row) != reference:
+            raise error
+        passage = {"kind": "passage", "passage_kind": row["kind"], "passage_id": row["id"],
+                   "source_id": row["source_id"], "heading": row["heading"], "locator": row["locator"],
+                   "text": row["text"], "passage_ref": reference}
+        _, warnings = self._apply_governance(con, ds, [passage])
+        return {"source": {"id": row["source_id"], "title": row["title"], "uri": row["uri"],
+                           "original": row["original"]}, "passage": passage, "warnings": warnings}
+
+    @staticmethod
     def _passage_hit(r, snip: str, score: float, match: str) -> dict[str, Any]:
         hit: dict[str, Any] = {
             "kind": "passage", "passage_id": r["id"], "source_id": r["source_id"], "source": r["title"],
             "passage_kind": r["kind"], "snippet": snip, "score": round(score, 4), "match": match,
+            "truncated": len(r["text"]) > 600, "passage_ref": TextIndex._passage_ref(r),
             "text": r["text"] if len(r["text"]) <= 600 else r["text"][:600] + "…",
         }
         for key in ("heading", "locator"):

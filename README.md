@@ -563,6 +563,17 @@ The server runs no file watcher. For a document the model saved, the model reads
 
 `search_text` searches passages, Term definitions and bodies, and sources with SQLite FTS5 (bm25 ranking), and returns snippets, headings, the Terms each passage is about and a link to the original. Words match with their Korean particles (기억 finds 기억을) and inside compounds (곡선 finds 망각곡선을).
 
+Passage hits include `truncated`, which is true when the text exceeds 600 characters. To read or cite a full passage, reopen the reference returned by the search:
+
+```python
+hit = search_text("spaced repetition", kinds=["passage"])["hits"][0]
+result = get_source(str(hit["source_id"]), passage_ref=hit["passage_ref"])
+quote = result["passage"]["text"]
+```
+
+Check the returned fact status and warnings before citing. If the passage changed or disappeared, search again to review the current evidence.
+
+
 The same data is in tables next to your records, so SQL can combine them: `terms`, `term_relations` (walk chains with `WITH RECURSIVE`), `term_sources`, `passages`, `passage_terms`, and the indexes `passages_fts`, `terms_fts` and `sources_fts`:
 
 ```sql
