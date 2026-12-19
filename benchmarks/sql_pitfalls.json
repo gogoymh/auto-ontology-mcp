@@ -2102,6 +2102,102 @@
     "correct_queries": 15,
     "commit": "e56841c"
    }
+  },
+  "negative_state": {
+   "database": "repairs",
+   "pairs": [
+    {
+     "id": "completion_0_omit",
+     "kind": "negative_state",
+     "question": "Count unfinished repairs?",
+     "wrong": "SELECT COUNT(*) FROM repairs",
+     "right": "SELECT COUNT(*) FROM repairs WHERE completed_at IS NULL"
+    },
+    {
+     "id": "completion_0_reverse",
+     "kind": "negative_state",
+     "question": "미완료 수리 건수?",
+     "wrong": "SELECT COUNT(*) FROM repairs WHERE completed_at IS NOT NULL",
+     "right": "SELECT COUNT(*) FROM repairs WHERE completed_at IS NULL"
+    },
+    {
+     "id": "completion_1_omit",
+     "kind": "negative_state",
+     "question": "Total hours for unfinished repairs?",
+     "wrong": "SELECT SUM(hours) FROM repairs",
+     "right": "SELECT SUM(hours) FROM repairs WHERE completed_at IS NULL"
+    },
+    {
+     "id": "completion_1_reverse",
+     "kind": "negative_state",
+     "question": "미완료 수리 시간 합계?",
+     "wrong": "SELECT SUM(hours) FROM repairs WHERE completed_at IS NOT NULL",
+     "right": "SELECT SUM(hours) FROM repairs WHERE completed_at IS NULL"
+    },
+    {
+     "id": "completion_2_omit",
+     "kind": "negative_state",
+     "question": "List IDs of unfinished repairs?",
+     "wrong": "SELECT id FROM repairs",
+     "right": "SELECT id FROM repairs WHERE completed_at IS NULL"
+    },
+    {
+     "id": "completion_2_reverse",
+     "kind": "negative_state",
+     "question": "미완료 수리 번호?",
+     "wrong": "SELECT id FROM repairs WHERE completed_at IS NOT NULL",
+     "right": "SELECT id FROM repairs WHERE completed_at IS NULL"
+    },
+    {
+     "id": "approval_0_omit",
+     "kind": "negative_state",
+     "question": "Count unapproved repairs?",
+     "wrong": "SELECT COUNT(*) FROM repairs",
+     "right": "SELECT COUNT(*) FROM repairs WHERE approved = 0"
+    },
+    {
+     "id": "approval_0_reverse",
+     "kind": "negative_state",
+     "question": "미승인 수리 건수?",
+     "wrong": "SELECT COUNT(*) FROM repairs WHERE approved = 1",
+     "right": "SELECT COUNT(*) FROM repairs WHERE approved = 0"
+    },
+    {
+     "id": "approval_1_omit",
+     "kind": "negative_state",
+     "question": "Total hours for unapproved repairs?",
+     "wrong": "SELECT SUM(hours) FROM repairs",
+     "right": "SELECT SUM(hours) FROM repairs WHERE approved = 0"
+    },
+    {
+     "id": "approval_1_reverse",
+     "kind": "negative_state",
+     "question": "미승인 수리 시간 합계?",
+     "wrong": "SELECT SUM(hours) FROM repairs WHERE approved = 1",
+     "right": "SELECT SUM(hours) FROM repairs WHERE approved = 0"
+    },
+    {
+     "id": "approval_2_omit",
+     "kind": "negative_state",
+     "question": "List IDs of unapproved repairs?",
+     "wrong": "SELECT id FROM repairs",
+     "right": "SELECT id FROM repairs WHERE approved = 0"
+    },
+    {
+     "id": "approval_2_reverse",
+     "kind": "negative_state",
+     "question": "미승인 수리 번호?",
+     "wrong": "SELECT id FROM repairs WHERE approved = 1",
+     "right": "SELECT id FROM repairs WHERE approved = 0"
+    }
+   ],
+   "clean": [],
+   "first_contact": {
+    "caught": 0,
+    "pairs": 12,
+    "false_alarms": 0,
+    "correct_queries": 12
+   }
   }
  }
 }
