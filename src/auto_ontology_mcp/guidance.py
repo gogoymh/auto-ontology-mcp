@@ -98,11 +98,14 @@ version and the withdrawn fact), so a plain SUM or COUNT counts them: for what i
 _status NOT IN ('superseded', 'retracted') (status on term_relations and passages) or pass \
 current=true to run_sql; for a past date, filter _valid_from and _valid_until. validate_sql warns \
 when a query reads them with neither.
+_recorded_at is when the source recorded a value and _superseded_at is when it corrected that value.
+Call read_fact with the complete natural key, field, valid_at (the date the value applies) and known_at
+(the timestamp at which the source knew the value).
 
 """
 _SHARE = """\
-Ontology Trilogy: ingest_ontology_anything takes the JSON of 'ontology-anything -f \
-auto_ontology_mcp' as is (a same document is deduplicated, a revised one returns its source_id \
+Ontology Trilogy: ingest_ontology_anything takes the JSON of 'ontology-anything extract <file> -f \
+auto_ontology_mcp'. For folder output without --merge, pass only the ontology object from each JSON Lines entry, one file per call. A single file can be passed as is (a same document is deduplicated, a revised one returns its source_id \
 for revalidate_impacted; a vault note extracted with --vault-root is then already_modeled for \
 index_vault, and warnings says when its note is not in this vault); apply_lean_mappings takes the mappings proved in Meta Ontology Lean \
 and reports mapping and live-data verification apart. Check joins_skipped and fact_conflicts \
