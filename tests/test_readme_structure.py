@@ -20,6 +20,7 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HTML_ATTR_LINK_RE = re.compile(r"""\b(?:href|src|srcset)=["']([^"']+)["']""")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->\n?", re.S)
 SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
@@ -118,9 +119,35 @@ def test_readme_total_and_intro_length():
     readme = _read("README.md")
     assert len(readme) <= 55_000, f"README.md is {len(readme)} chars (limit 55,000)"
     assert "\n## " in readme, "README.md must have level-2 headings"
-    intro = readme.split("\n## ", 1)[0]
+    intro = HTML_COMMENT_RE.sub("", readme.split("\n## ", 1)[0])
     assert len(intro) <= 3_000, (
         f"README.md intro before first '## ' is {len(intro)} chars (limit 3,000)"
+    )
+
+
+def test_ontology_trilogy_is_first_section_above_why():
+    readme = _read("README.md")
+    h2_headings = [
+        _strip_heading_markup(m.group(2))
+        for _, line in _iter_non_code_lines(readme)
+        if (m := HEADING_RE.match(line)) and m.group(1) == "##"
+    ]
+    assert h2_headings, "README.md must have level-2 headings"
+    assert h2_headings[0] == "The Ontology Trilogy", (
+        f"First '##' heading in README.md must be 'The Ontology Trilogy', got {h2_headings[0]!r}"
+    )
+    assert "Why" in h2_headings, "README.md must contain '## Why'"
+    assert h2_headings.index("The Ontology Trilogy") < h2_headings.index("Why")
+
+    start_idx = readme.index("<!-- ontology-trilogy:start -->")
+    end_idx = readme.index("<!-- ontology-trilogy:end -->")
+    details_idx = readme.index(
+        "<summary><b>Extracting files with Ontology Anything (I → III) and applying Lean mappings (II → III)</b></summary>"
+    )
+    details_close_idx = readme.index("</details>", details_idx)
+    why_idx = readme.index("\n## Why\n")
+    assert start_idx < end_idx < details_idx < details_close_idx < why_idx, (
+        "The Ontology Trilogy marker block and its companion <details> block must appear above '## Why'"
     )
 
 
