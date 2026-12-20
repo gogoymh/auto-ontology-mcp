@@ -36,7 +36,7 @@ such as "not approved", check that the rows satisfy the suggested predicate (for
 With the question it also warns about a strict bound written inclusive or the reverse ("more than 50" as >= 50), \
 a filter on another date column than the one the question names, a count or anti-join on another table than the one \
 the question names, a dimension joined through another table than the question's, and a full name matched by \
-one of its words (LIKE 'Alice%' for "Alice Nguyen").
+one of its words (LIKE 'Alice%' for "Alice Nguyen"). When it returns corrected_sql, the server already rewrote a COUNT/SUM/AVG fan-out to aggregate each one-side row once and validated the result: run corrected_sql instead of fixing that warning by hand. No corrected_sql (sibling branches, nested or cross-source fan-out, set operations, window functions, SELECT DISTINCT, mixed many-side aggregates) means fix the fan-out yourself.
 7. run_sql with the user's question. Check the rows against the question before you answer, \
 show the SQL, and mention truncation and any uncertified (draft) Terms you relied on.
 8. check_answer(answer, query_id) with the answer you drafted: when it returns ok=false, the answer \

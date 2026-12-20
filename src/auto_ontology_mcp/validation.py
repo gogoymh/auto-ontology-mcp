@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import numbers
 import re
 from dataclasses import dataclass
@@ -19,11 +20,13 @@ from typing import Any, Callable
 import sqlglot
 from sqlglot import exp
 
-from . import pitfalls, provenance, structure
+from . import fanout_fix, pitfalls, provenance, structure
 from .naming import compact
 from .sqlcheck import (
     Analysis, PhysicalColumn, SqlGuardError, analyze, guard_readonly, guard_sources, pinned_literal_scopes,
 )
+
+log = logging.getLogger(__name__)
 
 CLOSE_MATCH_CUTOFF = 0.6
 LOW_CARD_THRESHOLD = 200
@@ -198,14 +201,16 @@ class Validator:
 
     # ------------------------------------------------------------------- main
     def validate(
-        self, sql: str, *, probe: bool = True, scale: bool = False, question: str | None = None, current: bool = False
+        self, sql: str, *, probe: bool = True, scale: bool = False, question: str | None = None, current: bool = False,
+        correct: bool = True,
     ) -> dict[str, Any]:
         """Check *sql*. probe runs every data probe (literals, scale, dry run); scale runs only the
         min/max probes behind the percent-vs-fraction checks; question lets those checks compare the
         percentages the question states with the numbers in the query, and warns when the query
         shows no sign of a year, window, top-N, ordering, share, scale or distinctness it states.
         current says the query will run on current facts only, so superseded and retracted
-        knowledge rows are not warned about."""
+        knowledge rows are not warned about. correct adds corrected_sql and corrections when a
+        direct fan-out has a rule-based rewrite that validates clean (see fanout_fix)."""
         errors: list[str] = []
         warnings: list[str] = []
         notes: list[str] = []
@@ -243,7 +248,8 @@ class Validator:
                 errors.append(f"Table {schema + '.' if schema else ''}{table} is not in the catalog.")
 
         fanned = self._check_joins(analysis, errors, warnings, notes, probe)
-        self._check_fanout(analysis, fanned, warnings)
+        flagged = self._check_fanout(analysis, fanned, warnings)
+        direct_fanout = sum(1 for w in warnings if w.startswith("Fan-out"))
         self._check_branch_fanout(analysis, fanned, warnings)
         self._check_list_columns(analysis, warnings)
         if analysis.qualified:
@@ -285,13 +291,47 @@ class Validator:
             notes.append(
                 "Columns outside the semantic layer (no Term maps them): " + ", ".join(grounding["unmodeled_columns"][:10])
             )
-        return {
+        result = {
             "valid": not errors,
             "errors": errors,
             "warnings": warnings,
             "notes": notes,
             "grounding": grounding,
         }
+        # Only the plain fan-out _check_fanout reports has a rewrite: any other Fan-out warning
+        # (sibling branch, nested) means the query keeps its warning and no corrected_sql.
+        if correct and flagged and not errors and analysis.qualified and not self.cross_source and (
+            sum(1 for w in warnings if w.startswith("Fan-out")) == direct_fanout
+        ):
+            self._add_correction(analysis, flagged, result, probe=probe)
+        return result
+
+    def _add_correction(
+        self, analysis: Analysis, flagged: list[tuple[exp.Expression, tuple[str, str]]], result: dict[str, Any], *, probe: bool
+    ) -> None:
+        """Put the fan-out rewrite in *result* when it validates without errors and without any
+        Fan-out warning (and, with *probe*, passes the dry run that validation runs)."""
+
+        def columns_of(schema: str, table: str) -> list[dict[str, Any]]:
+            rows = [c for k, c in self.cols.items() if k[1] == table.casefold() and (not schema or k[0] == schema.casefold())]
+            return rows or [c for k, c in self.cols.items() if k[1] == table.casefold()]
+
+        try:
+            fixed = fanout_fix.correct(analysis.tree, flagged, columns_of, self.dialect)
+        except Exception as exc:  # noqa: BLE001 - a failed rewrite only means no corrected_sql
+            log.warning("fanout_fix: rewrite failed: %s", exc)
+            return
+        if fixed is None:
+            return
+        tree, applied = fixed
+        sql = tree.sql(dialect=self.dialect)
+        again = self.validate(sql, probe=probe, correct=False)
+        if not again["valid"] or any(w.startswith("Fan-out") for w in again["warnings"]):
+            log.info("fanout_fix: corrected SQL rejected on re-validation: %s", again["errors"] or again["warnings"])
+            return
+        log.info("fanout_fix: corrected SQL with %s", ", ".join(a["rule"] for a in applied))
+        result["corrected_sql"] = sql
+        result["corrections"] = applied
 
     def _explain_qualify_error(self, message: str) -> str:
         names = sorted({c["name"] for c in self.catalog_columns})
@@ -546,9 +586,14 @@ class Validator:
         return best
 
     # ---------------------------------------------------------------- fan-out
-    def _check_fanout(self, analysis: Analysis, fanned: set[tuple[tuple[str, str], tuple[str, str]]], warnings: list[str]) -> None:
+    def _check_fanout(
+        self, analysis: Analysis, fanned: set[tuple[tuple[str, str], tuple[str, str]]], warnings: list[str]
+    ) -> list[tuple[exp.Expression, tuple[str, str]]]:
+        """Warn about aggregates of one-side columns under a one-to-many join; return each warned
+        aggregate's AST node with its one-side table, for the rewrite in fanout_fix."""
+        flagged: list[tuple[exp.Expression, tuple[str, str]]] = []
         if not fanned:
-            return
+            return flagged
         for agg in analysis.aggregates:
             if agg["distinct"] or not agg["columns"]:
                 continue
@@ -590,6 +635,9 @@ class Validator:
                                 f"{many_side[1]} row. Aggregate {many_side[1]} first (subquery/CTE) or aggregate at "
                                 f"{one_side[1]} grain."
                             )
+                        if agg.get("node") is not None:
+                            flagged.append((agg["node"], one_side))
+        return flagged
 
     def _check_branch_fanout(
         self, analysis: Analysis, fanned: set[tuple[tuple[str, str], tuple[str, str]]], warnings: list[str]

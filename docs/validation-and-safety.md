@@ -31,6 +31,21 @@ After matching entities, `check_answerable` and `find_join_path` verify how the 
 - **Expression-aware fan-out**: Fan-out is judged on what is actually aggregated. `SUM(products.unit_price)` after joining `products` to `order_lines` is flagged because `products` sits on the one side, whereas `SUM(order_lines.quantity * products.unit_cost)` or `SUM(CASE WHEN orders.status = 'Shipped' THEN order_lines.line_total END)` is accepted because each summand is evaluated per `order_lines` row.
 - **Two one-to-many branches (chasm trap)**: Aggregating two independent one-to-many branches of the same parent in a single `SELECT` (for example, summing a product's order lines and counting its tags at once) is flagged unless the query groups by the other branch (such as revenue grouped by tag), prompting separate pre-aggregated subqueries.
 
+### Corrected SQL for a direct fan-out (`corrected_sql`)
+
+When the only fan-out is the direct kind above (a one-side column aggregated under a one-to-many join), `validate_sql` also returns `corrected_sql` and `corrections` (each applied rule with the aggregate it rewrote), and `next_step` says to run `corrected_sql` with `run_sql`. `run_sql` never rewrites a query on its own. The rewrite is built on the parsed query and rendered in the datasource dialect, from a closed list of rules:
+
+| Aggregate | Rule | Rewrite |
+| --- | --- | --- |
+| `COUNT(o.c)`, `c` the key or a unique column | `count_distinct` | `COUNT(DISTINCT o.c)` |
+| `COUNT(<expression over o>)`, single-column key `k` | `count_distinct_key` | `COUNT(DISTINCT CASE WHEN <expression> IS NOT NULL THEN o.k END)` |
+| `SUM`, `AVG`, or `COUNT` under a composite key | `distinct_one_side_rows` | The original `FROM`, `JOIN` and `WHERE` select the `DISTINCT` group values and one-side keys in a subquery; the one-side table is joined back on its key and aggregated, with `GROUP BY`, `HAVING`, `ORDER BY` and `LIMIT` carried over |
+| `MIN`, `MAX` | none | A repeated row does not change them |
+
+`distinct_one_side_rows` is used only when every aggregate of that `SELECT` reads the one side alone. The key is the one side's primary key (composite keys included), or else a unique column that holds no NULLs.
+
+The server checks its own rewrite: `corrected_sql` is returned only when it validates again with no error and no `Fan-out` warning, and passes the dry run when probes are on. It is left out, and the warning stays as it was, for set operations, window functions, `SELECT DISTINCT`, a many-side aggregate in the same `SELECT` as a `SUM`/`AVG` fan-out, a sibling-branch or nested (CTE or subquery) fan-out, a cross-source query, a one side with neither a primary key nor a unique column, a one side an outer join can null-extend, `ROLLUP` or `GROUPING SETS`, and any other shape whose equivalence the rules cannot show. `tests/test_fanout_correction.py` compares every rule against the one-side answer computed in Python, on 240 random SQLite datasets.
+
 ### Dropped question conditions and the five question checks
 
 When `question` (in English or Korean) is passed to `validate_sql` or `run_sql`, the server checks for conditions stated in the question that the SQL omits or reverses:
