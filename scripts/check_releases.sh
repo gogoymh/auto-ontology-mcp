@@ -27,7 +27,7 @@ case "${1:-}" in
     git cat-file -e "HEAD:$wf" || { echo "HEAD has no $wf"; exit 1; }
     body=$(git show "HEAD:$wf")
     grep -Eq '^\s+- "v\*"' <<<"$body" || { echo "$wf does not trigger on v* tags"; exit 1; }
-    grep -q 'gh release create "${GITHUB_REF_NAME}"' <<<"$body" || { echo "$wf does not create a release"; exit 1; }
+    grep -q 'gh release create "$RELEASE_TAG"' <<<"$body" || { echo "$wf does not create a release"; exit 1; }
     grep -q 'contents: write' <<<"$body" || { echo "$wf lacks contents: write"; exit 1; }
     # Run the workflow's own version guard against the next patch tag to show it passes only when versions match.
     pkg=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/auto_ontology_mcp/__init__.py)
@@ -37,7 +37,7 @@ case "${1:-}" in
     for tag in "v$pkg:0" "v0.0.0-not-this:1"; do
       name=${tag%:*}; want=${tag##*:}
       set +e
-      ( GITHUB_REF_NAME=$name; PKG_VERSION=$pkg; eval "$guard" ) >/dev/null 2>&1
+      ( RELEASE_TAG=$name; PKG_VERSION=$pkg; eval "$guard" ) >/dev/null 2>&1
       got=$?
       set -e
       [ $((got != 0)) = "$want" ] || { echo "version guard gave $got for $name"; exit 1; }
@@ -71,10 +71,25 @@ case "${1:-}" in
   auto)
     tag=${2:?tag required}
     author=$(gh release view "$tag" --json author --jq .author.login) || { echo "no Release for $tag"; exit 1; }
-    case "$author" in github-actions*|app/github-actions) ;; *) echo "Release $tag was created by $author, not the workflow"; exit 1 ;; esac
-    run=$(gh run list --workflow release.yml --branch "$tag" --json conclusion --jq '.[0].conclusion')
-    [ "$run" = success ] || { echo "release workflow run for $tag: ${run:-none}"; exit 1; }
-    echo "ok: $tag released by $author (workflow $run)"
+    case "$author" in 'github-actions[bot]'|app/github-actions) ;; *) echo "Unexpected release author: $author"; exit 1 ;; esac
+    sha=$(git ls-remote origin "refs/tags/$tag^{}" | cut -f1)
+    if [[ -z "$sha" ]]; then sha=$(git ls-remote --exit-code origin "refs/tags/$tag" | cut -f1); fi
+    run=${AOM_RELEASE_RUN_ID:-}
+    runs='repos/{owner}/{repo}/actions/workflows/release.yml/runs'
+    if [[ -z "$run" ]]; then
+      run=$(gh api -X GET "$runs" -f branch="$tag" -f event=push -f head_sha="$sha" -f status=success --jq '.workflow_runs[0].id // empty')
+      if [[ -z "$run" ]]; then
+        run=$(gh api --paginate -X GET "$runs" -f branch=main -f event=workflow_dispatch -f status=success |
+          jq -sr --arg title "Release $tag $sha" '[.[].workflow_runs[] | select(.display_title == $title)][0].id // empty')
+      fi
+    fi
+    [[ "$run" =~ ^[0-9]+$ ]]
+    gh api "repos/{owner}/{repo}/actions/runs/$run" |
+      jq -e --arg id "$run" --arg tag "$tag" --arg sha "$sha" '
+        (.id|tostring) == $id and .path == ".github/workflows/release.yml" and
+        .status == "completed" and .conclusion == "success" and
+        ((.event == "push" and .head_branch == $tag and .head_sha == $sha) or
+         (.event == "workflow_dispatch" and .head_branch == "main" and .display_title == ("Release " + $tag + " " + $sha)))'
     ;;
   glama)
     desc=$(curl -fsSL "https://glama.ai/mcp/servers/gogoymh/auto-ontology-mcp/badges/score.svg?t=$(date +%s)" | sed -n 's:.*<desc>\(.*\)</desc>.*:\1:p')
