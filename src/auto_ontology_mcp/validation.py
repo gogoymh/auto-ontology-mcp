@@ -91,8 +91,10 @@ class Validator:
         run: Callable[[str], list[list[Any]]],
         builtin_tables: list[tuple[str, str]] | None = None,
         history: Callable[[str], Any] | None = None,
+        cross_source: bool = False,
     ) -> None:
         self.dialect = dialect
+        self.cross_source = cross_source
         # The knowledge store's retired-row counts per table (one probe each, cached per call).
         self.history = history
         self.catalog_columns = catalog_columns
@@ -328,13 +330,24 @@ class Validator:
             )
 
         for a, b, _origin in analysis.joins:
-            key = frozenset({(a.table, a.column), (b.table, b.column)})
+            key = frozenset({
+                (a.schema.casefold(), a.table.casefold(), a.column.casefold()),
+                (b.schema.casefold(), b.table.casefold(), b.column.casefold()),
+            })
             if key in seen:
                 continue
             seen.add(key)
             ca, cb = self._col(a), self._col(b)
             label = f"{a.table}.{a.column} = {b.table}.{b.column}"
             if not ca or not cb:
+                continue
+            if self.cross_source and (ca.get("schema_name") or "").casefold() != (cb.get("schema_name") or "").casefold():
+                ca_u = bool(ca.get("is_unique")) or structure._is_single_key(ca)
+                cb_u = bool(cb.get("is_unique")) or structure._is_single_key(cb)
+                if ca_u and not cb_u:
+                    fanned.add(((ca.get("schema_name") or "", ca["table_name"]), (cb.get("schema_name") or "", cb["table_name"])))
+                elif cb_u and not ca_u:
+                    fanned.add(((cb.get("schema_name") or "", cb["table_name"]), (ca.get("schema_name") or "", ca["table_name"])))
                 continue
             from_attribute = self.attribute_joins().get(
                 frozenset({(a.table.casefold(), a.column.casefold()), (b.table.casefold(), b.column.casefold())})
@@ -543,25 +556,38 @@ class Validator:
             values = agg.get("value_columns") or agg["columns"]
             for col in values:
                 for one_side, many_side in fanned:
-                    if any(v.table.casefold() == many_side[1].casefold() for v in values):
+                    if any(
+                        v.table.casefold() == many_side[1].casefold()
+                        and (not v.schema or not many_side[0] or v.schema.casefold() == many_side[0].casefold())
+                        for v in values
+                    ):
                         continue  # the value is computed per row of the many side (qty * unit_cost): no fan-out
                     if self._one_row_per_key(analysis, agg, many_side[1], one_side[1]):
                         continue  # WHERE line_no = 1 keeps one many-side row per join key
                     one_key = (one_side[0].casefold(), one_side[1].casefold())
                     many_key = (many_side[0].casefold(), many_side[1].casefold())
                     same_table = col.table.casefold() == one_side[1].casefold() and (
-                        not col.schema or col.schema.casefold() == one_side[0].casefold()
+                        not col.schema or not one_side[0] or col.schema.casefold() == one_side[0].casefold()
                     )
-                    in_scope = (one_key in scope or one_side[1].casefold() in {t for _, t in scope}) and (
-                        many_key in scope or many_side[1].casefold() in {t for _, t in scope}
-                    )
-                    if same_table and in_scope:
-                        warnings.append(
-                            f"Fan-out: {agg['sql']} aggregates {one_side[1]}.{col.column}, but {one_side[1]} is joined "
-                            f"one-to-many to {many_side[1]}, so each {one_side[1]} row is counted once per matching "
-                            f"{many_side[1]} row. Aggregate {many_side[1]} first (subquery/CTE) or aggregate at "
-                            f"{one_side[1]} grain."
+                    if one_side[0] and many_side[0]:
+                        in_scope = (one_key in scope) and (many_key in scope)
+                    else:
+                        in_scope = (one_key in scope or one_side[1].casefold() in {t for _, t in scope}) and (
+                            many_key in scope or many_side[1].casefold() in {t for _, t in scope}
                         )
+                    if same_table and in_scope:
+                        if self.cross_source and one_side[0].casefold() != many_side[0].casefold():
+                            warnings.append(
+                                f"Fan-out: {agg['sql']} aggregates {one_side[1]}.{col.column}, and {one_side[1]} rows repeat "
+                                f"for each {many_side[1]} row under this join. Aggregate {many_side[1]} first, then join."
+                            )
+                        else:
+                            warnings.append(
+                                f"Fan-out: {agg['sql']} aggregates {one_side[1]}.{col.column}, but {one_side[1]} is joined "
+                                f"one-to-many to {many_side[1]}, so each {one_side[1]} row is counted once per matching "
+                                f"{many_side[1]} row. Aggregate {many_side[1]} first (subquery/CTE) or aggregate at "
+                                f"{one_side[1]} grain."
+                            )
 
     def _check_branch_fanout(
         self, analysis: Analysis, fanned: set[tuple[tuple[str, str], tuple[str, str]]], warnings: list[str]
@@ -669,14 +695,15 @@ class Validator:
             if not col or col.get("pii"):
                 continue  # a PII column's values are never probed: a match would confirm one
             for value in f["values"][:10]:
-                key = (col["id"], f["op"], value)
+                key = (col["id"], f["op"], value, bool(f.get("negated")))
                 if key in checked:
                     continue
                 checked.add(key)
                 if f["op"] in ("LIKE", "ILIKE"):
-                    self._check_like(col, value, f["op"], warnings)
+                    if not f.get("negated"):
+                        self._check_like(col, value, f["op"], warnings)
                 elif f["op"] in ("EQ", "IN"):
-                    self._check_equals(col, value, warnings)
+                    self._check_equals(col, value, warnings, negated=bool(f.get("negated")))
 
     def _check_list_columns(self, analysis: Analysis, warnings: list[str]) -> None:
         """= or IN against a column whose values are lists ('vegan, nut-free') only matches whole lists."""
@@ -695,7 +722,7 @@ class Validator:
                 f"'{sep}', '{sep}{item.replace(' ', '')}{sep}') > 0."
             )
 
-    def _check_equals(self, col: dict[str, Any], value: str, warnings: list[str]) -> None:
+    def _check_equals(self, col: dict[str, Any], value: str, warnings: list[str], *, negated: bool = False) -> None:
         where = exp.EQ(this=qcol(col["name"]), expression=literal(value))
         try:
             if self._probe(exp.select(exp.Literal.number(1)).from_(self._table_expr(col)).where(where).limit(1)):
@@ -707,7 +734,7 @@ class Validator:
         if suggestions:
             note = " They are stored as numbers: compare without quotes." if all(_is_number(s) for s in suggestions) else ""
             warnings.append(f"No row has {name} = '{value}'. Close real values: {', '.join(repr(s) for s in suggestions)}.{note}")
-        else:
+        elif not negated:
             warnings.append(f"No row has {name} = '{value}', and no similar value was found. An empty result may be correct; use lookup_values to check.")
 
     def _check_like(self, col: dict[str, Any], pattern: str, op: str, warnings: list[str]) -> None:

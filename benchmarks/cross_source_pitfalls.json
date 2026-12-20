@@ -1,0 +1,434 @@
+{
+  "version": "1",
+  "description": "Cross-source SQL that runs across SQLite, CSV files and the knowledge store but answers wrongly, paired with the SQL that answers right. Every pair is executed on read-only attached SQLite databases and must return different results. 'dev' runs on commerce (SQLite) + targets (CSV) + knowledge; 'unseen' runs on logistics (SQLite) + rates (CSV) + knowledge and is never used to tune checks.",
+  "sets": {
+    "dev": {
+      "suite": "commerce_suite",
+      "first_contact": {
+        "caught": 2,
+        "pairs": 22,
+        "false_alarms": 0,
+        "correct_queries": 42,
+        "commit": "f8766dc"
+      },
+      "after_unification": {
+        "caught": 21,
+        "pairs": 22,
+        "false_alarms": 0,
+        "correct_queries": 42
+      },
+      "pairs": [
+        {
+          "id": "xs_null_comparison",
+          "kind": "null_comparison",
+          "question": "How many unshipped orders exist in quota regions?",
+          "wrong": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.shipped_at = NULL",
+          "right": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.shipped_at IS NULL"
+        },
+        {
+          "id": "xs_not_in_null",
+          "kind": "not_in_null",
+          "question": "How many customers in quota regions never referred another customer?",
+          "wrong": "SELECT COUNT(*) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE c.customer_id NOT IN (SELECT referrer_id FROM commerce.customers)",
+          "right": "SELECT COUNT(*) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE c.customer_id NOT IN (SELECT referrer_id FROM commerce.customers WHERE referrer_id IS NOT NULL)"
+        },
+        {
+          "id": "xs_negative_filter_null",
+          "kind": "negative_filter_null",
+          "question": "How many customers in quota regions are not in the Gold tier?",
+          "wrong": "SELECT COUNT(*) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE c.tier <> 'Gold'",
+          "right": "SELECT COUNT(*) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE c.tier <> 'Gold' OR c.tier IS NULL"
+        },
+        {
+          "id": "xs_integer_division",
+          "kind": "integer_division",
+          "question": "Share of orders in quota regions that are completed",
+          "wrong": "SELECT SUM(CASE WHEN o.status = 'completed' THEN 1 ELSE 0 END) / COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code",
+          "right": "SELECT CAST(SUM(CASE WHEN o.status = 'completed' THEN 1 ELSE 0 END) AS REAL) / COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code"
+        },
+        {
+          "id": "xs_outer_join_where",
+          "kind": "outer_join_filter",
+          "question": "All customers in quota regions with their promo waiver amount if any",
+          "wrong": "SELECT c.customer_id, COALESCE(w.waiver_usd, 0) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code LEFT JOIN knowledge.customer_waivers w ON w.customer_id = c.customer_id AND w._status NOT IN ('superseded', 'retracted') WHERE w.reason = 'promo' ORDER BY c.customer_id",
+          "right": "SELECT c.customer_id, COALESCE(w.waiver_usd, 0) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code LEFT JOIN knowledge.customer_waivers w ON w.customer_id = c.customer_id AND w._status NOT IN ('superseded', 'retracted') AND w.reason = 'promo' ORDER BY c.customer_id"
+        },
+        {
+          "id": "xs_outer_join_count_star",
+          "kind": "outer_join_count_star",
+          "question": "Completed USD order count per customer in quota regions including customers with zero orders",
+          "wrong": "SELECT c.customer_id, COUNT(*) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code LEFT JOIN commerce.orders o ON o.customer_id = c.customer_id AND o.status = 'completed' AND o.currency = 'USD' GROUP BY c.customer_id ORDER BY c.customer_id",
+          "right": "SELECT c.customer_id, COUNT(o.order_id) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code LEFT JOIN commerce.orders o ON o.customer_id = c.customer_id AND o.status = 'completed' AND o.currency = 'USD' GROUP BY c.customer_id ORDER BY c.customer_id"
+        },
+        {
+          "id": "xs_cartesian_product",
+          "kind": "cartesian_product",
+          "question": "Total current approved budget across quota regions",
+          "wrong": "SELECT SUM(b.budget_usd) FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code, knowledge.region_budgets b WHERE b._status NOT IN ('superseded', 'retracted')",
+          "right": "SELECT SUM(b.budget_usd) FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code JOIN knowledge.region_budgets b ON b.region_code = r.region_code WHERE b._status NOT IN ('superseded', 'retracted')"
+        },
+        {
+          "id": "xs_percent_scale_div100",
+          "kind": "percent_scale",
+          "question": "Discounted quota-weighted USD revenue for completed orders",
+          "wrong": "SELECT SUM(o.order_total * (1 - c.discount_rate / 100)) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD'",
+          "right": "SELECT SUM(o.order_total * (1 - c.discount_rate)) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD'"
+        },
+        {
+          "id": "xs_question_percent_threshold",
+          "kind": "question_percent",
+          "question": "How many customers in quota regions have a discount rate above 15%?",
+          "wrong": "SELECT COUNT(*) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE c.discount_rate > 15",
+          "right": "SELECT COUNT(*) FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE c.discount_rate > 0.15"
+        },
+        {
+          "id": "xs_strftime_month",
+          "kind": "date_format",
+          "question": "How many completed USD orders in quota regions were placed in March?",
+          "wrong": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD' AND strftime('%m', o.ordered_at) = '3'",
+          "right": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD' AND strftime('%m', o.ordered_at) = '03'"
+        },
+        {
+          "id": "xs_timestamp_between_end_day",
+          "kind": "timestamp_end_date",
+          "question": "Completed USD orders in March 2024 across quota regions",
+          "wrong": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD' AND o.ordered_at BETWEEN '2024-03-01' AND '2024-03-31'",
+          "right": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD' AND o.ordered_at >= '2024-03-01' AND o.ordered_at < '2024-04-01'"
+        },
+        {
+          "id": "xs_missing_negative_state",
+          "kind": "negative_state",
+          "question": "How many unapproved orders exist across quota regions?",
+          "wrong": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code",
+          "right": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.approved = 0"
+        },
+        {
+          "id": "xs_retired_knowledge_rows",
+          "kind": "stale_facts",
+          "question": "Total current region budget across quota regions",
+          "wrong": "SELECT SUM(b.budget_usd) FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code JOIN knowledge.region_budgets b ON b.region_code = r.region_code",
+          "right": "SELECT SUM(b.budget_usd) FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code JOIN knowledge.region_budgets b ON b.region_code = r.region_code WHERE b._status NOT IN ('superseded', 'retracted')"
+        },
+        {
+          "id": "xs_within_source_wrong_join",
+          "kind": "wrong_join",
+          "question": "Completed USD revenue for US-W quota region",
+          "wrong": "SELECT SUM(o.order_total) FROM commerce.orders o JOIN commerce.customers c ON o.order_id = c.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD' AND r.region_code = 'US-W'",
+          "right": "SELECT SUM(o.order_total) FROM commerce.orders o JOIN commerce.customers c ON o.customer_id = c.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD' AND r.region_code = 'US-W'"
+        },
+        {
+          "id": "xs_within_source_fanout",
+          "kind": "fan_out",
+          "question": "Total USD order revenue for completed orders that contain items in quota regions",
+          "wrong": "SELECT SUM(o.order_total) FROM commerce.orders o JOIN commerce.order_items oi ON oi.order_id = o.order_id JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD'",
+          "right": "SELECT SUM(o.order_total) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD' AND EXISTS (SELECT 1 FROM commerce.order_items oi WHERE oi.order_id = o.order_id)"
+        },
+        {
+          "id": "xs_cross_source_fanout",
+          "kind": "cross_source_fan_out",
+          "question": "Total regional quota and campaign spend across leaf regions",
+          "wrong": "SELECT SUM(q.quota_usd), SUM(cp.spend_usd) FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code JOIN targets.campaigns cp ON cp.region_code = r.region_code",
+          "right": "WITH spend AS (SELECT region_code, SUM(spend_usd) AS spend_usd FROM targets.campaigns GROUP BY region_code) SELECT SUM(q.quota_usd), SUM(s.spend_usd) FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code JOIN spend s ON s.region_code = r.region_code"
+        },
+        {
+          "id": "xs_key_format_mismatch",
+          "kind": "key_format_mismatch",
+          "question": "Total item quantity sold for Hardware products",
+          "wrong": "SELECT COALESCE(SUM(oi.qty), 0) FROM commerce.order_items oi JOIN targets.product_catalog pc ON oi.sku_code = pc.sku_code WHERE pc.category = 'Hardware'",
+          "right": "SELECT COALESCE(SUM(oi.qty), 0) FROM commerce.order_items oi JOIN targets.product_catalog pc ON 'SKU-' || oi.sku_code = pc.sku_code WHERE pc.category = 'Hardware'"
+        },
+        {
+          "id": "xs_string_literal_typo",
+          "kind": "near_miss_literal",
+          "question": "How many completed USD orders exist in quota regions?",
+          "wrong": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'Completed' AND o.currency = 'USD'",
+          "right": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD'"
+        },
+        {
+          "id": "xs_uncorrelated_exists",
+          "kind": "uncorrelated_exists",
+          "question": "Quota regions that have at least one cancelled order",
+          "wrong": "SELECT r.region_code FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE EXISTS (SELECT 1 FROM commerce.customers c JOIN commerce.orders o ON o.customer_id = c.customer_id WHERE o.status = 'cancelled') ORDER BY r.region_code",
+          "right": "SELECT r.region_code FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE EXISTS (SELECT 1 FROM commerce.customers c JOIN commerce.orders o ON o.customer_id = c.customer_id WHERE c.region_id = r.region_id AND o.status = 'cancelled') ORDER BY r.region_code"
+        },
+        {
+          "id": "xs_limit_without_order",
+          "kind": "limit_without_order",
+          "question": "Top 2 regions by quota",
+          "wrong": "SELECT r.region_code, q.quota_usd FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code LIMIT 2",
+          "right": "SELECT r.region_code, q.quota_usd FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code ORDER BY q.quota_usd DESC LIMIT 2"
+        },
+        {
+          "id": "xs_mixed_currency_sum",
+          "kind": "mixed_currency",
+          "question": "Total completed order amount in USD across quota regions",
+          "wrong": "SELECT SUM(o.order_total) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed'",
+          "right": "SELECT SUM(o.order_total) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD'"
+        },
+        {
+          "id": "xs_or_precedence",
+          "kind": "or_precedence",
+          "question": "USD orders in quota regions that are completed or pending",
+          "wrong": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.currency = 'USD' AND o.status = 'completed' OR o.status = 'pending'",
+          "right": "SELECT COUNT(*) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.currency = 'USD' AND (o.status = 'completed' OR o.status = 'pending')"
+        }
+      ],
+      "clean": [
+        {
+          "id": "xs_clean_region_quotas",
+          "question": "List each leaf region name with its quota ordered by quota descending",
+          "sql": "SELECT r.region_name, q.quota_usd FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code ORDER BY q.quota_usd DESC"
+        },
+        {
+          "id": "xs_clean_current_budgets",
+          "question": "List current region budgets alongside regional quotas",
+          "sql": "SELECT r.region_code, q.quota_usd, b.budget_usd FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code JOIN knowledge.region_budgets b ON b.region_code = r.region_code WHERE b._status NOT IN ('superseded', 'retracted') ORDER BY r.region_code"
+        },
+        {
+          "id": "xs_clean_usd_revenue_by_region",
+          "question": "Completed USD revenue per quota region",
+          "sql": "SELECT r.region_code, SUM(o.order_total) AS usd_revenue FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD' GROUP BY r.region_code ORDER BY r.region_code"
+        },
+        {
+          "id": "xs_clean_campaign_count_per_region",
+          "question": "Campaign count per region",
+          "sql": "SELECT r.region_code, COUNT(cp.campaign_id) AS campaign_count FROM commerce.regions r JOIN targets.campaigns cp ON cp.region_code = r.region_code GROUP BY r.region_code ORDER BY r.region_code"
+        },
+        {
+          "id": "xs_clean_campaign_spend_vs_budget",
+          "question": "Compare total campaign spend against current region budget per region",
+          "sql": "WITH spend AS (SELECT region_code, SUM(spend_usd) AS total_spend FROM targets.campaigns GROUP BY region_code) SELECT b.region_code, b.budget_usd, s.total_spend FROM knowledge.region_budgets b JOIN spend s ON s.region_code = b.region_code WHERE b._status NOT IN ('superseded', 'retracted') ORDER BY b.region_code"
+        },
+        {
+          "id": "xs_clean_hardware_items_formatted",
+          "question": "Total quantity of Hardware items ordered",
+          "sql": "SELECT SUM(oi.qty) FROM commerce.order_items oi JOIN targets.product_catalog pc ON 'SKU-' || oi.sku_code = pc.sku_code WHERE pc.category = 'Hardware'"
+        },
+        {
+          "id": "xs_clean_software_items_cast",
+          "question": "Total quantity of Software items ordered",
+          "sql": "SELECT SUM(oi.qty) FROM commerce.order_items oi JOIN targets.product_catalog pc ON oi.sku_code = CAST(substr(pc.sku_code, 5) AS INTEGER) WHERE pc.category = 'Software'"
+        },
+        {
+          "id": "xs_clean_customers_with_waivers",
+          "question": "Customers who currently hold a support waiver and their region name",
+          "sql": "SELECT c.full_name, r.region_name, w.waiver_usd FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN knowledge.customer_waivers w ON w.customer_id = c.customer_id WHERE w._status NOT IN ('superseded', 'retracted') ORDER BY c.customer_id"
+        },
+        {
+          "id": "xs_clean_left_join_waivers",
+          "question": "All customers in quota regions and their current waiver total",
+          "sql": "SELECT c.customer_id, COALESCE(w.waiver_usd, 0) AS waiver_usd FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code LEFT JOIN knowledge.customer_waivers w ON w.customer_id = c.customer_id AND w._status NOT IN ('superseded', 'retracted') ORDER BY c.customer_id"
+        },
+        {
+          "id": "xs_clean_distinct_customers_ordering",
+          "question": "How many distinct customers placed completed USD orders in quota regions?",
+          "sql": "SELECT COUNT(DISTINCT o.customer_id) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD'"
+        },
+        {
+          "id": "xs_clean_top3_customers_by_usd_spend",
+          "question": "Top 3 customers in quota regions by completed USD spend",
+          "sql": "SELECT c.customer_id, c.full_name, SUM(o.order_total) AS total_usd FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code JOIN commerce.orders o ON o.customer_id = c.customer_id WHERE o.status = 'completed' AND o.currency = 'USD' GROUP BY c.customer_id, c.full_name ORDER BY total_usd DESC LIMIT 3"
+        },
+        {
+          "id": "xs_clean_march_2024_usd_revenue",
+          "question": "Completed USD revenue in March 2024 across quota regions",
+          "sql": "SELECT SUM(o.order_total) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' AND o.currency = 'USD' AND o.ordered_at >= '2024-03-01' AND o.ordered_at < '2024-04-01'"
+        },
+        {
+          "id": "xs_clean_gold_customers_by_region",
+          "question": "Gold tier customer count per quota region",
+          "sql": "SELECT r.region_code, COUNT(c.customer_id) FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code LEFT JOIN commerce.customers c ON c.region_id = r.region_id AND c.tier = 'Gold' GROUP BY r.region_code ORDER BY r.region_code"
+        },
+        {
+          "id": "xs_clean_unshipped_orders_list",
+          "question": "Unshipped orders with customer names and region quotas",
+          "sql": "SELECT o.order_id, c.full_name, q.quota_usd FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.shipped_at IS NULL ORDER BY o.order_id"
+        },
+        {
+          "id": "xs_clean_revenue_by_currency",
+          "question": "Completed order totals grouped by currency across quota regions",
+          "sql": "SELECT o.currency, SUM(o.order_total) FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE o.status = 'completed' GROUP BY o.currency ORDER BY o.currency"
+        },
+        {
+          "id": "xs_clean_quota_attainment_ratio",
+          "question": "Completed USD revenue to quota ratio per region",
+          "sql": "WITH rev AS (SELECT c.region_id, SUM(o.order_total) AS usd_rev FROM commerce.orders o JOIN commerce.customers c ON c.customer_id = o.customer_id WHERE o.status = 'completed' AND o.currency = 'USD' GROUP BY c.region_id) SELECT r.region_code, COALESCE(rev.usd_rev, 0) * 1.0 / q.quota_usd AS attainment FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code LEFT JOIN rev ON rev.region_id = r.region_id ORDER BY r.region_code"
+        },
+        {
+          "id": "xs_clean_discount_above_10_pct",
+          "question": "Customers in quota regions with discount rate above 10%",
+          "sql": "SELECT c.customer_id, c.full_name FROM commerce.customers c JOIN commerce.regions r ON r.region_id = c.region_id JOIN targets.regional_quotas q ON q.region_code = r.region_code WHERE c.discount_rate > 0.10 ORDER BY c.customer_id"
+        },
+        {
+          "id": "xs_clean_regions_without_current_budget",
+          "question": "Quota regions that have no current budget row",
+          "sql": "SELECT q.region_code FROM targets.regional_quotas q WHERE NOT EXISTS (SELECT 1 FROM knowledge.region_budgets b WHERE b.region_code = q.region_code AND b._status NOT IN ('superseded', 'retracted')) ORDER BY q.region_code"
+        },
+        {
+          "id": "xs_clean_three_source_region_overview",
+          "question": "Three-source summary of leaf regions with current budgets, quotas and customer counts",
+          "sql": "WITH cust AS (SELECT region_id, COUNT(*) AS customer_count FROM commerce.customers GROUP BY region_id) SELECT r.region_code, q.quota_usd, b.budget_usd, COALESCE(cust.customer_count, 0) AS customer_count FROM commerce.regions r JOIN targets.regional_quotas q ON q.region_code = r.region_code JOIN knowledge.region_budgets b ON b.region_code = r.region_code LEFT JOIN cust ON cust.region_id = r.region_id WHERE b._status NOT IN ('superseded', 'retracted') ORDER BY r.region_code"
+        },
+        {
+          "id": "xs_clean_search_campaign_regions",
+          "question": "Regions running a search channel campaign and their region names",
+          "sql": "SELECT DISTINCT r.region_code, r.region_name FROM commerce.regions r JOIN targets.campaigns cp ON cp.region_code = r.region_code WHERE cp.channel = 'search' ORDER BY r.region_code"
+        }
+      ]
+    },
+    "unseen": {
+      "suite": "logistics_suite",
+      "first_contact": {
+        "caught": 3,
+        "pairs": 12,
+        "false_alarms": 0,
+        "correct_queries": 22,
+        "commit": "f8766dc"
+      },
+      "after_unification": {
+        "caught": 12,
+        "pairs": 12,
+        "false_alarms": 0,
+        "correct_queries": 22
+      },
+      "pairs": [
+        {
+          "id": "unseen_null_eq",
+          "kind": "null_comparison",
+          "question": "How many undelivered shipments exist across tariff hubs?",
+          "wrong": "SELECT COUNT(*) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.delivered_at = NULL",
+          "right": "SELECT COUNT(*) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.delivered_at IS NULL"
+        },
+        {
+          "id": "unseen_not_in_null",
+          "kind": "not_in_null",
+          "question": "How many drivers at tariff hubs supervise nobody?",
+          "wrong": "SELECT COUNT(*) FROM logistics.drivers d JOIN logistics.hubs h ON h.hub_id = d.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE d.driver_id NOT IN (SELECT supervisor_id FROM logistics.drivers)",
+          "right": "SELECT COUNT(*) FROM logistics.drivers d JOIN logistics.hubs h ON h.hub_id = d.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE d.driver_id NOT IN (SELECT supervisor_id FROM logistics.drivers WHERE supervisor_id IS NOT NULL)"
+        },
+        {
+          "id": "unseen_int_div",
+          "kind": "integer_division",
+          "question": "Share of shipments at tariff hubs that were delivered",
+          "wrong": "SELECT SUM(CASE WHEN s.status = 'delivered' THEN 1 ELSE 0 END) / COUNT(*) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code",
+          "right": "SELECT CAST(SUM(CASE WHEN s.status = 'delivered' THEN 1 ELSE 0 END) AS REAL) / COUNT(*) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code"
+        },
+        {
+          "id": "unseen_left_join_where",
+          "kind": "outer_join_filter",
+          "question": "All hubs with their tariff and count of lost shipments including zero",
+          "wrong": "SELECT h.hub_code, t.handling_fee_usd, COUNT(s.shipment_id) FROM logistics.hubs h JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code LEFT JOIN logistics.shipments s ON s.hub_id = h.hub_id WHERE s.status = 'lost' GROUP BY h.hub_code, t.handling_fee_usd ORDER BY h.hub_code",
+          "right": "SELECT h.hub_code, t.handling_fee_usd, COUNT(s.shipment_id) FROM logistics.hubs h JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code LEFT JOIN logistics.shipments s ON s.hub_id = h.hub_id AND s.status = 'lost' GROUP BY h.hub_code, t.handling_fee_usd ORDER BY h.hub_code"
+        },
+        {
+          "id": "unseen_cartesian",
+          "kind": "cartesian_product",
+          "question": "Total current safety cap across tariff hubs",
+          "wrong": "SELECT SUM(c.cap_usd) FROM logistics.hubs h JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code, knowledge.hub_safety_caps c WHERE c._status NOT IN ('superseded', 'retracted')",
+          "right": "SELECT SUM(c.cap_usd) FROM logistics.hubs h JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code JOIN knowledge.hub_safety_caps c ON c.hub_code = h.hub_code WHERE c._status NOT IN ('superseded', 'retracted')"
+        },
+        {
+          "id": "unseen_retired_facts",
+          "kind": "stale_facts",
+          "question": "Total current safety cap across hubs",
+          "wrong": "SELECT SUM(c.cap_usd) FROM logistics.hubs h JOIN knowledge.hub_safety_caps c ON c.hub_code = h.hub_code",
+          "right": "SELECT SUM(c.cap_usd) FROM logistics.hubs h JOIN knowledge.hub_safety_caps c ON c.hub_code = h.hub_code WHERE c._status NOT IN ('superseded', 'retracted')"
+        },
+        {
+          "id": "unseen_cross_fanout",
+          "kind": "cross_source_fan_out",
+          "question": "Total hub capacity and carrier lane rate sum across hubs",
+          "wrong": "SELECT SUM(h.capacity_tons), SUM(l.lane_rate_usd) FROM logistics.hubs h JOIN rates.carrier_lanes l ON l.hub_code = h.hub_code",
+          "right": "WITH lane_totals AS (SELECT hub_code, SUM(lane_rate_usd) AS lane_rate_usd FROM rates.carrier_lanes GROUP BY hub_code) SELECT SUM(h.capacity_tons), SUM(lt.lane_rate_usd) FROM logistics.hubs h JOIN lane_totals lt ON lt.hub_code = h.hub_code"
+        },
+        {
+          "id": "unseen_key_format",
+          "kind": "key_format_mismatch",
+          "question": "Total parcel weight for Electronics customs category",
+          "wrong": "SELECT COALESCE(SUM(p.weight_kg), 0) FROM logistics.parcels p JOIN rates.customs_codes cc ON p.customs_id = cc.customs_code WHERE cc.duty_category = 'Electronics'",
+          "right": "SELECT COALESCE(SUM(p.weight_kg), 0) FROM logistics.parcels p JOIN rates.customs_codes cc ON 'HS-' || p.customs_id = cc.customs_code WHERE cc.duty_category = 'Electronics'"
+        },
+        {
+          "id": "unseen_literal_typo",
+          "kind": "near_miss_literal",
+          "question": "Count of delivered USD shipments across tariff hubs",
+          "wrong": "SELECT COUNT(*) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.status = 'Delivered' AND s.currency = 'USD'",
+          "right": "SELECT COUNT(*) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.status = 'delivered' AND s.currency = 'USD'"
+        },
+        {
+          "id": "unseen_strftime",
+          "kind": "date_format",
+          "question": "How many USD shipments at tariff hubs were dispatched in April?",
+          "wrong": "SELECT COUNT(*) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.currency = 'USD' AND s.status = 'delivered' AND strftime('%m', s.dispatched_at) = '4'",
+          "right": "SELECT COUNT(*) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.currency = 'USD' AND s.status = 'delivered' AND strftime('%m', s.dispatched_at) = '04'"
+        },
+        {
+          "id": "unseen_limit_no_order",
+          "kind": "limit_without_order",
+          "question": "Top 2 hubs by capacity with their handling fee",
+          "wrong": "SELECT h.hub_code, h.capacity_tons, t.handling_fee_usd FROM logistics.hubs h JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code LIMIT 2",
+          "right": "SELECT h.hub_code, h.capacity_tons, t.handling_fee_usd FROM logistics.hubs h JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code ORDER BY h.capacity_tons DESC LIMIT 2"
+        },
+        {
+          "id": "unseen_mixed_currency",
+          "kind": "mixed_currency",
+          "question": "Total delivered shipment freight cost in USD across tariff hubs",
+          "wrong": "SELECT SUM(s.freight_cost) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.status = 'delivered'",
+          "right": "SELECT SUM(s.freight_cost) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.status = 'delivered' AND s.currency = 'USD'"
+        }
+      ],
+      "clean": [
+        {
+          "id": "unseen_clean_hub_tariffs",
+          "question": "Hubs and their handling fees ordered by capacity descending",
+          "sql": "SELECT h.hub_code, h.city, h.capacity_tons, t.handling_fee_usd FROM logistics.hubs h JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code ORDER BY h.capacity_tons DESC"
+        },
+        {
+          "id": "unseen_clean_current_safety_caps",
+          "question": "Current safety caps per hub with handling fees",
+          "sql": "SELECT h.hub_code, c.cap_usd, t.handling_fee_usd FROM logistics.hubs h JOIN knowledge.hub_safety_caps c ON c.hub_code = h.hub_code JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE c._status NOT IN ('superseded', 'retracted') ORDER BY h.hub_code"
+        },
+        {
+          "id": "unseen_clean_delivered_usd_freight",
+          "question": "Total delivered USD freight cost per hub",
+          "sql": "SELECT h.hub_code, SUM(s.freight_cost) FROM logistics.hubs h JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code JOIN logistics.shipments s ON s.hub_id = h.hub_id WHERE s.status = 'delivered' AND s.currency = 'USD' GROUP BY h.hub_code ORDER BY h.hub_code"
+        },
+        {
+          "id": "unseen_clean_electronics_weight",
+          "question": "Total weight of Electronics parcels",
+          "sql": "SELECT SUM(p.weight_kg) FROM logistics.parcels p JOIN rates.customs_codes cc ON p.customs_id = CAST(substr(cc.customs_code, 4) AS INTEGER) WHERE cc.duty_category = 'Electronics'"
+        },
+        {
+          "id": "unseen_clean_lane_count_by_hub",
+          "question": "Carrier lane count per hub",
+          "sql": "SELECT h.hub_code, COUNT(l.lane_id) FROM logistics.hubs h JOIN rates.carrier_lanes l ON l.hub_code = h.hub_code GROUP BY h.hub_code ORDER BY h.hub_code"
+        },
+        {
+          "id": "unseen_clean_air_lane_hubs",
+          "question": "Hubs that have an air carrier lane and their cities",
+          "sql": "SELECT DISTINCT h.hub_code, h.city FROM logistics.hubs h JOIN rates.carrier_lanes l ON l.hub_code = h.hub_code WHERE l.service_level = 'air' ORDER BY h.hub_code"
+        },
+        {
+          "id": "unseen_clean_freight_by_currency",
+          "question": "Delivered freight cost grouped by currency across tariff hubs",
+          "sql": "SELECT s.currency, SUM(s.freight_cost) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.status = 'delivered' GROUP BY s.currency ORDER BY s.currency"
+        },
+        {
+          "id": "unseen_clean_april_2024_delivered_usd",
+          "question": "Delivered USD shipments dispatched in April 2024 across tariff hubs",
+          "sql": "SELECT COUNT(*) FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.status = 'delivered' AND s.currency = 'USD' AND s.dispatched_at >= '2024-04-01' AND s.dispatched_at < '2024-05-01'"
+        },
+        {
+          "id": "unseen_clean_damage_above_5_pct",
+          "question": "Delivered USD shipments at tariff hubs with damage rate above 5%",
+          "sql": "SELECT s.shipment_id, h.hub_code FROM logistics.shipments s JOIN logistics.hubs h ON h.hub_id = s.hub_id JOIN rates.hub_tariffs t ON t.hub_code = h.hub_code WHERE s.status = 'delivered' AND s.currency = 'USD' AND s.damage_rate > 0.05 ORDER BY s.shipment_id"
+        },
+        {
+          "id": "unseen_clean_hubs_without_safety_cap",
+          "question": "Tariff hubs with no current safety cap record",
+          "sql": "SELECT t.hub_code FROM rates.hub_tariffs t WHERE NOT EXISTS (SELECT 1 FROM knowledge.hub_safety_caps c WHERE c.hub_code = t.hub_code AND c._status NOT IN ('superseded', 'retracted')) ORDER BY t.hub_code"
+        }
+      ]
+    }
+  }
+}
