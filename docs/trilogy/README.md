@@ -56,6 +56,21 @@ ontology-anything extract minutes.pdf --schema store.json --known-entities store
 - **Full history transfer (`--records`)**: Add `--records` (or `export_ontology(records=true)`) to include every row with its status, successor keys, and revision history so another Auto Ontology MCP store can load the archive through `trilogy ingest`.
 - **Lossless ontology rules**: Exports preserve every schema and semantic rule declared by the extractor or via `ontology` on `define_entity`, `save_concept`, and `define_entity` columns (where a `ref:` column represents a relation type): `subclass_of`, `disjoint_with`, `cardinality` (`min`/`max`), `enum`, `key`, `unit`, `constraints`, `iri`, and `same_as`.
 
+### The export document schema
+
+The document `export_ontology` writes (`format: auto-ontology-mcp/v1`) is the contract the three repositories share, so it ships with a JSON Schema (draft 2020-12): [`src/auto_ontology_mcp/schemas/export_ontology.v1.schema.json`](../../src/auto_ontology_mcp/schemas/export_ontology.v1.schema.json). It is part of the installed package; read it with `importlib.resources.files("auto_ontology_mcp") / "schemas" / "export_ontology.v1.schema.json"`.
+
+- **One definition**: the schema is generated from `src/auto_ontology_mcp/export_format.py`, the same definition `import_ontology` validates every document against before reading it. A malformed document is rejected with the path of each problem (for example `terms[3].spec.table: Field required`) and nothing is imported.
+- **Required vs. optional keys**: keys every v1 export has written are required, with their types and allowed values (term and SQL attribute `status`, SQL attribute `kind`, relationship `status`, record `_status`). Keys only some exports write (`kind`, `body`, `spec`, `ontology`, `known_entities`, `retired_entities`, `known_entities_truncated`, `records`, `records_truncated`) are optional, so documents from older versions still pass.
+- **Unknown keys are allowed** at the top level and in every object, so a reader that validates against this schema keeps working when a later v1 export adds a key.
+- **Versioning**: adding a key keeps `auto-ontology-mcp/v1`. Removing, renaming or retyping a key, or making an optional key required, is a breaking change and ships as `auto-ontology-mcp/v2` with a new schema file.
+- **Regenerate** after changing `export_format.py`, and commit the result; `tests/test_export_schema.py` fails while the committed file is stale and checks every kind of export against the committed file:
+
+  ```bash
+  uv run python scripts/gen_export_schema.py          # rewrite the schema file
+  uv run python scripts/gen_export_schema.py --check  # exit 1 when it is stale
+  ```
+
 ## II → III: apply Meta Ontology Lean mappings
 
 Meta Ontology Lean checks alignments across multiple groups' ontologies in Lean 4 and exports verified mappings directly as Auto Ontology MCP arguments:

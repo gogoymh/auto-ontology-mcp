@@ -4073,6 +4073,15 @@ class OntologyService:
             raise OntologyError(f"Could not parse the document as YAML/JSON: {exc}") from exc
         if not isinstance(doc, dict) or doc.get("format") != "auto-ontology-mcp/v1":
             raise OntologyError("Expected a document exported by export_ontology (format: auto-ontology-mcp/v1).")
+        from .export_format import problems  # noqa: PLC0415 (builds the validator only when a document is imported)
+
+        broken = problems(doc)
+        if broken:
+            logger.info("import_ontology: rejected a malformed document: %s", "; ".join(broken))
+            raise OntologyError(
+                "The document does not match the auto-ontology-mcp/v1 format "
+                "(schemas/export_ontology.v1.schema.json); nothing was imported:\n- " + "\n- ".join(broken)
+            )
         if not self.store.tables(ds["id"]):
             raise OntologyError("Scan the datasource before importing (scan_datasource).")
         report: dict[str, list[str]] = {"terms": [], "relationships": [], "sql_attributes": [], "skipped": []}
