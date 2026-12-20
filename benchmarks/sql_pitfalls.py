@@ -34,7 +34,7 @@ from auto_ontology_mcp.demo import build_demo_database
 from auto_ontology_mcp.service import OntologyService
 
 ITEMS_PATH = Path(__file__).resolve().parent / "sql_pitfalls.json"
-SETS = ("dev", "holdout", "blind", "blind2", "blind3", "blind4", "blind5", "blind6", "negative_state")
+SETS = ("dev", "holdout", "blind", "blind2", "blind3", "blind4", "blind5", "blind6", "negative_state", "blind7")
 
 # Joins a person reviews once per database, as the benchmark of the demo does (tasks.json "setup").
 DEMO_REVIEW: tuple[dict[str, Any], ...] = (
@@ -878,6 +878,7 @@ def _load_sibling(module_name: str, filename: str):
 
 _library = _load_sibling("aom_library_builder", "library_builder.py")
 _permits = _load_sibling("aom_permit_builder", "permit_builder.py")
+_fleet = _load_sibling("aom_fleet_builder", "fleet_builder.py")
 
 def build_repair_database(path: Path) -> Path:
     with sqlite3.connect(path) as conn:
@@ -896,6 +897,7 @@ BUILDERS = {
     "school": build_school_database,
     "library": _library.build_library_database,
     "permits": _permits.build_permit_database,
+    "fleet": _fleet.build_fleet_database,
 }
 
 
