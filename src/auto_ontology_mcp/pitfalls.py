@@ -1208,7 +1208,7 @@ def scalar_subquery_rows(q: Query) -> Iterator[Finding]:
             continue  # reads a CTE that the probe would not have
         if any((m := q.meta(scope, c)) is None or m.get("pii") for c in columns):
             continue
-        rows = q.probe(exp.select(exp.Star()).from_(inner.copy().subquery("aos")).limit(2))
+        rows = _probe_rows(q, exp.select(exp.Star()).from_(inner.copy().subquery("aos")).limit(2)) or []
         if len(rows) < 2:
             continue
         fix = "Use IN instead of =" if isinstance(parent, exp.EQ) else (
@@ -1665,7 +1665,8 @@ def _stale_reads(q: Query) -> list[_Read]:
         for alias, source in scope.sources.items():
             if not isinstance(source, exp.Table) or not source.name:
                 continue
-            info = q.history(source.name)
+            ref = f"{source.db}.{source.name}" if source.db else source.name
+            info = q.history(ref)
             if info is not None and info.retired:
                 reads.append(_Read(scope, alias, source, info, position.get(id(source), -1)))
     if not reads:
@@ -1673,24 +1674,28 @@ def _stale_reads(q: Query) -> list[_Read]:
     roots = _root_selects(q)
     star = _raw_star(q)
     by_read: dict[tuple[int, str], list[exp.Column]] = {}
-    through: set[str] = set()  # tables whose history columns a CTE or subquery passes up to a filter
-    watched = {r.info.table.casefold(): r.info for r in reads}
+    through: set[tuple[str, str]] = set()  # tables whose history columns a CTE or subquery passes up to a filter
+    watched = {((r.table.db or "").casefold(), r.info.table.casefold()): r.info for r in reads}
     for scope in q.scopes:
         select = scope.expression
         for column in scope.columns:
             if _projected(column, select) and (id(select) not in roots or star):
                 continue
             phys = _trace(scope, column)
-            info = watched.get(phys.table.casefold()) if phys else None
+            if phys is None:
+                continue
+            phys_key = ((phys.schema or "").casefold(), phys.table.casefold())
+            info = watched.get(phys_key) or (watched.get(("", phys.table.casefold())) if not phys.schema else None)
             if info is None or column.name.casefold() not in info.filters:
                 continue
             if isinstance(scope.sources.get(column.table), exp.Table):
                 by_read.setdefault((id(scope), column.table.casefold()), []).append(column)
             else:
-                through.add(info.table.casefold())
+                through.add(phys_key)
     stale = []
     for read in reads:
-        if read.info.table.casefold() in through:
+        read_key = ((read.table.db or "").casefold(), read.info.table.casefold())
+        if read_key in through or ("", read.info.table.casefold()) in through:
             continue
         counts = {"superseded": read.info.superseded, "retracted": read.info.retracted}
         uses = by_read.get((id(read.scope), read.alias.casefold()), [])
@@ -1719,7 +1724,7 @@ def _as_of(question: str) -> str | None:
     return None
 
 
-def _current_condition(alias: str, info: Any, as_of: str | None, dialect: str | None) -> str:
+def _current_condition(alias: str, info: Any, as_of: str | None, dialect: str | None, schema: str = "") -> str:
     def col(name: str) -> str:
         return f"{exp.to_identifier(alias).sql(dialect=dialect)}.{exp.to_identifier(name).sql(dialect=dialect)}"
 
@@ -1729,6 +1734,8 @@ def _current_condition(alias: str, info: Any, as_of: str | None, dialect: str | 
     stamp = f"'{as_of}'"
     until, by = info.valid_until, info.superseded_by
     table = exp.to_identifier(info.table).sql(dialect=dialect)
+    if schema:
+        table = f"{exp.to_identifier(schema).sql(dialect=dialect)}.{table}"
     return (
         f"{status} <> 'retracted' AND ({col(info.valid_from)} IS NULL OR {col(info.valid_from)} <= {stamp}) "
         f"AND ({col(until)} IS NULL OR {col(until)} > {stamp}) "
@@ -1751,7 +1758,7 @@ def _fixed_sql(q: Query, reads: list[_Read], as_of: str | None) -> str:
         table = tables[read.index]
         alias = table.alias_or_name
         marker = f"aoq_current_{n}_"
-        conditions[marker] = _current_condition(alias, read.info, as_of, q.dialect)
+        conditions[marker] = _current_condition(alias, read.info, as_of, q.dialect, schema=read.table.db or "")
         cond = exp.column(marker)
         join = table.parent if isinstance(table.parent, exp.Join) else None
         if join is not None and join.args.get("on") is not None:

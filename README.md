@@ -463,7 +463,9 @@ For Parquet, create a DuckDB file with a view over it and connect that.
 
 ### One query, several sources
 
-Qualify each table with the datasource it lives in. The statement runs in SQLite: a SQLite file or a file datasource is attached read-only, and a PostgreSQL, DuckDB, MySQL or Oracle table is copied for that query only.
+Pass `datasource="*"` (every datasource the caller is permitted to read) or a comma-separated list (`datasource="demo,targets,knowledge"`) to `search_ontology`, `check_answerable` and `get_query_context` to discover Terms and inspect deterministic `cross_source_joins` candidates (with key-format and fan-out cautions) across sources at once.
+
+Then qualify each table with the datasource it lives in. The statement runs in SQLite: a SQLite file or a file datasource is attached read-only (including `cred://` URLs resolved through the credential store), and a PostgreSQL, DuckDB, MySQL or Oracle table is copied for that query only, pushing down single-table `WHERE` filters only when outer joins, `UNION` branches, self-joins and subqueries cannot change the result.
 
 ```sql
 SELECT s.state_name, t.goal
@@ -471,7 +473,7 @@ FROM demo.states s
 JOIN targets.targets t ON t.state = s.state_name
 ```
 
-A schema of the current datasource wins when a datasource has the same name. Unqualified names still use the `datasource` argument. Above `AUTO_ONTOLOGY_CROSS_SOURCE_ROWS` the copy is refused, not truncated.
+Cross-source `validate_sql` and `run_sql` run the full single-source `Validator` and pitfall checks, return `grounding`, `applied_joins`, `term_review_status`, `verification_questions`, retired knowledge-row warnings and empty-result diagnostics, and enforce every datasource's table allow-list (`guard_sources`), per-source RBAC (including `check_answer(query_id)`), `policy="report"` knowledge authorization and schema-scoped PII masking. A schema of the current datasource wins when a datasource has the same name. Unqualified names still use the `datasource` argument. Above `AUTO_ONTOLOGY_CROSS_SOURCE_ROWS` the copy is refused, not truncated.
 
 The test suite runs against SQLite, PostgreSQL 17 and DuckDB, and against Oracle when `AO_TEST_ORACLE_URL` is set. MySQL goes through the same SQLAlchemy and sqlglot code paths but has not been tested against a live server yet.
 

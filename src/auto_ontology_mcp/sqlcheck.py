@@ -700,7 +700,8 @@ def _literal_filter(scope: Scope, node: exp.Expression, dialect: str | None) -> 
     phys = _trace(scope, col)
     if phys is None:
         return None
-    return {"column": phys, "op": op, "values": values, "sql": node.sql(dialect=dialect)}
+    negated = bool(isinstance(node.parent, exp.Not) or node.args.get("negate"))
+    return {"column": phys, "op": op, "values": values, "sql": node.sql(dialect=dialect), "negated": negated}
 
 
 def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
