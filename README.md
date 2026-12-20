@@ -89,7 +89,7 @@ Text-to-SQL fails quietly: the query runs, a number comes back, and nothing says
 | Guesses between `billing_city_id` and `delivery_city_id` for "the customer's state" | Gets reviewed join paths with the default role and alternatives spelled out |
 | Joins `customers.customer_id = orders.order_id` because integer IDs overlap | `validate_sql` rejects the join and names the relationship in the ontology |
 | Filters `state_name = 'pennsylvania'` or `discount_pct > 20` (stored as `'Pennsylvania'` and `0..0.3`) | Probes real values and column ranges before running, suggesting `'Pennsylvania'` and `0.2` |
-| Inflates totals across a 1:N join, or aggregates order lines and product tags in one `SELECT` | Flags one-to-many fan-out and multi-branch chasm traps, prompting separate subqueries |
+| Inflates totals across a 1:N join, or aggregates order lines and product tags in one `SELECT` | Flags one-to-many fan-out and multi-branch chasm traps; for a direct COUNT/SUM/AVG fan-out it also returns a self-checked `corrected_sql` |
 | Writes `WHERE id NOT IN (SELECT manager_id FROM employees)` and gets 0 rows because of `NULL` | Flags nullable `NOT IN` (25% `NULL`) and gives the `NOT EXISTS` rewrite |
 | Counts all rows for "unfinished repairs" or "excluding returned orders" | Warns in English and Korean when a state filter is missing or reversed |
 | Sums retired knowledge rows after rent was corrected or a fare retracted | Flags unfiltered superseded/retracted rows and offers `run_sql(current=true)` |

@@ -3452,7 +3452,12 @@ class OntologyService:
             result["notes"] = [*result["notes"], *route.notes]
         result["datasource"] = ds["name"]
         result["dialect"] = self.dialect(ds)
-        if result["valid"] and not result["warnings"]:
+        if result["valid"] and result.get("corrected_sql"):
+            result["next_step"] = (
+                "Run corrected_sql with run_sql instead of this query: it aggregates each one-side row once, which "
+                "fixes the Fan-out warning, and it validated clean. Read the other warnings before you answer."
+            )
+        elif result["valid"] and not result["warnings"]:
             result["next_step"] = "Run it with run_sql."
         elif result["valid"]:
             result["next_step"] = "The query runs, but read every warning: fix the SQL or explain why the warning does not apply."
