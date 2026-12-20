@@ -11,6 +11,12 @@
         "correct_queries": 42,
         "commit": "f8766dc"
       },
+      "after_unification": {
+        "caught": 21,
+        "pairs": 22,
+        "false_alarms": 0,
+        "correct_queries": 42
+      },
       "pairs": [
         {
           "id": "xs_null_comparison",
@@ -278,6 +284,12 @@
         "false_alarms": 0,
         "correct_queries": 22,
         "commit": "f8766dc"
+      },
+      "after_unification": {
+        "caught": 12,
+        "pairs": 12,
+        "false_alarms": 0,
+        "correct_queries": 22
       },
       "pairs": [
         {

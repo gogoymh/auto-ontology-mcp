@@ -50,6 +50,13 @@ DatasourceArg = Annotated[
     Field(description="Datasource name. Optional when only one datasource is registered."),
 ]
 
+MultiDatasourceArg = Annotated[
+    str | None,
+    Field(
+        description="Datasource name, '*' for every permitted datasource, or a comma-separated list such as 'retail,targets,knowledge'. Optional when only one datasource is registered."
+    ),
+]
+
 ImpactTables = Annotated[list[str] | None, Field(description="Changed tables, e.g. ['orders'].")]
 ImpactColumns = Annotated[list[str] | None, Field(description="Changed columns as 'table.column'.")]
 ImpactTerms = Annotated[list[str] | None, Field(description="Changed Terms or metrics by name, e.g. ['Order', 'Net Revenue'].")]
@@ -293,10 +300,17 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
                 ds_arg = bound.arguments.get("datasource")
                 if fn.__name__ == "add_datasource" and not ds_arg:
                     ds_arg = bound.arguments.get("name")
-                svc._check_access(
-                    datasource=ds_arg if isinstance(ds_arg, str) and ds_arg else None,
-                    tool=fn.__name__,
-                )
+                if (
+                    fn.__name__ in ("search_ontology", "check_answerable", "get_query_context")
+                    and isinstance(ds_arg, str)
+                    and (ds_arg.strip() == "*" or "," in ds_arg)
+                ):
+                    svc._check_access(datasource=None, tool=fn.__name__)
+                else:
+                    svc._check_access(
+                        datasource=ds_arg if isinstance(ds_arg, str) and ds_arg else None,
+                        tool=fn.__name__,
+                    )
                 if not annotations.read_only_hint and fn.__name__ != "stage_changes":
                     svc.staging.check_write_access()  # before any file is written; the stores check again at commit
                 return fn(*args, **kwargs)
@@ -661,9 +675,9 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             Field(description="Restrict matches to specific catalog object kinds (default: all kinds)."),
         ] = None,
         limit: Annotated[int, Field(ge=1, le=50, description="Maximum ranked hits to return (1-50).")] = 10,
-        datasource: DatasourceArg = None,
+        datasource: MultiDatasourceArg = None,
     ) -> dict[str, Any]:
-        """Search one datasource's ontology catalog across Terms, mapped columns, SQL attributes, glossary entries, verified examples, sources, unmodeled tables, and (in the knowledge store) record values and top full-text hits. Use as the primary discovery tool when you do not know exact names; use list_terms to browse all Terms, get_term for one known Term, search_text for deep knowledge-store prose search, and search only for ChatGPT connector IDs. Uses lexical scoring by default and blends local embeddings when the semantic extra is installed."""
+        """Search one or several datasources' ontology catalogs (pass '*' or 'retail,targets,knowledge') across Terms, mapped columns, SQL attributes, glossary entries, verified examples, sources, unmodeled tables, and knowledge record values. Use as the primary discovery tool when exact names are unknown; use list_terms to browse all Terms, get_term for one Term, and search_text for deep knowledge-store prose search. Merges ranked hits with datasource tags and blends local embeddings when installed."""
         return svc.search_ontology(query, list(kinds) if kinds else None, limit, datasource)
 
     @tool(READ, title="Get full details of one Term")
@@ -699,19 +713,19 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             list[str] | None,
             Field(description="1-5 entity phrases extracted from the question in the ontology's language. " + guidance.ENTITY_RULES),
         ] = None,
-        datasource: DatasourceArg = None,
+        datasource: MultiDatasourceArg = None,
     ) -> dict[str, Any]:
-        """Evaluate before writing SQL whether the ontology covers every entity in a user question, returning per-entity coverage (covered, covered_by_value, weak, or not_covered), an overall verdict, and next steps. Call first in the answering workflow and then call get_query_context for covered Terms; do not substitute uncovered metrics. Use search_ontology for ad-hoc exploration instead of question coverage checks."""
+        """Evaluate before writing SQL whether one or several datasources (pass '*' or a comma-separated list) cover every entity in a user question, returning per-entity coverage with datasource tags, cross-source join key hints when entities span sources, an overall verdict, and next steps. Call first in the answering workflow and then call get_query_context for covered Terms; do not substitute uncovered metrics. Use search_ontology for ad-hoc keyword exploration instead."""
         return svc.check_answerable(question, entities, datasource)
 
     @tool(READ, title="Assemble SQL query context for Terms")
     def get_query_context(
-        terms: Annotated[list[str], Field(description="List of Term names, synonyms, or ids needed to answer the question.")],
+        terms: Annotated[list[str], Field(description="List of Term names, 'datasource.Term' qualifiers, synonyms, or ids needed to answer the question.")],
         question: Annotated[str | None, Field(description="User question used to retrieve matching verified example SQL queries.")] = None,
-        datasource: DatasourceArg = None,
+        datasource: MultiDatasourceArg = None,
         authorized: Annotated[bool, Field(description="Set true to filter concept relations to authorized facts and include authorized-only SQL guidance.")] = False,
     ) -> dict[str, Any]:
-        """Assemble everything needed to write SQL for a set of Terms: qualified tables, mapped columns with sample values/formats, partition keys, SQL attributes, the connecting join path (with FROM/JOIN SQL and role notes), verified example queries, glossary entries, and dialect rules. Call after check_answerable instead of calling get_term, describe_table, and find_join_path separately; use lookup_values next for exact filter literals. Lists unknown inputs under unresolved with suggestions, and fails if zero Terms resolve."""
+        """Assemble everything needed to write SQL for Terms in one or several datasources (pass '*' or 'a,b'): qualified tables ('datasource.table' across sources), mapped columns with samples/formats, SQL attributes, internal join paths, cross_source_joins candidates with key-format and fan-out cautions, examples, glossary, and SQLite multi-source rules. Call after check_answerable instead of separate get_term, describe_table, and find_join_path calls; use lookup_values next for filter literals."""
         return svc.get_query_context(terms, question, datasource, authorized=authorized)
 
     @tool(READ_DB, title="Look up stored values in a column")

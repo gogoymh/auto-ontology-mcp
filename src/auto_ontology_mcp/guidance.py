@@ -21,8 +21,10 @@ _ANSWERING = """\
 Answering a data question (always in this order):
 1. check_readiness: is there a modeled datasource that can execute SQL?
 2. check_answerable(question, entities): extract the entity phrases yourself, see which \
-the ontology covers. If something material is not covered, say so and ask; do not guess.
-3. get_query_context(terms): columns, sample values, SQL attributes, the join path and \
+the ontology covers (pass datasource="*" or a comma-separated list like "sales,targets,knowledge" when \
+a question may span several datasources). If something material is not covered, say so and ask; do not guess.
+3. get_query_context(terms): columns, sample values, SQL attributes, the join path (plus cross_source_joins \
+candidates when datasource="*" or a comma-separated list is used; write terms as "datasource.Term" when names overlap) and \
 verified example queries for the Terms you will use.
 4. lookup_values for any literal filter (names, statuses, places) you are not sure about.
 5. Write the SQL yourself in the datasource dialect, using the join path and SQL attributes.
@@ -263,8 +265,10 @@ the same entity appears several times; when counting the entities behind those r
 customers who placed orders), count the entity's key with COUNT(DISTINCT ...).
 - A filter on a single constant value does not need that column in SELECT.
 - To join tables from several datasources in one query, qualify each table with its datasource name, \
-for example FROM demo.states JOIN targets.targets. The combined query runs in SQLite. A schema of the \
-current datasource wins when it has the same name as a datasource.
+for example FROM demo.states JOIN targets.targets. The combined query runs in SQLite with the same \
+catalog allow-list, SQL pitfall validation, Term grounding, retired-fact checks and per-source RBAC/PII \
+protections as single-source queries. A schema of the current datasource wins when it has the same name \
+as a datasource.
 """
 
 ANSWER_CHECKLIST = """\

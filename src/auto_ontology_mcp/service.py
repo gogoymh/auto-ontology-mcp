@@ -11,6 +11,7 @@ import logging
 import sqlite3
 import threading
 import time
+import urllib.parse
 from collections import OrderedDict, defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable
@@ -44,6 +45,7 @@ from .semantic import LEARN_FLOOR_RATIO, VectorIndex, content_hash
 from .sqlcheck import (
     MaskedSql,
     SqlGuardError,
+    _coarse_type,
     analyze,
     extract_expressions,
     first_statement,
@@ -1735,8 +1737,72 @@ class OntologyService:
             self._noise[ds["id"]] = (key, levels)
         return levels
 
-    def search_ontology(self, query: str, kinds: list[str] | None = None, limit: int = 10, datasource: str | None = None) -> dict[str, Any]:
-        ds = self._authorize_ds("search_ontology", datasource)
+    @staticmethod
+    def _is_multi_datasource_spec(datasource: str | None) -> bool:
+        if not isinstance(datasource, str):
+            return False
+        spec = datasource.strip()
+        return spec == "*" or "," in spec
+
+    def _resolve_multi_datasources(
+        self,
+        tool: str,
+        datasource: str,
+        *,
+        principal: str | None = None,
+    ) -> list[dict[str, Any]]:
+        spec = datasource.strip()
+        self._check_access(principal=principal, datasource=None, tool=tool)
+        if spec == "*":
+            all_ds = self.store.datasources()
+            if not all_ds:
+                raise OntologyError(
+                    "No datasource is registered yet. Call add_datasource(name, url), or run "
+                    "`auto-ontology-mcp demo` in a terminal to load the sample retail database."
+                )
+            allowed: list[dict[str, Any]] = []
+            for d in all_ds:
+                try:
+                    self._check_access(principal=principal, datasource=d["name"], tool=tool)
+                    allowed.append(d)
+                except OntologyError:
+                    continue
+            if not allowed:
+                raise OntologyError("Access denied: user is not permitted to access any registered datasource.")
+            return allowed
+
+        parts = [p.strip() for p in spec.split(",") if p.strip()]
+        if not parts:
+            raise OntologyError("No datasource names supplied.")
+        seen: set[str] = set()
+        resolved: list[dict[str, Any]] = []
+        for part in parts:
+            if part == "*":
+                raise OntologyError("Use datasource='*' alone or pass an explicit comma-separated list of datasources.")
+            key = part.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            self._check_access(principal=principal, datasource=part, tool=tool)
+            d = self.ds(part)
+            self._check_access(principal=principal, datasource=d["name"], tool=tool)
+            resolved.append(d)
+        return resolved
+
+    def search_ontology(
+        self,
+        query: str,
+        kinds: list[str] | None = None,
+        limit: int = 10,
+        datasource: str | None = None,
+        *,
+        principal: str | None = None,
+    ) -> dict[str, Any]:
+        if self._is_multi_datasource_spec(datasource):
+            return self._search_ontology_multi(
+                query, kinds=kinds, limit=limit, datasource=str(datasource), principal=principal
+            )
+        ds = self._authorize_ds("search_ontology", datasource, principal=principal)
         semantic_on = self.vectors.is_available()
         hits = self._search(ds, query, kinds=[k for k in kinds if k != "value"] if kinds else None, limit=max(1, min(limit, 50)))
         # Records are searched by their stored text in the knowledge store (and elsewhere on request).
@@ -1765,6 +1831,64 @@ class OntologyService:
         learn = self._learn_suggestion(ds, query, hits)
         if learn:
             out["learn"] = learn
+        return out
+
+    def _search_ontology_multi(
+        self,
+        query: str,
+        *,
+        kinds: list[str] | None,
+        limit: int,
+        datasource: str,
+        principal: str | None,
+    ) -> dict[str, Any]:
+        datasources = self._resolve_multi_datasources("search_ontology", datasource, principal=principal)
+        semantic_on = self.vectors.is_available()
+        cap = max(1, min(limit, 50))
+        scored_hits: list[tuple[float, int, dict[str, Any]]] = []
+        value_hits: list[dict[str, Any]] = []
+        text_hits: list[dict[str, Any]] = []
+        base_kinds = [k for k in kinds if k != "value"] if kinds else None
+        for idx, ds in enumerate(datasources):
+            if self.knowledge.is_knowledge(ds):
+                self.knowledge.index.sync()
+            for h in self._search(ds, query, kinds=base_kinds, limit=cap):
+                tagged = {**h, "datasource": ds["name"]}
+                scored_hits.append((float(h.get("score") or 0.0), -idx, tagged))
+            if (kinds is None and self.knowledge.is_knowledge(ds)) or (kinds and "value" in kinds):
+                for v in self._value_hits(ds, query, [self._value_budget(ds, SEARCH_VALUE_BUDGET)]):
+                    value_hits.append({
+                        "datasource": ds["name"],
+                        "kind": "value",
+                        "term": v["term"],
+                        "attribute": v["attribute"],
+                        "column": v["column"],
+                        "values": v["values"],
+                    })
+            if kinds is None and self.knowledge.is_knowledge(ds):
+                try:
+                    text = self.knowledge.search_text(query, limit=5)
+                except KnowledgeError:
+                    text = {"hits": []}
+                for th in text.get("hits") or []:
+                    text_hits.append({**th, "datasource": ds["name"]})
+        scored_hits.sort(key=lambda item: (-item[0], -item[1]))
+        hits = [item[2] for item in scored_hits[:cap]] + value_hits
+        out: dict[str, Any] = {
+            "datasource": datasource.strip(),
+            "datasources": [d["name"] for d in datasources],
+            "query": query,
+            "search_mode": "hybrid" if semantic_on else "lexical",
+            "hits": hits,
+        }
+        if text_hits:
+            out["text_hits"] = text_hits
+            out["text_hint"] = "Passages, bodies and sources that mention these words; search_text returns more, with filters."
+        out["hint"] = None if hits or text_hits else (
+            "Nothing matched lexically or semantically. Try the schema's own words, a synonym, singular/plural, or translate the phrase."
+            if semantic_on
+            else "Nothing matched lexically. Try the schema's own words, a synonym, singular/plural, or translate the phrase."
+        )
         return out
 
     def _learn_suggestion(self, ds: dict[str, Any], query: str, hits: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1826,8 +1950,15 @@ class OntologyService:
             "candidates": candidates,
         }
 
-    def get_term(self, term: str, datasource: str | None = None, brief: bool = False) -> dict[str, Any]:
-        ds = self._authorize_ds("get_term", datasource)
+    def get_term(
+        self,
+        term: str,
+        datasource: str | None = None,
+        brief: bool = False,
+        *,
+        principal: str | None = None,
+    ) -> dict[str, Any]:
+        ds = self._authorize_ds("get_term", datasource, principal=principal)
         t = self.term_ref(ds, term)
         attrs = self.store.term_attributes(t["id"])
         out: dict[str, Any] = {
@@ -2090,9 +2221,68 @@ class OntologyService:
         }
 
     # ============================================================== answering
-    def check_answerable(self, question: str, entities: list[str] | None = None, datasource: str | None = None) -> dict[str, Any]:
-        ds = self._authorize_ds("check_answerable", datasource)
+    def _probe_entity_in_datasource(
+        self,
+        ds: dict[str, Any],
+        ent: str,
+        docs: Any,
+        value_budget: list[int],
+    ) -> tuple[dict[str, Any], float]:
+        found = self._search(
+            ds,
+            ent,
+            kinds=["term", "attribute", "sql_attribute", "glossary", "table"],
+            limit=6,
+            docs=docs,
+            strict=True,
+        )
+        glossary = [h for h in found if h["kind"] == "glossary"]
+        hits = [h for h in found if h["kind"] != "glossary"][:3]
+        top = hits[0] if hits else None
+        entry: dict[str, Any] = {"entity": ent}
+        if glossary and glossary[0]["score"] >= 0.55:
+            entry["glossary"] = {"name": glossary[0]["name"], "definition": glossary[0].get("definition")}
+        resolved = []
+        if "glossary" in entry and not (top and top["kind"] != "table" and top["score"] >= 0.55):
+            resolved = self._glossary_targets(ds, entry["glossary"]["definition"] or "", docs)
+        if top and top["kind"] != "table" and top["score"] >= 0.55:
+            state = "covered"
+            weight = 1.0
+        elif resolved:
+            state = "covered_via_glossary"
+            weight = 1.0
+            hits = resolved
+            top = hits[0]
+        else:
+            values = self._value_hits(ds, ent, value_budget)
+            if values:
+                state = "covered_by_value"
+                weight = 1.0
+                entry["value_matches"] = values
+            elif top and (top["score"] >= 0.35 or top["kind"] == "table"):
+                state = "weak" if top["kind"] != "table" else "unmodeled_table"
+                weight = 0.5
+            else:
+                state = "not_covered"
+                weight = 0.0
+        entry.update(state=state, matches=hits)
+        return entry, weight
+
+    def check_answerable(
+        self,
+        question: str,
+        entities: list[str] | None = None,
+        datasource: str | None = None,
+        *,
+        principal: str | None = None,
+    ) -> dict[str, Any]:
+        if self._is_multi_datasource_spec(datasource):
+            return self._check_answerable_multi(
+                question, entities=entities, datasource=str(datasource), principal=principal
+            )
+        ds = self._authorize_ds("check_answerable", datasource, principal=principal)
         docs = self._docs(ds)
+        raw_entities = entities
         if not entities:
             from .naming import QUESTION_WORDS, tokens
 
@@ -2101,42 +2291,8 @@ class OntologyService:
         covered = 0.0
         value_budget = [self._value_budget(ds, VALUE_PROBE_BUDGET)]  # shared by every entity of the question
         for ent in entities:
-            found = self._search(
-                ds, ent, kinds=["term", "attribute", "sql_attribute", "glossary", "table"], limit=6, docs=docs,
-                strict=True,
-            )
-            # As upstream, the glossary interprets a phrase and the semantic model covers it: a glossary
-            # entry is never the match itself, its definition is looked up instead.
-            glossary = [h for h in found if h["kind"] == "glossary"]
-            hits = [h for h in found if h["kind"] != "glossary"][:3]
-            top = hits[0] if hits else None
-            entry: dict[str, Any] = {"entity": ent}
-            if glossary and glossary[0]["score"] >= 0.55:
-                entry["glossary"] = {"name": glossary[0]["name"], "definition": glossary[0].get("definition")}
-            resolved = []
-            if "glossary" in entry and not (top and top["kind"] != "table" and top["score"] >= 0.55):
-                resolved = self._glossary_targets(ds, entry["glossary"]["definition"] or "", docs)
-            if top and top["kind"] != "table" and top["score"] >= 0.55:
-                state = "covered"
-                covered += 1
-            elif resolved:
-                state = "covered_via_glossary"
-                covered += 1
-                hits = resolved
-                top = hits[0]
-            else:
-                # Names of things (a product, a place, a status) live in the data, not the schema.
-                values = self._value_hits(ds, ent, value_budget)
-                if values:
-                    state = "covered_by_value"
-                    covered += 1
-                    entry["value_matches"] = values
-                elif top and (top["score"] >= 0.35 or top["kind"] == "table"):
-                    state = "weak" if top["kind"] != "table" else "unmodeled_table"
-                    covered += 0.5
-                else:
-                    state = "not_covered"
-            entry.update(state=state, matches=hits)
+            entry, weight = self._probe_entity_in_datasource(ds, ent, docs, value_budget)
+            covered += weight
             results.append(entry)
         coverage = round(covered / len(entities), 2) if entities else 0.0
         missing = [r["entity"] for r in results if r["state"] == "not_covered"]
@@ -2182,8 +2338,369 @@ class OntologyService:
             "entities": results,
             "links": links,
             "next_step": advice,
-            "entity_rules": None if entities else guidance.ENTITY_RULES,
+            "entity_rules": None if raw_entities else guidance.ENTITY_RULES,
         }
+
+    def _check_answerable_multi(
+        self,
+        question: str,
+        *,
+        entities: list[str] | None,
+        datasource: str,
+        principal: str | None,
+    ) -> dict[str, Any]:
+        datasources = self._resolve_multi_datasources("check_answerable", datasource, principal=principal)
+        for ds in datasources:
+            if self.knowledge.is_knowledge(ds):
+                self.knowledge.index.sync()
+        raw_entities = entities
+        if not entities:
+            from .naming import QUESTION_WORDS, tokens
+
+            entities = [t for t in dict.fromkeys(tokens(question)) if t not in QUESTION_WORDS][:6]
+        docs_by_id = {ds["id"]: self._docs(ds) for ds in datasources}
+        budgets_by_id = {ds["id"]: [self._value_budget(ds, VALUE_PROBE_BUDGET)] for ds in datasources}
+        state_rank = {
+            "covered": 5,
+            "covered_via_glossary": 4,
+            "covered_by_value": 3,
+            "weak": 2,
+            "unmodeled_table": 2,
+            "not_covered": 0,
+        }
+        results: list[dict[str, Any]] = []
+        covered = 0.0
+        for ent in entities:
+            best_ds: dict[str, Any] | None = None
+            best_entry: dict[str, Any] | None = None
+            best_weight = 0.0
+            best_key = (-1, -1.0, 0)
+            for idx, ds in enumerate(datasources):
+                entry, weight = self._probe_entity_in_datasource(
+                    ds, ent, docs_by_id[ds["id"]], budgets_by_id[ds["id"]]
+                )
+                top_score = max((float(m.get("score") or 0.0) for m in entry.get("matches") or []), default=0.0)
+                rank_key = (state_rank.get(entry["state"], 0), top_score, -idx)
+                if rank_key > best_key:
+                    best_key = rank_key
+                    best_ds = ds
+                    best_entry = entry
+                    best_weight = weight
+            assert best_entry is not None and best_ds is not None
+            matched_ds_name = best_ds["name"] if best_entry["state"] != "not_covered" else None
+            best_entry["datasource"] = matched_ds_name
+            if matched_ds_name:
+                best_entry["matches"] = [{**m, "datasource": matched_ds_name} for m in best_entry.get("matches") or []]
+                if "value_matches" in best_entry:
+                    best_entry["value_matches"] = [
+                        {**vm, "datasource": matched_ds_name} for vm in best_entry["value_matches"]
+                    ]
+            covered += best_weight
+            results.append(best_entry)
+
+        coverage = round(covered / len(entities), 2) if entities else 0.0
+        missing = [r["entity"] for r in results if r["state"] == "not_covered"]
+        weak = [r["entity"] for r in results if r["state"] in ("weak", "unmodeled_table")]
+        if not missing and not weak:
+            verdict, advice = "answerable", (
+                f"Call get_query_context(terms=[...], datasource={datasource.strip()!r}) with matched 'datasource.Term' names. "
+                "Entities covered by value are filter literals: use the exact stored values shown in value_matches."
+            )
+        elif missing and len(missing) == len(entities):
+            verdict, advice = "not_answerable", "Nothing in the selected ontologies covers this question. Tell the user what data would be needed."
+        elif missing:
+            verdict, advice = "partially_answerable", (
+                f"No Term covers: {', '.join(missing)}. Do not substitute a similar measure; tell the user what is missing "
+                "and offer what can be answered, or search again with other words first."
+            )
+        else:
+            verdict, advice = "uncertain", f"Weak matches for: {', '.join(weak)}. Check them with get_term or search_ontology before writing SQL."
+
+        by_ds_name = {ds["name"]: ds for ds in datasources}
+        grouped_results: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        matched_tables: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+        seen_table_ids: set[str] = set()
+        for r in results:
+            ds_name = r.get("datasource")
+            if not ds_name or ds_name not in by_ds_name:
+                continue
+            ds = by_ds_name[ds_name]
+            grouped_results[ds_name].append(r)
+            tbl, term_label = self._matched_entity_table(ds, r)
+            if tbl is not None and tbl["id"] not in seen_table_ids:
+                seen_table_ids.add(tbl["id"])
+                matched_tables.append((ds, tbl, term_label))
+
+        links: list[dict[str, Any]] = []
+        for ds_name, ds_results in grouped_results.items():
+            if len(ds_results) >= 2:
+                for lnk in self._entity_links(by_ds_name[ds_name], ds_results):
+                    links.append({**lnk, "datasource": ds_name})
+
+        unlinked = [x for x in links if x["state"] in ("only_through_shared_parent", "not_linked")]
+        if unlinked and verdict == "answerable":
+            verdict = "uncertain"
+            advice = " ".join(x["note"] for x in unlinked) + " " + advice
+        per_parent = [x["note"] for x in links if x["state"] == "through_parent_in_question"]
+        if per_parent:
+            advice = " ".join(per_parent) + " " + advice
+
+        distinct_matched_ds = list(dict.fromkeys(r["datasource"] for r in results if r.get("datasource")))
+        if len(distinct_matched_ds) >= 2:
+            cross_candidates = self._discover_cross_source_joins(
+                [(ds, tbl) for ds, tbl, _term in matched_tables]
+            )
+            if cross_candidates:
+                hints = [c["on"] for c in cross_candidates[:4]]
+                note = (
+                    f"Matched entities span datasources ({', '.join(distinct_matched_ds)}). "
+                    f"Qualify tables as datasource.table in one SQLite query; candidate join key(s): {'; '.join(hints)}."
+                )
+                links.append({
+                    "between": distinct_matched_ds,
+                    "state": "cross_source",
+                    "candidates": cross_candidates,
+                    "note": note,
+                })
+                advice = note + " " + advice
+            else:
+                note = (
+                    f"Matched entities span datasources ({', '.join(distinct_matched_ds)}), "
+                    "and no obvious shared join key was detected automatically; inspect columns in get_query_context before joining."
+                )
+                links.append({
+                    "between": distinct_matched_ds,
+                    "state": "cross_source_unlinked",
+                    "candidates": [],
+                    "note": note,
+                })
+                if verdict == "answerable":
+                    verdict = "uncertain"
+                advice = note + " " + advice
+
+        concepts = sorted({
+            f"{r['datasource']}.{m['name']}"
+            for r in results
+            if r["state"] == "covered" and r.get("datasource")
+            for m in r["matches"][:1]
+            if m["kind"] == "term" and m.get("term_kind") == "concept"
+        })
+        if concepts:
+            advice += (
+                f" Concepts matched ({', '.join(concepts)}): answer 'what is / what do I know about' questions from "
+                "get_term (definition, body, relations, sources) rather than SQL."
+            )
+        return {
+            "datasource": datasource.strip(),
+            "datasources": [d["name"] for d in datasources],
+            "question": question,
+            "coverage": coverage,
+            "verdict": verdict,
+            "entities": results,
+            "links": links,
+            "next_step": advice,
+            "entity_rules": None if raw_entities else guidance.ENTITY_RULES,
+        }
+
+    def _matched_entity_table(
+        self, ds: dict[str, Any], entry: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str]:
+        ref = None
+        if entry["state"] in ("covered", "covered_via_glossary") and entry.get("matches"):
+            top = entry["matches"][0]
+            if top["kind"] == "table":
+                try:
+                    tbl = self.table_ref(ds, top["name"])
+                    return tbl, tbl["name"]
+                except OntologyError:
+                    return None, ""
+            ref = top["name"] if top["kind"] == "term" else top.get("term")
+        elif entry["state"] == "covered_by_value" and entry.get("value_matches"):
+            ref = entry["value_matches"][0].get("term")
+        elif entry["state"] == "unmodeled_table" and entry.get("matches"):
+            try:
+                tbl = self.table_ref(ds, entry["matches"][0]["name"])
+                return tbl, tbl["name"]
+            except OntologyError:
+                return None, ""
+        if not ref:
+            return None, ""
+        try:
+            term = self.term_ref(ds, ref)
+        except OntologyError:
+            return None, ""
+        tid = term.get("primary_table_id")
+        if not tid:
+            return None, term["name"]
+        return self.store.table(tid), term["name"]
+
+    def _column_sample_set(self, ds: dict[str, Any], table_name: str, col: dict[str, Any]) -> set[str]:
+        if col.get("pii"):
+            return set()
+        raw = col.get("sample_values")
+        if isinstance(raw, list) and raw:
+            return {str(v).strip().casefold() for v in raw if v is not None}
+        path = cross_source._sqlite_file(self, ds, raise_on_missing_cred=False)
+        if path is None:
+            return set()
+        try:
+            uri = "file:" + urllib.parse.quote(str(path), safe="/:") + "?mode=ro"
+            con = sqlite3.connect(uri, uri=True)
+            try:
+                qt = '"' + table_name.replace('"', '""') + '"'
+                qc = '"' + str(col["name"]).replace('"', '""') + '"'
+                rows = con.execute(
+                    f"SELECT DISTINCT {qc} FROM {qt} WHERE {qc} IS NOT NULL LIMIT 50"
+                ).fetchall()
+                return {str(r[0]).strip().casefold() for r in rows if r and r[0] is not None}
+            finally:
+                con.close()
+        except Exception:  # noqa: BLE001
+            return set()
+
+    def _is_column_unique(self, ds: dict[str, Any], tbl: dict[str, Any], col: dict[str, Any]) -> bool:
+        if col.get("is_unique"):
+            return True
+        if _single_pk_column(tbl) == col["name"].casefold():
+            return True
+        if self.knowledge.is_knowledge(ds):
+            for t in self.store.terms(ds["id"]):
+                spec = t.get("spec") or {}
+                keys = spec.get("keys") or []
+                if t.get("primary_table_id") == tbl["id"] and len(keys) == 1 and str(keys[0]).casefold() == col["name"].casefold():
+                    # Only unique across all rows if there are no retired duplicates yet.
+                    counts = self.knowledge.history_counts(ds, [tbl["name"]]).get(tbl["name"])
+                    if counts is None or not counts.retired:
+                        return True
+        return False
+
+    def _discover_cross_source_joins(
+        self,
+        tables_with_ds: list[tuple[dict[str, Any], dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        """Deterministic cross-datasource join candidates ranked by key stem, type compatibility and value overlap."""
+        from .naming import compact_singular
+
+        def key_stem(tbl_name: str, col_name: str) -> tuple[str, bool]:
+            base = id_base(col_name)
+            if base == "":
+                return compact_singular(tbl_name), True
+            if base is not None:
+                return compact_singular(base), True
+            return compact_singular(col_name), False
+
+        candidates: list[tuple[tuple[int, int, int, float, int], dict[str, Any]]] = []
+        for i, (ds_a, tbl_a) in enumerate(tables_with_ds):
+            cols_a = [c for c in self.store.columns(tbl_a["id"]) if not c["name"].startswith("_")]
+            for ds_b, tbl_b in tables_with_ds[i + 1 :]:
+                if ds_a["id"] == ds_b["id"]:
+                    continue
+                cols_b = [c for c in self.store.columns(tbl_b["id"]) if not c["name"].startswith("_")]
+                pair_hits: list[tuple[tuple[int, int, int, float, int], dict[str, Any]]] = []
+                for ca in cols_a:
+                    if ca.get("pii"):
+                        continue
+                    stem_a, id_like_a = key_stem(tbl_a["name"], ca["name"])
+                    bare_a = id_base(ca["name"]) == ""
+                    for cb in cols_b:
+                        if cb.get("pii"):
+                            continue
+                        stem_b, id_like_b = key_stem(tbl_b["name"], cb["name"])
+                        bare_b = id_base(cb["name"]) == ""
+                        exact_name = ca["name"].casefold() == cb["name"].casefold() and not (bare_a and bare_b and stem_a != stem_b)
+                        stem_match = bool(stem_a and stem_a == stem_b and (id_like_a or id_like_b or exact_name))
+                        if bare_a and bare_b and stem_a != stem_b:
+                            continue
+
+                        a_coarse = _coarse_type(ca.get("data_type"))
+                        b_coarse = _coarse_type(cb.get("data_type"))
+                        a_num = a_coarse in ("BIGINT", "DOUBLE", "BOOLEAN")
+                        b_num = b_coarse in ("BIGINT", "DOUBLE", "BOOLEAN")
+                        type_compatible = a_num == b_num
+
+                        sa = self._column_sample_set(ds_a, tbl_a["name"], ca)
+                        sb = self._column_sample_set(ds_b, tbl_b["name"], cb)
+                        overlap: float | None = None
+                        if sa and sb:
+                            overlap = round(len(sa & sb) / min(len(sa), len(sb)), 2)
+
+                        high_value_match = (
+                            not exact_name
+                            and not stem_match
+                            and type_compatible
+                            and a_coarse == "TEXT"
+                            and overlap is not None
+                            and overlap >= 0.5
+                            and min(len(sa), len(sb)) >= 2
+                        )
+                        if not (exact_name or stem_match or high_value_match):
+                            continue
+                        # Drop non-key same-named measure/date columns (e.g. amount = amount) that don't overlap as keys.
+                        if not id_like_a and not id_like_b and a_coarse in ("DOUBLE", "TIMESTAMP", "DATE"):
+                            continue
+
+                        left_ref = f"{ds_a['name']}.{tbl_a['name']}.{ca['name']}"
+                        right_ref = f"{ds_b['name']}.{tbl_b['name']}.{cb['name']}"
+                        a_unique = self._is_column_unique(ds_a, tbl_a, ca)
+                        b_unique = self._is_column_unique(ds_b, tbl_b, cb)
+                        if a_unique and b_unique:
+                            cardinality = "one_to_one"
+                        elif a_unique and not b_unique:
+                            cardinality = "one_to_many"
+                        elif not a_unique and b_unique:
+                            cardinality = "many_to_one"
+                        else:
+                            cardinality = "many_to_many"
+
+                        cautions: list[str] = []
+                        if not type_compatible:
+                            cautions.append(
+                                f"Key format differs: {left_ref} is {ca.get('data_type') or 'unknown'} and "
+                                f"{right_ref} is {cb.get('data_type') or 'unknown'}; cast or format both sides before joining."
+                            )
+                        elif overlap is not None and overlap < 0.05:
+                            cautions.append(
+                                f"Sampled values of {left_ref} and {right_ref} barely overlap ({overlap:.0%}); confirm code formats match."
+                            )
+
+                        if cardinality == "one_to_many":
+                            cautions.append(
+                                f"Fan-out caution: {ds_a['name']}.{tbl_a['name']} rows repeat for each matching "
+                                f"{ds_b['name']}.{tbl_b['name']} row; aggregate {ds_b['name']}.{tbl_b['name']} first before summing {ds_a['name']}.{tbl_a['name']}."
+                            )
+                        elif cardinality == "many_to_one":
+                            cautions.append(
+                                f"Fan-out caution: {ds_b['name']}.{tbl_b['name']} rows repeat for each matching "
+                                f"{ds_a['name']}.{tbl_a['name']} row; aggregate {ds_a['name']}.{tbl_a['name']} first before summing {ds_b['name']}.{tbl_b['name']}."
+                            )
+                        elif cardinality == "many_to_many":
+                            cautions.append(
+                                f"Fan-out caution: neither {left_ref} nor {right_ref} is unique; aggregate by the join key in a CTE/subquery before joining."
+                            )
+
+                        score_key = (
+                            1 if (exact_name and (id_like_a or id_like_b or a_unique or b_unique)) else 0,
+                            1 if (exact_name or stem_match) else 0,
+                            1 if type_compatible else 0,
+                            overlap if overlap is not None else 0.25,
+                            1 if (a_unique or b_unique) else 0,
+                        )
+                        pair_hits.append((
+                            score_key,
+                            {
+                                "left": left_ref,
+                                "right": right_ref,
+                                "on": f"{left_ref} = {right_ref}",
+                                "type_compatible": type_compatible,
+                                "sample_overlap": overlap,
+                                "cardinality": cardinality,
+                                "cautions": cautions,
+                            },
+                        ))
+                pair_hits.sort(key=lambda item: item[0], reverse=True)
+                candidates.extend(pair_hits[:2])
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in candidates]
 
     def _glossary_targets(self, ds: dict[str, Any], definition: str, docs) -> list[dict[str, Any]]:
         """What a glossary definition points at in the semantic model.
@@ -2418,8 +2935,18 @@ class OntologyService:
         question: str | None = None,
         datasource: str | None = None,
         authorized: bool = False,
+        *,
+        principal: str | None = None,
     ) -> dict[str, Any]:
-        ds = self._authorize_ds("get_query_context", datasource)
+        if self._is_multi_datasource_spec(datasource):
+            return self._get_query_context_multi(
+                terms,
+                question=question,
+                datasource=str(datasource),
+                authorized=authorized,
+                principal=principal,
+            )
+        ds = self._authorize_ds("get_query_context", datasource, principal=principal)
         if self.knowledge.is_knowledge(ds):
             self.knowledge.index.sync()
         dialect = self.dialect(ds)
@@ -2440,7 +2967,7 @@ class OntologyService:
             if t["id"] in seen_ids:
                 continue
             seen_ids.add(t["id"])
-            view = self.get_term(t["id"], datasource=ds["name"])
+            view = self.get_term(t["id"], datasource=ds["name"], principal=principal)
             view.pop("related_terms", None)
             view.pop("id", None)
             if self.knowledge.is_knowledge(ds) and view.get("relations"):
@@ -2553,6 +3080,232 @@ class OntologyService:
                 + "\n- Authorized-only mode is active: filter knowledge entity tables with _status = 'authorized' (or call run_sql with authorized=true)."
             )
         for view in term_views:  # one line per column: the same facts as get_term, a third shorter
+            view["columns"] = [_column_line(a) for a in view.pop("attributes", [])]
+        return out
+
+    def _get_query_context_multi(
+        self,
+        terms: list[str],
+        *,
+        question: str | None,
+        datasource: str,
+        authorized: bool,
+        principal: str | None,
+    ) -> dict[str, Any]:
+        datasources = self._resolve_multi_datasources("get_query_context", datasource, principal=principal)
+        by_key = {ds["name"].casefold(): ds for ds in datasources}
+        for ds in datasources:
+            if self.knowledge.is_knowledge(ds):
+                self.knowledge.index.sync()
+
+        resolved: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        unresolved: list[str] = []
+        terms_by_ds = {ds["id"]: self.store.terms(ds["id"]) for ds in datasources}
+
+        for raw_ref in terms:
+            ref = (raw_ref or "").strip()
+            if not ref:
+                continue
+            if "." in ref:
+                prefix, rest = ref.split(".", 1)
+                target_ds = by_key.get(prefix.strip().casefold())
+                if target_ds is not None and rest.strip():
+                    try:
+                        resolved.append((target_ds, self.term_ref(target_ds, rest.strip())))
+                    except OntologyError as exc:
+                        unresolved.append(f"{target_ds['name']}: {exc}")
+                    continue
+            matches: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for ds in datasources:
+                hit = find_term(terms_by_ds[ds["id"]], ref)
+                if hit is not None:
+                    matches.append((ds, hit))
+            if len(matches) == 1:
+                resolved.append(matches[0])
+            elif len(matches) > 1:
+                listed = ", ".join(f"{d['name']}.{t['name']}" for d, t in matches)
+                unresolved.append(
+                    f"Term {ref!r} exists in multiple datasources ({listed}); qualify it as 'datasource.Term'."
+                )
+            else:
+                suggestions: list[str] = []
+                for ds in datasources:
+                    for h in self._search(ds, ref, kinds=["term"], limit=2):
+                        suggestions.append(f"{ds['name']}.{h['name']}")
+                hint = f" Closest Terms: {', '.join(suggestions[:5])}." if suggestions else ""
+                unresolved.append(f"No Term named {ref!r}.{hint}")
+
+        if not resolved:
+            raise OntologyError("None of the Terms resolved. " + " ".join(unresolved))
+
+        seen_ids: set[str] = set()
+        term_views: list[dict[str, Any]] = []
+        table_ids_by_ds: dict[str, list[str]] = defaultdict(list)
+        tables_with_ds: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        knowledge_queried_tables: dict[str, tuple[dict[str, Any], dict[str, dict[str, Any]]]] = {}
+        context_warnings: list[str] = []
+
+        for ds, t in resolved:
+            if t["id"] in seen_ids:
+                continue
+            seen_ids.add(t["id"])
+            view = self.get_term(t["id"], datasource=ds["name"], principal=principal)
+            view.pop("related_terms", None)
+            view.pop("id", None)
+            view["datasource"] = ds["name"]
+            if self.knowledge.is_knowledge(ds) and view.get("relations"):
+                disputed_rels = [r for r in view["relations"] if r.get("status") == "disputed"]
+                if disputed_rels:
+                    context_warnings.append(
+                        f"Term '{ds['name']}.{view['name']}' has {len(disputed_rels)} disputed relation(s); review before relying on them or pass authorized=true."
+                    )
+                if authorized:
+                    view["relations"] = [r for r in view["relations"] if r.get("status") == "authorized"]
+            for key in ("note", "certified_at", "synonyms", "relations", "sql_attributes", "sources"):
+                if not view.get(key):
+                    view.pop(key, None)
+            if view.get("kind") == "entity":
+                view.pop("kind")
+            if t.get("primary_table_id"):
+                tbl = self.store.table(t["primary_table_id"])
+                if tbl is not None:
+                    view["qualified_table"] = f"{ds['name']}.{tbl['name']}"
+                    if tbl["id"] not in table_ids_by_ds[ds["id"]]:
+                        table_ids_by_ds[ds["id"]].append(tbl["id"])
+                        tables_with_ds.append((ds, tbl))
+                    if self.knowledge.is_knowledge(ds):
+                        _, qmap = knowledge_queried_tables.setdefault(ds["id"], (ds, {}))
+                        qmap[tbl["name"]] = view
+            term_views.append(view)
+
+        for kds, queried_tables in knowledge_queried_tables.values():
+            for d in self.knowledge.disputed_summary(kds, list(queried_tables)):
+                v = queried_tables.get(d["table"])
+                if v is not None:
+                    v["disputed_records"] = d["disputed_count"]
+                    v["open_conflicts"] = d["open_conflicts"]
+                context_warnings.append(
+                    f"Entity '{d['entity']}' ({kds['name']}.{d['table']}) has {d['disputed_count']} disputed record(s) "
+                    f"({d['open_conflicts']} open conflict(s)); review with list_conflicts or filter with _status = 'authorized' (or run_sql(..., authorized=true))."
+                )
+            retired = []
+            for name, h in self.knowledge.history_counts(kds, list(queried_tables)).items():
+                v = queried_tables.get(name)
+                if v is None or not h.retired:
+                    continue
+                if h.superseded:
+                    v["superseded_records"] = h.superseded
+                if h.retracted:
+                    v["retracted_records"] = h.retracted
+                retired.append(f"{kds['name']}.{name} ({h.superseded} superseded, {h.retracted} retracted)")
+            if retired and not authorized:
+                context_warnings.append(
+                    "Old versions and withdrawn facts stay in their tables: " + ", ".join(retired) + ". "
+                    "For what is true now, add _status NOT IN ('superseded', 'retracted') for each of these tables, "
+                    "or pass current=true to run_sql."
+                )
+
+        all_hops: list[dict[str, Any]] = []
+        all_role_notes: list[str] = []
+        all_shared_notes: list[str] = []
+        all_unreachable: list[str] = []
+        by_datasource_paths: dict[str, dict[str, Any]] = {}
+        for ds in datasources:
+            tids = table_ids_by_ds.get(ds["id"]) or []
+            if not tids:
+                continue
+            g = self._graph(ds)
+            hops, unreachable = g.connect(tids)
+            ds_role_notes: list[str] = []
+            qualified_hops: list[dict[str, Any]] = []
+            for hop in hops:
+                ids = [k for k, v in g.tables.items() if _label(v["schema_name"], v["name"]) in (hop["from"], hop["to"])]
+                if len(ids) == 2:
+                    alts = [x for x in g.alternatives(ids[0], ids[1]) if x["relationship_id"] != hop["relationship_id"]]
+                    if alts:
+                        note = f"{ds['name']}: {hop['on']} is the default; other roles: " + "; ".join(
+                            f"{x['on']} ({x['role']})" for x in alts
+                        )
+                        ds_role_notes.append(note)
+                        all_role_notes.append(note)
+                qhop = {**hop, "datasource": ds["name"]}
+                qualified_hops.append(qhop)
+                all_hops.append(qhop)
+            ds_shared = [_shared_parent_note(s) for s in shared_parents(hops)]
+            all_shared_notes.extend(ds_shared)
+            ds_unreach = [f"{ds['name']}.{g.tables[tid]['name']}" for tid in unreachable]
+            all_unreachable.extend(ds_unreach)
+            by_datasource_paths[ds["name"]] = {
+                "hops": qualified_hops,
+                "join_sql": self._render_join(ds, hops),
+                "role_notes": ds_role_notes,
+                "shared_parent_notes": ds_shared,
+                "unreachable_terms": ds_unreach,
+            }
+
+        cross_source_joins = self._discover_cross_source_joins(tables_with_ds)
+
+        examples: list[dict[str, Any]] = []
+        glossary_seen: set[str] = set()
+        glossary: list[dict[str, str]] = []
+        for ds in datasources:
+            if question and len(examples) < 3:
+                ex_docs = [d for d in self._docs(ds) if d.kind == "example"]
+                for hit in self._search(ds, question, kinds=["example"], limit=3, docs=ex_docs):
+                    if hit["score"] >= 0.35 and all(x["question"] != hit["name"] for x in examples):
+                        examples.append({
+                            "datasource": ds["name"],
+                            "question": hit["name"],
+                            "sql": hit["sql"],
+                            "score": hit["score"],
+                        })
+            for g_entry in self.store.glossary(ds["id"]):
+                g_key = g_entry["name"].casefold()
+                if g_key not in glossary_seen and len(glossary) < 30:
+                    glossary_seen.add(g_key)
+                    glossary.append({"name": g_entry["name"], "definition": g_entry["definition"]})
+
+        used_ds_names = list(dict.fromkeys(v["datasource"] for v in term_views))
+        anchor_hint = used_ds_names[0] if used_ds_names else datasources[0]["name"]
+        cross_rules = (
+            guidance.SQL_RULES
+            + "\n- Cross-source SQLite execution: qualify every table as datasource.table (e.g. "
+            + ", ".join(v["qualified_table"] for v in term_views if v.get("qualified_table"))[:160]
+            + f"), use SQLite functions (e.g. strftime), and pass datasource={anchor_hint!r} to validate_sql and run_sql."
+        )
+        out: dict[str, Any] = {
+            "datasource": datasource.strip(),
+            "datasources": [d["name"] for d in datasources],
+            "dialect": "sqlite",
+            "terms": term_views,
+            "join_path": {
+                "hops": all_hops,
+                "join_sql": None,
+                "role_notes": all_role_notes,
+                "shared_parent_notes": all_shared_notes,
+                "unreachable_terms": all_unreachable,
+                "by_datasource": by_datasource_paths,
+            },
+            "cross_source_joins": cross_source_joins,
+            "verified_examples": examples[:3],
+            "glossary": glossary,
+            "unresolved": unresolved,
+            "sql_rules": cross_rules,
+            "answer_checklist": guidance.ANSWER_CHECKLIST,
+            "next_step": (
+                f"Write one SQLite query qualifying every table as datasource.table, review cross_source_joins cautions, "
+                f"then call validate_sql(..., datasource={anchor_hint!r}) and run_sql(..., datasource={anchor_hint!r})."
+            ),
+        }
+        if context_warnings:
+            out["warnings"] = list(dict.fromkeys(context_warnings))
+        if authorized:
+            out["authorized_only"] = True
+            out["sql_rules"] = (
+                out["sql_rules"]
+                + "\n- Authorized-only mode is active: filter knowledge entity tables with _status = 'authorized' (or call run_sql with authorized=true)."
+            )
+        for view in term_views:
             view["columns"] = [_column_line(a) for a in view.pop("attributes", [])]
         return out
 
@@ -2864,6 +3617,8 @@ class OntologyService:
                 for name in route.sources:
                     if name.casefold() != ds["name"].casefold():
                         self._check_access(principal=principal, datasource=name, tool="run_sql")
+                if eff_policy == "report" and any(self.knowledge.is_knowledge(self.ds(n)) for n in route.sources):
+                    authorized = True
                 return cross_source.execute(
                     self, route, question=question, max_rows=max_rows, authorized=authorized,
                     policy=eff_policy, principal=principal, current=current,
@@ -3019,19 +3774,32 @@ class OntologyService:
             out["disputed_warnings"] = disputed_warnings
         if result.truncated:
             out["notes"].append(f"Only the first {cap} rows are shown; do not present them as a complete list or total.")
-        self._remember_result(qid, ds, sql, question, rows_out, result.truncated)
+        self._remember_result(
+            qid, ds, sql, question, rows_out, result.truncated,
+            datasources=[ds["name"]], principal=principal,
+        )
         return out
 
     RECENT_RESULTS = 32
 
     def _remember_result(
         self, qid: str, ds: dict[str, Any], sql: str, question: str | None, rows: list[list[Any]], truncated: bool,
-        dialect: str | None = None,
+        dialect: str | None = None, *, datasources: list[str] | None = None, principal: str | None = None,
     ) -> None:
+        from .security import current_principal
+
+        eff_principal = principal or current_principal(self.principal)
+        sources = list(dict.fromkeys(datasources)) if datasources else [ds["name"]]
         with self._recent_lock:
             self._recent[qid] = {
-                "datasource": ds["name"], "sql": sql, "question": question or "", "rows": rows,
-                "truncated": truncated, "dialect": dialect or self.dialect(ds),
+                "datasource": ds["name"],
+                "datasources": sources,
+                "principal": eff_principal,
+                "sql": sql,
+                "question": question or "",
+                "rows": rows,
+                "truncated": truncated,
+                "dialect": dialect or self.dialect(ds),
             }
             while len(self._recent) > self.RECENT_RESULTS:
                 self._recent.popitem(last=False)
@@ -3065,7 +3833,20 @@ class OntologyService:
                         "pass sql to run the query again."
                     )
             else:
-                self._authorize_ds("check_answer", hit["datasource"], principal=principal)
+                for ds_name in hit.get("datasources") or [hit["datasource"]]:
+                    self._authorize_ds("check_answer", ds_name, principal=principal)
+                policy = getattr(self, "_access_policy", None)
+                if policy is not None:
+                    from .security import current_principal
+
+                    caller = principal or current_principal(self.principal)
+                    owner = hit.get("principal")
+                    if owner is not None and caller != owner:
+                        grant = policy.users.get(caller or "")
+                        if grant is None or grant.role != "admin":
+                            raise OntologyError(
+                                f"Access denied: user {caller!r} cannot check query_id {qid!r} created by another user."
+                            )
         if hit is None and (sql or "").strip():
             ran = self.run_sql(sql, question, self.settings.max_rows, datasource, principal=principal)
             if ran.get("blocked"):
@@ -3166,7 +3947,13 @@ class OntologyService:
         q = (question or "").strip()
         if not q:
             raise OntologyError("question is required.")
-        masked = mask_pii_literals(sql.strip(), self._query_columns(ds), self.dialect(ds))
+        if route is not None and route.kind == "cross":
+            vc = cross_source._virtual_catalog(self, route)
+            masked = mask_pii_literals(route.sql, vc.all_columns, "sqlite")
+            if not masked.columns:
+                masked = MaskedSql(sql.strip())
+        else:
+            masked = mask_pii_literals(sql.strip(), self._query_columns(ds), self.dialect(ds))
         q, note = mask_text(q, masked.values), mask_text(note, masked.values)
         prev = self.store.one("SELECT id FROM example_query WHERE datasource_id = ? AND lower(question) = lower(?)", (ds["id"], q))
         if prev:
