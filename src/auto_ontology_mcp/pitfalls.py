@@ -3833,6 +3833,418 @@ def _foreign_price_charge(q: Query, qty: dict[str, Any], qty_expr: exp.Column) -
     return None
 
 
+# ------------------------------------------------------------------ the question's words read against the query
+# Korean words for things and dates people ask about, as the English stems table and column names use.
+# Only general business words: a word added because one schema uses it would teach the check that schema.
+_KO_THING: dict[str, tuple[str, ...]] = {
+    "책": ("book",), "도서": ("book",), "회원": ("member",), "저자": ("author",), "작가": ("author",),
+    "대출": ("loan",), "예약": ("booking", "reservation", "hold"), "주문": ("order",), "고객": ("customer",),
+    "직원": ("employee", "staff"), "사원": ("employee",), "제품": ("product",), "상품": ("product",),
+    "결제": ("payment",), "납부": ("payment",), "벌금": ("fine",), "지점": ("branch",), "분관": ("branch",),
+    "사본": ("copy",), "환자": ("patient",), "의사": ("doctor",), "학생": ("student",), "교사": ("teacher",),
+    "강좌": ("course",), "과목": ("course",), "송장": ("invoice",), "청구서": ("invoice",), "티켓": ("ticket",),
+    "부서": ("department",), "매장": ("store",), "공급업체": ("supplier",), "계정": ("account",), "구독": ("subscription",),
+    "방문": ("visit",), "처방": ("prescription",), "수강": ("enrollment",), "배송": ("shipment",), "리뷰": ("review",),
+}
+_KO_DATE: dict[str, tuple[str, ...]] = {
+    "준비": ("ready",), "반납": ("return",), "마감": ("due", "deadline"), "기한": ("due", "deadline"), "만기": ("due",),
+    "예정": ("due", "scheduled", "planned", "expected"), "배송": ("ship", "deliver"), "발송": ("ship",), "출고": ("ship",),
+    "주문": ("order",), "결제": ("paid", "payment"), "지급": ("paid",), "납부": ("paid",), "가입": ("join", "signup"),
+    "입사": ("hire",), "채용": ("hire",), "퇴사": ("left", "leave"), "생성": ("create",), "등록": ("register", "enrol"),
+    "수정": ("update", "modif"), "갱신": ("renew", "update"), "시작": ("start", "begin"), "종료": ("end", "close", "finish"),
+    "완료": ("complete", "finish", "close"), "취소": ("cancel",), "출발": ("depart",), "도착": ("arrive",),
+    "요청": ("request",), "접수": ("receive", "request"), "승인": ("approve",), "개설": ("open",), "개업": ("open",),
+    "구매": ("purchase",), "구입": ("purchase",), "발행": ("issue",), "청구": ("bill",), "대출": ("borrow",),
+    "생년": ("birth",), "출생": ("birth",), "만료": ("expire",), "해지": ("cancel",), "입금": ("receive", "paid"),
+}
+_GENERIC_TOKENS = frozenset({"on", "at", "date", "dt", "time", "ts", "timestamp", "datetime", "day", "utc", "local", "id", "of"})
+
+
+def _word_stem(word: str) -> str:
+    w = word.casefold()
+    for suffix in ("ing", "ed", "es", "al", "ure", "s", "e"):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            return w[: -len(suffix)]
+    return w
+
+
+def _same_stem(a: str, b: str) -> bool:
+    return a == b or (min(len(a), len(b)) >= 4 and (a.startswith(b) or b.startswith(a)))
+
+
+def _question_stems(question: str, lexicon: dict[str, tuple[str, ...]]) -> set[str]:
+    """Stems of the question's English words, and of the English words its Korean words stand for."""
+    stems = {_word_stem(w) for w in re.findall(r"[a-z]+", question.casefold())}
+    for ko, words in lexicon.items():
+        if ko in question:
+            stems.update(_word_stem(w) for w in words)
+    return stems
+
+
+def _name_tokens(name: str, *, drop: Iterable[str] = ()) -> set[str]:
+    words = re.findall(r"[a-z]+", re.sub(r"(?<=[a-z])(?=[A-Z])", "_", name).casefold())
+    dropped = {_word_stem(d) for d in drop}
+    return {_word_stem(w) for w in words if w not in _GENERIC_TOKENS} - dropped
+
+
+def _mentions(stems: set[str], tokens: set[str]) -> bool:
+    return any(_same_stem(s, t) for s in stems for t in tokens)
+
+
+def _table_for(q: Query, word: str) -> str | None:
+    """The catalog table whose name holds things called *word* (singular or plural), if one does."""
+    word = word.casefold()
+    for table in q.tables:
+        if word in _forms(table):
+            return table
+    return None
+
+
+def _ko_table(q: Query, word: str) -> str | None:
+    for ko, english in _KO_THING.items():
+        if word == ko or word.endswith(ko):
+            for name in english:
+                if (table := _table_for(q, name)) is not None:
+                    return table
+    return None
+
+
+def _named_tables(q: Query) -> set[str]:
+    """Tables the question names, in English or through the Korean words above."""
+    found = {t for w in re.findall(r"[a-z]+", q.question.casefold()) if (t := _table_for(q, w))}
+    for ko in _KO_THING:
+        if ko in q.question and (table := _ko_table(q, ko)):
+            found.add(table)
+    return found
+
+
+# Strict and inclusive bounds. Inclusive phrases come first so 'no more than' is not read as 'more than'.
+_BOUND_BEFORE = re.compile(
+    r"\b(?:(?P<inc>at\s+least|at\s+most|no\s+(?:more|less|fewer|later|earlier)\s+than|not\s+(?:more|less|fewer)\s+than|"
+    r"up\s+to|on\s+or\s+(?:after|before)|by)|"
+    r"(?P<strict>(?:more|greater|higher|larger|longer|later|earlier|less|fewer|lower|smaller|shorter)\s+than|"
+    r"over|above|under|below|exceed(?:s|ed|ing)?|after|before|beyond))\s+(?P<rest>[^,.;?!]{1,60})",
+    re.IGNORECASE,
+)
+_BOUND_AFTER = re.compile(
+    r"(?P<value>\d[\d,]*(?:\.\d+)?)\s*[A-Za-z%]{0,8}\s+(?P<inc>or\s+(?:more|less|fewer|above|below|greater|higher|lower|later|earlier)|"
+    r"and\s+(?:above|up|over|below|under))\b",
+    re.IGNORECASE,
+)
+_BOUND_KO = re.compile(
+    r"(?P<value>\d{4}-\d{2}-\d{2}|\d[\d,]*(?:\.\d+)?)\s*(?:[A-Za-z%]{1,8}|[가-힣]{1,3})?\s*(?:을|를|이|가|은|는)?\s*"
+    r"(?:(?P<inc>이상|이하|까지)|(?P<strict>초과|미만|넘[는은게긴어]|지난))"
+)
+_BOUND_KO_WORD = re.compile(r"(?P<word>[가-힣]+?)(?:일|날짜|시각|시간)?(?:을|를|보다)\s*(?P<strict>지난|넘긴|넘은|초과한|늦은|늦게)")
+_VALUE = re.compile(r"(?:the\s+|a\s+|an\s+)?[$€£₩]?\s*(\d{4}-\d{2}-\d{2}(?:[ T][\d:]+)?|\d[\d,]*(?:\.\d+)?)(?![\d-])")
+_FLIPPED = {exp.GT: exp.GTE, exp.GTE: exp.GT, exp.LT: exp.LTE, exp.LTE: exp.LT}
+_MIRRORED = {exp.GT: exp.LT, exp.GTE: exp.LTE, exp.LT: exp.GT, exp.LTE: exp.GTE}
+_SYMBOL = {exp.GT: ">", exp.GTE: ">=", exp.LT: "<", exp.LTE: "<="}
+
+
+def _bounds_asked(question: str) -> list[tuple[str, bool, str | None, set[str]]]:
+    """``(phrase, strict, value, word stems)`` for each bound the question states."""
+    out: list[tuple[str, bool, str | None, set[str]]] = []
+    for m in _BOUND_BEFORE.finditer(question):
+        if re.search(r"\b(?:not|never|no)\s+$", question[: m.start()], re.IGNORECASE):
+            continue  # 'not after' turns the bound around
+        rest = m.group("rest")
+        value = _VALUE.match(rest)
+        phrase = m.group(0)[: m.start("rest") - m.start()].strip()
+        if value:
+            out.append((phrase, m.group("strict") is not None, value.group(1).replace(",", ""), set()))
+        elif m.group("inc") is None or not phrase.casefold().startswith("by"):
+            words = re.findall(r"[a-z]+", rest.casefold())[:4]
+            words = [w for w in words if w not in ("the", "their", "its", "his", "her", "a", "an", "scheduled", "planned")][:2] \
+                if words[:1] != ["scheduled"] else words[:2]
+            out.append((phrase, m.group("strict") is not None, None, {_word_stem(w) for w in words}))
+    for m in _BOUND_AFTER.finditer(question):
+        out.append((m.group(0), False, m.group("value").replace(",", ""), set()))
+    for m in _BOUND_KO.finditer(question):
+        out.append((m.group(0), m.group("strict") is not None, m.group("value").replace(",", ""), set()))
+    for m in _BOUND_KO_WORD.finditer(question):
+        stems = {_word_stem(w) for ko, words in _KO_DATE.items() if ko in m.group("word") for w in words}
+        if stems:
+            out.append((m.group(0), True, None, stems))
+    return out
+
+
+def _same_value(node: exp.Expression, value: str) -> bool:
+    if not isinstance(node, exp.Literal):
+        return False
+    text = str(node.this)
+    if text == value or text.startswith(value + " ") or text.startswith(value + "T"):
+        return True
+    a, b = _number(text), _number(value)
+    return a is not None and b is not None and a == b
+
+
+def boundary_operator(q: Query) -> Iterator[Finding]:
+    """'More than 50' written as >= 50, or 'at least 50' as > 50: the rows on the boundary go the wrong way."""
+    if not q.question:
+        return
+    asked = _bounds_asked(q.question)
+    if not asked:
+        return
+    for node in q.find(*RANGES):
+        left, right = _unparen(node.left), _unparen(node.right)
+        for phrase, strict, value, stems in asked:
+            if value is not None:
+                hit = _same_value(left, value) or _same_value(right, value)
+            else:
+                hit = any(isinstance(s, exp.Column) and _mentions(stems, _name_tokens(s.name)) for s in (left, right))
+            if not hit:
+                continue
+            if strict == isinstance(node, (exp.GT, exp.LT)):
+                return  # the operator already says what the question says
+            kind = _FLIPPED[type(node)]
+            a, b = node.left, node.right
+            if isinstance(left, exp.Literal) and not isinstance(right, exp.Literal):
+                kind, a, b = _MIRRORED[kind], b, a  # 50 < x reads x > 50
+            fixed = kind(this=a.copy(), expression=b.copy())
+            kind = "a strict" if strict else "an inclusive"
+            yield Finding(
+                "boundary_operator",
+                f"The question says '{phrase}', {kind} bound, but {q.sql(node)} uses the {_SYMBOL[type(node)]} operator, "
+                f"so rows equal to the bound are {'kept' if strict else 'dropped'}. Write {q.sql(fixed)}.",
+            )
+            return
+
+
+def _is_date_column(col: dict[str, Any]) -> bool:
+    dtype = str(col.get("data_type") or "").upper()
+    return bool(_date_notation(col)) or "DATE" in dtype or "TIME" in dtype
+
+
+def date_column_choice(q: Query) -> Iterator[Finding]:
+    """The question names one date of a table with several ('ready date') and the query filters on another."""
+    if not q.question:
+        return
+    stems = _question_stems(q.question, _KO_DATE)
+    used: dict[str, dict[str, dict[str, Any]]] = {}
+    referenced: set[tuple[str, str]] = set()
+    for node in q.find(exp.Column):
+        meta = _column_meta(q, node)
+        if meta is None:
+            continue
+        key = (meta["table_name"].casefold(), meta["name"].casefold())
+        referenced.add(key)
+        if _is_date_column(meta) and node.find_ancestor(exp.Where, exp.Having) is not None:
+            used.setdefault(key[0], {})[key[1]] = meta
+    for table, cols in used.items():
+        if len(cols) != 1:
+            continue
+        chosen = next(iter(cols.values()))
+        drop = _forms(table)
+        if _mentions(stems, _name_tokens(chosen["name"], drop=drop)):
+            continue
+        better = [
+            c for c in _table_columns(q, table).values()
+            if _is_date_column(c) and (table, c["name"].casefold()) not in referenced
+            and _mentions(stems, _name_tokens(c["name"], drop=drop) | _name_tokens(c.get("description") or "", drop=drop))
+        ]
+        if len(better) != 1:
+            continue
+        yield Finding(
+            "date_column_choice",
+            f"The question names the date in {better[0]['name']}, but the query filters on {_name(chosen)}, another "
+            f"date column of {table}. Filter on {_name(better[0])} instead.",
+        )
+        return
+
+
+_COUNT_KO = re.compile(r"([가-힣]+?)(?:은|는|이|가|을|를|도)?\s*(?:모두\s*|총\s*)?몇\s*(?:명|권|개|건|대|곳|가지|번|회)")
+_WITHOUT_EN = re.compile(r"\b(?:without|with\s+no|ha(?:ve|s|d)\s+no|ha(?:ve|s|d)\s+never\s+had)\s+(?:any\s+|a\s+|an\s+)?([a-z]+)", re.IGNORECASE)
+_WITHOUT_KO = re.compile(r"([가-힣]+?)\s*(?:기록|내역|이력)?(?:이|가)?\s*(?:한\s*(?:건|번|개|권|명|회)도\s*)?(?:없는|없었던)")
+
+
+def _counted_table(q: Query) -> str | None:
+    hit = re.search(r"\b(?:how\s+many|number\s+of)\s+((?:[a-z]+\s*){1,3})", q.question, re.IGNORECASE)
+    if hit:
+        for word in re.findall(r"[a-z]+", hit.group(1).casefold()):
+            if (table := _table_for(q, word)) is not None:
+                return table
+        return None
+    ko = _COUNT_KO.search(q.question)
+    return _ko_table(q, ko.group(1)) if ko else None
+
+
+def _anti_tables(q: Query) -> set[str]:
+    """Tables a NOT EXISTS, NOT IN or LEFT JOIN ... IS NULL tests for missing rows."""
+    out: set[str] = set()
+    for node in q.find(exp.Not):
+        inner = _unparen(node.this)
+        if isinstance(inner, exp.Exists) or (isinstance(inner, exp.In) and inner.args.get("query") is not None):
+            out |= {t.name.casefold() for t in inner.find_all(exp.Table)}
+    for _scope, select in q.selects:
+        where = select.args.get("where")
+        nulls = {c.table.casefold() for t in (_conjuncts(where.this) if where else ())
+                 if isinstance(t, exp.Is) and isinstance(t.expression, exp.Null) and isinstance(c := _unparen(t.this), exp.Column)}
+        for join in select.args.get("joins") or []:
+            if join.side == "LEFT" and isinstance(join.this, exp.Table) and join.this.alias_or_name.casefold() in nulls:
+                out.add(join.this.name.casefold())
+    return out
+
+
+def target_table(q: Query) -> Iterator[Finding]:
+    """'How many books' counted on authors, or 'members without loans' tested against holds."""
+    if not q.question:
+        return
+    read = _read_tables(q)
+    counted = _counted_table(q)
+    if counted and counted not in read and q.find(exp.Count):
+        for count in q.find(exp.Count):
+            arg = _unparen(count.this) if count.this is not None else None
+            arg = _unparen(arg.this) if isinstance(arg, exp.Distinct) and arg.expressions == [] else arg
+            if isinstance(arg, exp.Distinct):
+                arg = arg.expressions[0] if arg.expressions else None
+            meta = _column_meta(q, arg) if isinstance(arg, exp.Column) else None
+            if meta and any(p.casefold() == counted for s, p, _k in _parents(q, meta["table_name"]) if s.casefold() == meta["name"].casefold()):
+                return  # COUNT(DISTINCT customer_id) on orders counts customers
+            if meta and _forms(counted)[0] in meta["name"].casefold():
+                return
+        grain = sorted(read)[0] if len(read) == 1 else ", ".join(sorted(read))
+        yield Finding(
+            "target_table",
+            f"The question counts {_forms(counted)[1]}, but the query never reads the {counted} table; it counts rows "
+            f"of {grain}. Count {counted} rows, joining {counted} to the tables that hold the condition.",
+        )
+        return
+    anti = _anti_tables(q)
+    if not anti:
+        return
+    wanted = None
+    for m in _WITHOUT_EN.finditer(q.question):
+        wanted = wanted or _table_for(q, m.group(1))
+    for m in _WITHOUT_KO.finditer(q.question):
+        wanted = wanted or _ko_table(q, m.group(1))
+    if wanted and wanted not in read:
+        yield Finding(
+            "target_table",
+            f"The question asks for rows without {_forms(wanted)[1]}, but the query tests for missing rows in "
+            f"{', '.join(sorted(anti))}, not in the {wanted} table. Test {wanted} instead: NOT EXISTS (SELECT 1 FROM "
+            f"{wanted} WHERE ...).",
+        )
+
+
+def join_path(q: Query) -> Iterator[Finding]:
+    """A dimension reached through another table than the one the question ties it to."""
+    if not q.question or not q.relations:
+        return
+    named = _named_tables(q)
+    if not named:
+        return
+    stems = _question_stems(q.question, {})
+    read = _read_tables(q)
+    into: dict[str, list[tuple[str, str]]] = {}
+    for r in q.relations:
+        if r["source_table"].casefold() != r["target_table"].casefold():
+            into.setdefault(r["target_table"].casefold(), []).append((r["source_table"].casefold(), r["source_column"]))
+    for node in q.find(exp.EQ):
+        if node.find_ancestor(exp.Join, exp.Where) is None:
+            continue
+        sides = [_column_meta(q, s) if isinstance(s := _unparen(x), exp.Column) else None for x in (node.left, node.right)]
+        if None in sides:
+            continue
+        for fk, key in (sides, sides[::-1]):
+            dim = key["table_name"].casefold()
+            via = fk["table_name"].casefold()
+            if (via, fk["name"]) not in [(s, c) for s, c in into.get(dim, [])] or via == dim:
+                continue
+            others = [(s, c) for s, c in into.get(dim, []) if s not in (via, dim) and s in named and s not in read]
+            if not others or via in named or _mentions(stems, _name_tokens(fk["name"], drop=_forms(dim))):
+                continue
+            linked = {r["target_table"].casefold() for r in q.relations if r["source_table"].casefold() in read} | {
+                r["source_table"].casefold() for r in q.relations if r["target_table"].casefold() in read}
+            other, column = next(((s, c) for s, c in others if s in linked), (None, None))
+            if other is None:
+                continue
+            yield Finding(
+                "join_path",
+                f"The query reaches {dim} through {via}.{fk['name']}, but the question speaks of the {_forms(other)[0]}'s "
+                f"{_forms(dim)[0]}. Join {other} and use {other}.{column} = {dim}.{key['name']} instead.",
+            )
+            return
+
+
+_PROPER_NAME = re.compile(r"(?<![A-Za-z])([A-Z][a-z]+(?:[-'][A-Za-z]+)?(?:\s+[A-Z][a-z]+(?:[-'][A-Za-z]+)?)+)")
+_PREFIX_ASKED = re.compile(r"\b(?:start|begin|end)(?:s|ing|ning)?\s+with\b|\bcontain|\binclud|\bprefix|\bsuffix|"
+                           r"(?:으로|로)\s*(?:시작|끝)|포함|들어가", re.IGNORECASE)
+_QUESTION_WORDS = frozenset({"how", "what", "which", "who", "list", "show", "find", "return", "give", "count", "for", "the", "in", "of"})
+
+
+def _split_partner(q: Query, col: dict[str, Any]) -> dict[str, Any] | None:
+    """The last-name column beside a first-name column, or the reverse."""
+    name = col["name"].casefold()
+    first = re.search(r"first|given|fore", name)
+    last = re.search(r"last|sur|family", name)
+    if not first and not last:
+        return None
+    pattern = r"last|sur|family" if first else r"first|given|fore"
+    stem = re.sub(r"first|given|fore|last|sur|family", "", name)
+    for other in _table_columns(q, col["table_name"]).values():
+        lname = other["name"].casefold()
+        if re.search(pattern, lname) and re.sub(pattern, "", lname) == stem:
+            return other
+    return None
+
+
+def name_prefix(q: Query) -> Iterator[Finding]:
+    """'Alice Nguyen' matched with LIKE 'Alice%', which also matches every other Alice."""
+    if not q.question or _PREFIX_ASKED.search(q.question):
+        return
+    names = []
+    for m in _PROPER_NAME.finditer(q.question):
+        words = m.group(1).split()
+        while words and words[0].casefold() in _QUESTION_WORDS:
+            words = words[1:]
+        if len(words) >= 2:
+            names.append(words)
+    if not names:
+        return
+    for like in q.find(exp.Like, exp.ILike):
+        column, pattern = _unparen(like.this), _unparen(like.expression)
+        if not isinstance(column, exp.Column) or not isinstance(pattern, exp.Literal) or not pattern.is_string:
+            continue
+        text = str(pattern.this)
+        core = text.strip("%")
+        if core == text or "%" in core or "_" in core or not core.strip():
+            continue
+        part = core.strip().casefold().split()
+        full = next((n for n in names if len(part) < len(n) and
+                     any([w.casefold() for w in n[i:i + len(part)]] == part for i in range(len(n) - len(part) + 1))), None)
+        if full is None:
+            continue
+        meta = _column_meta(q, column)
+        whole = " ".join(full)
+        partner = _split_partner(q, meta) if meta else None
+        if partner is not None and len(full) == 2:
+            first_col, last_col = (meta, partner) if re.search(r"first|given|fore", meta["name"], re.I) else (partner, meta)
+            prefix = column.table + "." if column.table else ""
+            fix = f"{prefix}{first_col['name']} = '{full[0]}' AND {prefix}{last_col['name']} = '{full[1]}'"
+        else:
+            fix = f"{q.sql(column)} = '{whole}'"
+        evidence = ""
+        if meta and not meta.get("pii"):
+            shown = [meta, partner] if partner is not None and not partner.get("pii") else [meta]
+            table = exp.table_(meta["table_name"], db=meta.get("schema_name") or None)
+            inner = exp.select(*(exp.column(c["name"]) for c in shown)).distinct().from_(table).where(
+                exp.Like(this=exp.column(meta["name"]), expression=exp.Literal.string(text))).limit(50)
+            rows = _probe_rows(q, inner)
+            if rows is not None and len(rows) == 1 and sorted(str(v).casefold() for v in rows[0]) == sorted(
+                w.casefold() for w in (full if len(shown) == 2 else [whole])
+            ):
+                continue  # the pattern matches only the named value in this data
+            if rows and len(rows) >= 2:
+                evidence = f" In the data it matches {len(rows)} different values of {', '.join(_name(c) for c in shown)}."
+        yield Finding(
+            "name_prefix",
+            f"The question names '{whole}', but {q.sql(like)} matches only part of that name, so other values that share "
+            f"that part match too.{evidence} Write {fix}.",
+        )
+        return
+
+
 CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     null_comparison,
     contradiction,
@@ -3907,4 +4319,9 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     count_entities_ko,
     per_group_top_ko,
     line_amount,
+    boundary_operator,
+    date_column_choice,
+    target_table,
+    join_path,
+    name_prefix,
 )

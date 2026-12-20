@@ -24,14 +24,22 @@ SETS = json.loads(bench.ITEMS_PATH.read_text(encoding="utf-8"))["sets"]
 
 @pytest.mark.parametrize(("name", "least"), [
     ("dev", 1.0), ("holdout", 1.0), ("blind", 0.8), ("blind2", 0.7), ("blind3", 0.8), ("blind4", 0.7),
-    ("blind5", 0.5),
+    ("blind5", 0.88),
     ("blind6", 1.0),
-    ("blind7", 0.05),
+    ("blind7", 0.75),
 ])
 def test_the_baseline_holds_without_a_false_alarm(name, least):
     report = bench.run_set(name, SETS[name])
     assert report.broken == [] and report.false_alarms == []
     assert report.recall >= least, report.missed
+
+
+@pytest.mark.parametrize("name", ["blind5", "blind6", "blind7"])
+def test_a_blind_set_never_falls_below_its_first_contact(name):
+    first = SETS[name]["first_contact"]
+    report = bench.run_set(name, SETS[name])
+    assert first["false_alarms"] == 0 and report.false_alarms == []
+    assert report.caught >= first["caught"], report.missed
 
 
 def test_the_sets_are_as_large_as_promised():
@@ -65,7 +73,7 @@ def test_no_blind_item_is_written_into_the_source():
 def test_the_runner_fails_on_equal_results_low_recall_and_false_alarms(tmp_path, capsys):
     same = "SELECT COUNT(*) FROM orders"
     pair = {"id": "equal", "kind": "x", "question": "How many orders?", "wrong": same, "right": same}
-    missed = {**pair, "id": "missed", "wrong": "SELECT COUNT(*) FROM customers"}
+    missed = {**pair, "id": "missed", "wrong": "SELECT COUNT(*) - 1 FROM orders"}
     flagged = {"id": "flagged", "question": "How many orders?", "sql": "SELECT COUNT(*) FROM orders WHERE status = NULL"}
 
     def run(pairs, clean, *options):
@@ -120,7 +128,7 @@ def test_ci_keeps_the_blind5_recall_floor():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert re.search(
         r"^\s*run: uv run python benchmarks/sql_pitfalls\.py --set blind5 "
-        r"--min-recall 0\.5 --max-false-positives 0 --max-mean-ms 50$",
+        r"--min-recall 0\.88 --max-false-positives 0 --max-mean-ms 50$",
         ci,
         re.MULTILINE,
     )
