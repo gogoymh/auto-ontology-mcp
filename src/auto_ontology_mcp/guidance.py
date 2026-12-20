@@ -32,7 +32,11 @@ verified example queries for the Terms you will use.
 unverified joins, percent-vs-fraction, NOT IN over a column with NULLs, filters that drop NULL rows or turn \
 a LEFT JOIN inner). A value the question names from a short closed list must not be dropped, swapped for \
 another value of that list, or extended with a list value the question did not name. For an explicit negative state \
-such as "not approved", check that the rows satisfy the suggested predicate (for example, approved = FALSE).
+such as "not approved", check that the rows satisfy the suggested predicate (for example, approved = FALSE). \
+With the question it also warns about a strict bound written inclusive or the reverse ("more than 50" as >= 50), \
+a filter on another date column than the one the question names, a count or anti-join on another table than the one \
+the question names, a dimension joined through another table than the question's, and a full name matched by \
+one of its words (LIKE 'Alice%' for "Alice Nguyen").
 7. run_sql with the user's question. Check the rows against the question before you answer, \
 show the SQL, and mention truncation and any uncertified (draft) Terms you relied on.
 8. check_answer(answer, query_id) with the answer you drafted: when it returns ok=false, the answer \

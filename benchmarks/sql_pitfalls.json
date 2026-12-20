@@ -2198,6 +2198,234 @@
     "false_alarms": 0,
     "correct_queries": 12
    }
+  },
+  "blind7": {
+   "database": "fleet",
+   "pairs": [
+    {
+     "id": "fleet_trips_over_200km",
+     "kind": "boundary_operator",
+     "question": "How many trips covered more than 200 km?",
+     "wrong": "SELECT COUNT(*) AS trip_count FROM trips WHERE distance_km >= 200",
+     "right": "SELECT COUNT(*) AS trip_count FROM trips WHERE distance_km > 200"
+    },
+    {
+     "id": "fleet_jobs_cost_50000_plus",
+     "kind": "boundary_operator",
+     "question": "정비 비용이 50000센트 이상인 정비 작업은 몇 건인가?",
+     "wrong": "SELECT COUNT(*) AS job_count FROM maintenance_jobs WHERE cost_cents > 50000",
+     "right": "SELECT COUNT(*) AS job_count FROM maintenance_jobs WHERE cost_cents >= 50000"
+    },
+    {
+     "id": "fleet_late_arrivals",
+     "kind": "boundary_operator",
+     "question": "How many trips arrived after their scheduled arrival time?",
+     "wrong": "SELECT COUNT(*) AS late_trips FROM trips WHERE arrive_at IS NOT NULL AND arrive_at >= scheduled_arrival",
+     "right": "SELECT COUNT(*) AS late_trips FROM trips WHERE arrive_at IS NOT NULL AND arrive_at > scheduled_arrival"
+    },
+    {
+     "id": "fleet_short_trips_ko",
+     "kind": "boundary_operator",
+     "question": "주행 거리가 100km 미만인 운행은 몇 건인가?",
+     "wrong": "SELECT COUNT(*) AS trip_count FROM trips WHERE distance_km <= 100",
+     "right": "SELECT COUNT(*) AS trip_count FROM trips WHERE distance_km < 100"
+    },
+    {
+     "id": "fleet_jobs_due_march",
+     "kind": "date_column",
+     "question": "How many maintenance jobs had a due date in March 2024?",
+     "wrong": "SELECT COUNT(*) AS job_count FROM maintenance_jobs WHERE opened_on >= '2024-03-01' AND opened_on < '2024-04-01'",
+     "right": "SELECT COUNT(*) AS job_count FROM maintenance_jobs WHERE due_on >= '2024-03-01' AND due_on < '2024-04-01'"
+    },
+    {
+     "id": "fleet_jobs_closed_march_ko",
+     "kind": "date_column",
+     "question": "2024년 3월에 종료(closed)된 정비 작업은 몇 건인가?",
+     "wrong": "SELECT COUNT(*) AS job_count FROM maintenance_jobs WHERE strftime('%Y-%m', due_on) = '2024-03'",
+     "right": "SELECT COUNT(*) AS job_count FROM maintenance_jobs WHERE strftime('%Y-%m', closed_on) = '2024-03'"
+    },
+    {
+     "id": "fleet_scheduled_arrival_month",
+     "kind": "date_column",
+     "question": "How many trips had a scheduled arrival in May 2024?",
+     "wrong": "SELECT COUNT(*) AS trip_count FROM trips WHERE strftime('%Y-%m', depart_at) = '2024-05'",
+     "right": "SELECT COUNT(*) AS trip_count FROM trips WHERE strftime('%Y-%m', scheduled_arrival) = '2024-05'"
+    },
+    {
+     "id": "fleet_busan_vehicles",
+     "kind": "target_table",
+     "question": "How many vehicles are based at depots in Busan?",
+     "wrong": "SELECT COUNT(*) AS vehicle_count FROM depots WHERE city = 'Busan'",
+     "right": "SELECT COUNT(*) AS vehicle_count FROM vehicles v JOIN depots d ON d.depot_id = v.depot_id WHERE d.city = 'Busan'"
+    },
+    {
+     "id": "fleet_drivers_without_trips_ko",
+     "kind": "target_table",
+     "question": "운행 기록이 한 건도 없는 운전자의 이름을 이름순으로 구하라.",
+     "wrong": "SELECT d.full_name FROM drivers d WHERE NOT EXISTS (SELECT 1 FROM fuel_logs f WHERE f.driver_id = d.driver_id) ORDER BY d.full_name",
+     "right": "SELECT d.full_name FROM drivers d WHERE NOT EXISTS (SELECT 1 FROM trips t WHERE t.driver_id = d.driver_id) ORDER BY d.full_name"
+    },
+    {
+     "id": "fleet_class_c_trips",
+     "kind": "target_table",
+     "question": "How many trips were driven by drivers holding licence class C?",
+     "wrong": "SELECT COUNT(*) AS trip_count FROM drivers WHERE licence_class = 'C'",
+     "right": "SELECT COUNT(*) AS trip_count FROM trips t JOIN drivers d ON d.driver_id = t.driver_id WHERE d.licence_class = 'C'"
+    },
+    {
+     "id": "fleet_vehicles_without_jobs_ko",
+     "kind": "target_table",
+     "question": "정비 작업 기록이 없는 차량은 몇 대인가?",
+     "wrong": "SELECT COUNT(*) AS vehicle_count FROM vehicles v LEFT JOIN fuel_logs f ON f.vehicle_id = v.vehicle_id WHERE f.log_id IS NULL",
+     "right": "SELECT COUNT(*) AS vehicle_count FROM vehicles v LEFT JOIN maintenance_jobs j ON j.vehicle_id = v.vehicle_id WHERE j.job_id IS NULL"
+    },
+    {
+     "id": "fleet_north_vehicle_trips",
+     "kind": "join_path",
+     "question": "How many trips used a vehicle based at the North depot?",
+     "wrong": "SELECT COUNT(*) AS trip_count FROM trips t JOIN drivers dr ON dr.driver_id = t.driver_id JOIN depots d ON d.depot_id = dr.home_depot_id WHERE d.name = 'North'",
+     "right": "SELECT COUNT(*) AS trip_count FROM trips t JOIN vehicles v ON v.vehicle_id = t.vehicle_id JOIN depots d ON d.depot_id = v.depot_id WHERE d.name = 'North'"
+    },
+    {
+     "id": "fleet_harbor_vehicle_fuel_ko",
+     "kind": "join_path",
+     "question": "Harbor 차고지에 배치된 차량의 주유 기록은 몇 건인가?",
+     "wrong": "SELECT COUNT(*) AS log_count FROM fuel_logs f JOIN drivers dr ON dr.driver_id = f.driver_id JOIN depots d ON d.depot_id = dr.home_depot_id WHERE d.name = 'Harbor'",
+     "right": "SELECT COUNT(*) AS log_count FROM fuel_logs f JOIN vehicles v ON v.vehicle_id = f.vehicle_id JOIN depots d ON d.depot_id = v.depot_id WHERE d.name = 'Harbor'"
+    },
+    {
+     "id": "fleet_east_driver_distance",
+     "kind": "join_path",
+     "question": "What is the total trip distance driven by drivers whose home depot is East?",
+     "wrong": "SELECT SUM(t.distance_km) AS total_km FROM trips t JOIN vehicles v ON v.vehicle_id = t.vehicle_id JOIN depots d ON d.depot_id = v.depot_id WHERE d.name = 'East'",
+     "right": "SELECT SUM(t.distance_km) AS total_km FROM trips t JOIN drivers dr ON dr.driver_id = t.driver_id JOIN depots d ON d.depot_id = dr.home_depot_id WHERE d.name = 'East'"
+    },
+    {
+     "id": "fleet_mina_seo_trips",
+     "kind": "name_prefix",
+     "question": "How many trips did the driver named Mina Seo drive?",
+     "wrong": "SELECT COUNT(*) AS trip_count FROM trips t JOIN drivers d ON d.driver_id = t.driver_id WHERE d.full_name LIKE 'Mina%'",
+     "right": "SELECT COUNT(*) AS trip_count FROM trips t JOIN drivers d ON d.driver_id = t.driver_id WHERE d.full_name = 'Mina Seo'"
+    },
+    {
+     "id": "fleet_daniel_ruiz_jobs_ko",
+     "kind": "name_prefix",
+     "question": "정비사 Daniel Ruiz가 맡은 정비 작업은 몇 건인가?",
+     "wrong": "SELECT COUNT(*) AS job_count FROM maintenance_jobs j JOIN mechanics m ON m.mechanic_id = j.mechanic_id WHERE m.first_name LIKE 'Daniel%'",
+     "right": "SELECT COUNT(*) AS job_count FROM maintenance_jobs j JOIN mechanics m ON m.mechanic_id = j.mechanic_id WHERE m.first_name = 'Daniel' AND m.last_name = 'Ruiz'"
+    },
+    {
+     "id": "fleet_jun_park_fuel",
+     "kind": "name_prefix",
+     "question": "How many fuel logs were filled by the driver Jun Park?",
+     "wrong": "SELECT COUNT(*) AS log_count FROM fuel_logs f JOIN drivers d ON d.driver_id = f.driver_id WHERE d.full_name LIKE '%Park'",
+     "right": "SELECT COUNT(*) AS log_count FROM fuel_logs f JOIN drivers d ON d.driver_id = f.driver_id WHERE d.full_name = 'Jun Park'"
+    }
+   ],
+   "clean": [
+    {
+     "id": "fleet_clean_at_least_200km",
+     "question": "How many trips covered at least 200 km?",
+     "sql": "SELECT COUNT(*) AS trip_count FROM trips WHERE distance_km >= 200"
+    },
+    {
+     "id": "fleet_clean_over_300km_ko",
+     "question": "주행 거리가 300km를 초과한 운행은 몇 건인가?",
+     "sql": "SELECT COUNT(*) AS trip_count FROM trips WHERE distance_km > 300"
+    },
+    {
+     "id": "fleet_clean_fuel_after_june",
+     "question": "How many fuel logs were filled after 2024-06-30?",
+     "sql": "SELECT COUNT(*) AS log_count FROM fuel_logs WHERE filled_on > '2024-06-30'"
+    },
+    {
+     "id": "fleet_clean_fuel_march_ko",
+     "question": "2024년 3월에 주유한 기록은 몇 건인가?",
+     "sql": "SELECT COUNT(*) AS log_count FROM fuel_logs WHERE filled_on >= '2024-03-01' AND filled_on < '2024-04-01'"
+    },
+    {
+     "id": "fleet_clean_mina_prefix",
+     "question": "How many drivers have a full name that starts with Mina?",
+     "sql": "SELECT COUNT(*) AS driver_count FROM drivers WHERE full_name LIKE 'Mina%'"
+    },
+    {
+     "id": "fleet_clean_j_prefix_ko",
+     "question": "이름이 J로 시작하는 운전자는 몇 명인가?",
+     "sql": "SELECT COUNT(*) AS driver_count FROM drivers WHERE full_name LIKE 'J%'"
+    },
+    {
+     "id": "fleet_clean_home_north_trips",
+     "question": "How many trips were driven by drivers whose home depot is North?",
+     "sql": "SELECT COUNT(*) AS trip_count FROM trips t JOIN drivers dr ON dr.driver_id = t.driver_id JOIN depots d ON d.depot_id = dr.home_depot_id WHERE d.name = 'North'"
+    },
+    {
+     "id": "fleet_clean_home_harbor_trips_ko",
+     "question": "운전자의 소속 차고지가 Harbor인 운행은 몇 건인가?",
+     "sql": "SELECT COUNT(*) AS trip_count FROM trips t JOIN drivers dr ON dr.driver_id = t.driver_id JOIN depots d ON d.depot_id = dr.home_depot_id WHERE d.name = 'Harbor'"
+    },
+    {
+     "id": "fleet_clean_busan_depots",
+     "question": "How many depots are in Busan?",
+     "sql": "SELECT COUNT(*) AS depot_count FROM depots WHERE city = 'Busan'"
+    },
+    {
+     "id": "fleet_clean_depots_with_vehicles",
+     "question": "How many depots have at least one vehicle?",
+     "sql": "SELECT COUNT(DISTINCT d.depot_id) AS depot_count FROM depots d JOIN vehicles v ON v.depot_id = d.depot_id"
+    },
+    {
+     "id": "fleet_clean_empty_depots_ko",
+     "question": "차량이 한 대도 배치되지 않은 차고지의 이름을 구하라.",
+     "sql": "SELECT d.name FROM depots d WHERE NOT EXISTS (SELECT 1 FROM vehicles v WHERE v.depot_id = d.depot_id) ORDER BY d.name"
+    },
+    {
+     "id": "fleet_clean_drivers_without_trips",
+     "question": "Which drivers have never driven a trip? Return full names ordered by full name.",
+     "sql": "SELECT d.full_name FROM drivers d LEFT JOIN trips t ON t.driver_id = d.driver_id WHERE t.trip_id IS NULL ORDER BY d.full_name"
+    },
+    {
+     "id": "fleet_clean_jobs_due_march",
+     "question": "How many maintenance jobs were due in March 2024?",
+     "sql": "SELECT COUNT(*) AS job_count FROM maintenance_jobs WHERE due_on >= '2024-03-01' AND due_on < '2024-04-01'"
+    },
+    {
+     "id": "fleet_clean_avg_litres",
+     "question": "What is the average number of litres per fuel log?",
+     "sql": "SELECT AVG(litres) AS avg_litres FROM fuel_logs"
+    },
+    {
+     "id": "fleet_clean_jobs_at_most_20000",
+     "question": "How many maintenance jobs cost at most 20000 cents?",
+     "sql": "SELECT COUNT(*) AS job_count FROM maintenance_jobs WHERE cost_cents <= 20000"
+    },
+    {
+     "id": "fleet_clean_later_than_scheduled",
+     "question": "How many trips arrived later than scheduled?",
+     "sql": "SELECT COUNT(*) AS late_trips FROM trips WHERE arrive_at > scheduled_arrival"
+    },
+    {
+     "id": "fleet_clean_daniel_ruiz_split",
+     "question": "How many maintenance jobs did mechanic Daniel Ruiz handle?",
+     "sql": "SELECT COUNT(*) AS job_count FROM maintenance_jobs j JOIN mechanics m ON m.mechanic_id = j.mechanic_id WHERE m.first_name = 'Daniel' AND m.last_name = 'Ruiz'"
+    },
+    {
+     "id": "fleet_clean_bought_since_2022",
+     "question": "How many vehicles were purchased on or after 2022-01-01?",
+     "sql": "SELECT COUNT(*) AS vehicle_count FROM vehicles WHERE purchased_on >= '2022-01-01'"
+    },
+    {
+     "id": "fleet_clean_vehicles_per_depot",
+     "question": "For each depot, how many vehicles are based there? Return depot name and count ordered by name.",
+     "sql": "SELECT d.name, COUNT(v.vehicle_id) AS vehicle_count FROM depots d LEFT JOIN vehicles v ON v.depot_id = d.depot_id GROUP BY d.depot_id, d.name ORDER BY d.name"
+    }
+   ],
+   "first_contact": {
+    "caught": 1,
+    "pairs": 17,
+    "false_alarms": 0,
+    "correct_queries": 36,
+    "commit": "11ef290"
+   }
   }
  }
 }
