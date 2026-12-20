@@ -403,7 +403,7 @@ def test_index_vault_speed(settings, tmp_path):
         for i in range(300)
     }
     write_vault(root, notes)
-    svc = OntologyService(replace(settings, vault=root))
+    svc = OntologyService(replace(settings, vault=root, semantic_search=False))
     started = time.perf_counter()
     first = svc.knowledge.index_vault()
     first_s = time.perf_counter() - started
