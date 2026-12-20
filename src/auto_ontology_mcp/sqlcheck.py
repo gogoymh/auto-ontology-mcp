@@ -677,6 +677,7 @@ def analyze(sql_or_tree: str | exp.Expression, columns: list[dict[str, Any]], di
                     ],
                     "group_tables": group_tables,
                     "pinned": pinned,
+                    "node": agg,
                 }
             )
     return analysis
