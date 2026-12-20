@@ -26,6 +26,7 @@ SETS = json.loads(bench.ITEMS_PATH.read_text(encoding="utf-8"))["sets"]
     ("dev", 1.0), ("holdout", 1.0), ("blind", 0.8), ("blind2", 0.7), ("blind3", 0.8), ("blind4", 0.7),
     ("blind5", 0.5),
     ("blind6", 1.0),
+    ("blind7", 0.05),
 ])
 def test_the_baseline_holds_without_a_false_alarm(name, least):
     report = bench.run_set(name, SETS[name])
@@ -42,6 +43,9 @@ def test_the_sets_are_as_large_as_promised():
     assert len(SETS["blind5"]["pairs"]) >= 15 and SETS["blind5"]["first_contact"]["pairs"] >= 15
     assert len(SETS["blind6"]["pairs"]) >= 6 and SETS["blind6"]["first_contact"]["pairs"] >= 6
     assert SETS["blind6"]["first_contact"]["false_alarms"] == 0
+    blind7 = SETS["blind7"]
+    assert len(blind7["pairs"]) >= 15 and len(blind7["clean"]) >= 15
+    assert blind7["first_contact"]["pairs"] >= 15 and blind7["first_contact"]["commit"]
     assert set(bench.SETS) == set(SETS)
 
 
@@ -49,7 +53,7 @@ def test_no_blind_item_is_written_into_the_source():
     """A check that names a blind item, or matches its SQL, knows the item and not the mistake."""
     source = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "src").rglob("*.py"))
     leaks = []
-    for name in ("blind", "blind2", "blind3", "blind4", "blind5", "blind6"):
+    for name in ("blind", "blind2", "blind3", "blind4", "blind5", "blind6", "blind7"):
         for pair in SETS[name]["pairs"]:
             if re.search(rf"(?<![A-Za-z0-9_]){re.escape(pair['id'])}(?![A-Za-z0-9_])", source):
                 leaks.append(f"{name} id {pair['id']}")
