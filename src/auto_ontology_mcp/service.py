@@ -3401,19 +3401,21 @@ class OntologyService:
             self.store.relationships(ds["id"], ("accepted", "proposed", "rejected")),
             self.store.attributes_for_datasource(ds["id"]),
             self.store.sql_attributes_for_datasource(ds["id"]),
+            self.store.examples(ds["id"]),
         )
         if cacheable:
             self._validator_cache[ds["id"]] = (revision, inputs)
         return inputs
 
     def _validator(self, ds: dict[str, Any]) -> Validator:
-        columns, relationships, attributes, sql_attributes = self._validator_inputs(ds)
+        columns, relationships, attributes, sql_attributes, examples = self._validator_inputs(ds)
         return Validator(
             dialect=self.dialect(ds),
             catalog_columns=columns,
             relationships=relationships,
             attributes=attributes,
             sql_attributes=sql_attributes,
+            example_queries=examples,
             run=lambda q: self._run(ds, q, max_rows=1000),
             builtin_tables=builtin_sources(ds.get("dialect")),
             history=self.knowledge.history_probe(ds),
