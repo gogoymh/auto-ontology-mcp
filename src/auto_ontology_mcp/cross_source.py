@@ -40,7 +40,7 @@ from .validation import Validator
 
 logger = logging.getLogger(__name__)
 
-_EMPTY_GROUNDING = {"terms": [], "draft_terms": [], "sql_attributes": [], "unmodeled_columns": []}
+_EMPTY_GROUNDING = {"terms": [], "draft_terms": [], "sql_attributes": [], "saved_queries": [], "unmodeled_columns": []}
 _COMPARISONS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like)
 _PUSHDOWN_COMPARISONS = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
 _NAME_DOT = re.compile(r"(?<![A-Za-z0-9_])(?:\"|`|\[)?{name}(?:\"|`|\])?\s*\.", re.IGNORECASE)
@@ -72,6 +72,7 @@ class _VirtualCatalog:
     query_tables: list[dict[str, Any]]
     by_source: dict[str, list[dict[str, Any]]]
     history_cb: Any
+    example_queries: list[dict[str, Any]] = field(default_factory=list)
 
 
 def mentions(sql: str, names: list[str]) -> bool:
@@ -150,6 +151,7 @@ def _virtual_catalog(svc: Any, route: Route) -> _VirtualCatalog:
     relationships: list[dict[str, Any]] = []
     attributes: list[dict[str, Any]] = []
     sql_attributes: list[dict[str, Any]] = []
+    example_queries: list[dict[str, Any]] = []
     catalog_tables: list[tuple[str, str]] = []
     query_tables: list[dict[str, Any]] = []
     by_source: dict[str, list[dict[str, Any]]] = {}
@@ -160,7 +162,7 @@ def _virtual_catalog(svc: Any, route: Route) -> _VirtualCatalog:
         if svc.knowledge.is_knowledge(ds):
             svc.knowledge.index.sync()
         ds_name = ds["name"]
-        cols, rels, attrs, sql_attrs = svc._validator_inputs(ds)
+        cols, rels, attrs, sql_attrs, examples = svc._validator_inputs(ds)
         scoped_cols: list[dict[str, Any]] = []
         for col in cols:
             if str(col.get("id") or "").startswith("builtin:"):
@@ -183,6 +185,7 @@ def _virtual_catalog(svc: Any, route: Route) -> _VirtualCatalog:
             attributes.append({**attr, "schema_name": ds_name})
         for sa in sql_attrs:
             sql_attributes.append({**sa, "schema_name": ds_name})
+        example_queries.extend(examples)
 
         if history_cb is None and svc.knowledge.is_knowledge(ds):
             raw_probe = svc.knowledge.history_probe(ds)
@@ -208,6 +211,7 @@ def _virtual_catalog(svc: Any, route: Route) -> _VirtualCatalog:
         query_tables=query_tables,
         by_source=by_source,
         history_cb=history_cb,
+        example_queries=example_queries,
     )
 
 
@@ -281,6 +285,7 @@ def _validate_with_catalog(
                 relationships=vc.relationships,
                 attributes=vc.attributes,
                 sql_attributes=vc.sql_attributes,
+                example_queries=vc.example_queries,
                 run=_run_probe,
                 history=vc.history_cb,
                 cross_source=True,
@@ -553,6 +558,7 @@ def _diagnose_empty_cross_source(
                 relationships=vc.relationships,
                 attributes=vc.attributes,
                 sql_attributes=vc.sql_attributes,
+                example_queries=vc.example_queries,
                 run=_run_probe,
                 history=vc.history_cb,
                 cross_source=True,

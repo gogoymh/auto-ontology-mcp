@@ -19,7 +19,7 @@ from typing import Any, Callable
 import sqlglot
 from sqlglot import exp
 
-from . import pitfalls, structure
+from . import pitfalls, provenance, structure
 from .naming import compact
 from .sqlcheck import (
     Analysis, PhysicalColumn, SqlGuardError, analyze, guard_readonly, guard_sources, pinned_literal_scopes,
@@ -89,6 +89,7 @@ class Validator:
         attributes: list[dict[str, Any]],
         sql_attributes: list[dict[str, Any]],
         run: Callable[[str], list[list[Any]]],
+        example_queries: list[dict[str, Any]] | None = None,
         builtin_tables: list[tuple[str, str]] | None = None,
         history: Callable[[str], Any] | None = None,
         cross_source: bool = False,
@@ -118,6 +119,7 @@ class Validator:
         for a in attributes:
             self.attr_by_column.setdefault(a["column_id"], []).append(a)
         self.sql_attributes = sql_attributes
+        self.example_queries = example_queries or []
         self.table_name_by_id = {c["table_id"]: c["table_name"] for c in catalog_columns if c.get("table_id")}
         self.run = run
         self._attribute_joins: dict[frozenset, dict[str, Any]] | None = None
@@ -1153,10 +1155,46 @@ class Validator:
                 columns = self._attribute_columns(s)
                 if bare and columns and columns <= read and bare in _strip_qualifiers(sql, self.dialect, whole=True):
                     used_sql_attrs.append({"term": s["term_name"], "name": s["name"], "status": s["status"]})
+        candidates: list[dict[str, Any]] = []
+        for s in self.sql_attributes:
+            if s.get("kind") == "query" and s.get("status") != "deprecated" and (s.get("expression") or "").strip():
+                candidates.append(
+                    {
+                        "id": s.get("id") or f"{s['term_name']}:{s['name']}",
+                        "source": "sql_attribute",
+                        "term": s["term_name"],
+                        "name": s["name"],
+                        "status": s.get("status") or "draft",
+                        "sql": s["expression"],
+                    }
+                )
+        for ex in self.example_queries:
+            if (ex.get("sql") or "").strip():
+                candidates.append(
+                    {
+                        "id": ex.get("id") or ex.get("question") or "",
+                        "source": "example_query",
+                        "name": ex.get("question") or ex.get("name") or "",
+                        "sql": ex["sql"],
+                    }
+                )
+        saved_queries = provenance.classify_saved_queries(sql, candidates, self.dialect, include_retrieved=False)
+        for sq in saved_queries:
+            if sq.get("source") == "sql_attribute":
+                used_sql_attrs.append(
+                    {
+                        "term": sq["term"],
+                        "name": sq["name"],
+                        "status": sq["status"],
+                        "stage": sq["stage"],
+                        "fingerprint": sq["fingerprint"],
+                    }
+                )
         return {
             "terms": list(terms.values()),
             "draft_terms": sorted(t["term"] for t in terms.values() if t["status"] != "certified"),
             "sql_attributes": used_sql_attrs,
+            "saved_queries": saved_queries,
             "unmodeled_columns": sorted(set(unmodeled)),
         }
 
