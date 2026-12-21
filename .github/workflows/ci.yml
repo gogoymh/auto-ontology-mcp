@@ -93,6 +93,12 @@ jobs:
         run: >-
           uv run python benchmarks/sql_mutations.py
           --min-pairs 1000 --min-recall 0.8 --max-false-positives 0 --max-errors 0 --max-mean-ms 50
+      # AOM-318: the same for SQL over the knowledge store, on a seeded store no check was written against;
+      # its first score is kept in knowledge_mutations_first_contact.json.
+      - name: Check silent-wrong SQL detection on knowledge-store mutations
+        run: >-
+          uv run python benchmarks/knowledge_mutations.py
+          --min-pairs 150 --min-recall 0.8 --max-false-positives 0 --max-errors 0 --max-mean-ms 50
       - name: Run governance, isolation, and E2E evaluation regression suite
         run: >-
           uv run pytest -q

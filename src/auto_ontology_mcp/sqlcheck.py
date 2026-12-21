@@ -649,6 +649,7 @@ def analyze(sql_or_tree: str | exp.Expression, columns: list[dict[str, Any]], di
                     analysis.string_filters.append(entry)
 
         group_tables = _group_tables(scope, select)
+        group_columns = _group_columns(scope, select)
         pinned = _pinned_columns(scope, select)
         for agg in select.find_all(exp.Sum, exp.Avg, exp.Count):
             if agg.find_ancestor(exp.Select) is not select:
@@ -676,6 +677,7 @@ def analyze(sql_or_tree: str | exp.Expression, columns: list[dict[str, Any]], di
                         (s.db or "", s.name) for s in scope.sources.values() if isinstance(s, exp.Table)
                     ],
                     "group_tables": group_tables,
+                    "group_columns": group_columns,
                     "pinned": pinned,
                     "node": agg,
                 }
@@ -806,6 +808,20 @@ def _pinned_columns(scope: Scope, select: exp.Select) -> list[PhysicalColumn]:
             phys = _trace(scope, col)
             if phys and phys not in out:
                 out.append(phys)
+    return out
+
+
+def _group_columns(scope: Scope, select: exp.Select) -> list[PhysicalColumn]:
+    """Stored columns the GROUP BY names directly (a bare column, or a select-list position of one)."""
+    group = select.args.get("group")
+    out: list[PhysicalColumn] = []
+    for item in group.expressions if group is not None else []:
+        if isinstance(item, exp.Literal) and not item.is_string and item.this.isdigit():
+            idx = int(item.this) - 1
+            item = select.expressions[idx] if 0 <= idx < len(select.expressions) else item
+        item = item.this if isinstance(item, exp.Alias) else item
+        if isinstance(item, exp.Column) and (phys := _trace(scope, item)) and phys not in out:
+            out.append(phys)
     return out
 
 

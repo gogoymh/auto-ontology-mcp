@@ -10,6 +10,8 @@ builds the corrected query from a closed list of rules, on the qualified AST:
   becomes ``COUNT(DISTINCT CASE WHEN <expr> IS NOT NULL THEN o.k END)``. The two COUNT rules
   apply aggregate by aggregate, so COUNTs of different one-side tables in a join chain are
   each deduplicated by their own key.
+* ``count_distinct_rows``: ``COUNT(*)`` that the check names as counting one side's rows
+  (a knowledge table joined to a link table such as passage_terms) becomes ``COUNT(DISTINCT o.k)``.
 * ``distinct_one_side_rows``: SUM, AVG, and COUNT under a composite key. The original FROM,
   JOIN and WHERE first pick the DISTINCT group values and one-side keys; the one-side table
   is joined back on its key and the SELECT aggregates those rows, with GROUP BY, HAVING,
@@ -157,6 +159,9 @@ def correct(
     plans: list[tuple[exp.Expression, str, exp.Table, list[str], set[str]]] = []
     for node, (schema, table) in flagged:
         aliases = {c.table for c in node.find_all(exp.Column)}
+        if not aliases and isinstance(node, exp.Count) and isinstance(node.this, exp.Star):
+            # COUNT(*) counts the rows of the one side the fan-out check named.
+            aliases = {s.alias_or_name for s, _ in _sources(select) if isinstance(s, exp.Table) and s.name.casefold() == table.casefold()}
         if len(aliases) != 1:
             return _skip("an aggregate reads several sources")
         alias = aliases.pop()
@@ -210,9 +215,12 @@ def _count_rules(
     for node, alias, key, identifying in plans:
         target = copies[id(node)]
         arg = target.this
-        if arg is None or isinstance(arg, (exp.Star, exp.Distinct)):
-            return _skip("COUNT(*) or COUNT(DISTINCT)")
-        if isinstance(arg, exp.Column) and arg.name.casefold() in identifying:
+        if isinstance(arg, exp.Star):
+            new = exp.Count(this=exp.Distinct(expressions=[exp.column(key, table=alias)]))
+            rule = "count_distinct_rows"
+        elif arg is None or isinstance(arg, exp.Distinct):
+            return _skip("COUNT() or COUNT(DISTINCT)")
+        elif isinstance(arg, exp.Column) and arg.name.casefold() in identifying:
             new = exp.Count(this=exp.Distinct(expressions=[arg.copy()]))
             rule = "count_distinct"
         else:

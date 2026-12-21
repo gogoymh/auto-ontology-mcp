@@ -44,3 +44,10 @@ def test_ontology_anything_record_time_guidance():
             assert (term in text) == ("share" in groups)
         for term in ("read_fact", "valid_at", "known_at", "_recorded_at", "_superseded_at"):
             assert (term in text) == ("knowledge" in groups)
+
+
+def test_knowledge_sql_rules_are_stated():
+    """FTS order, relation walks, bridge counts and verified status (AOM-318)."""
+    text = server_instructions({"knowledge"})
+    for needed in ("smaller for better matches", "relation = '...'", "depth bound", "COUNT(DISTINCT p.id)", "status = 'authorized'"):
+        assert needed in text, needed
