@@ -101,6 +101,7 @@ class Validator:
         self.cross_source = cross_source
         # The knowledge store's retired-row counts per table (one probe each, cached per call).
         self.history = history
+        self._distinct_now: dict[tuple[str, str], bool] = {}
         self.catalog_columns = catalog_columns
         self.cols = {
             ((c.get("schema_name") or "").casefold(), c["table_name"].casefold(), c["name"].casefold()): c
@@ -268,6 +269,7 @@ class Validator:
                 probe=self._probe if probe else None, hint=self._join_hint,
                 history=None if current else self.history, raw=tree,
                 columns=self.catalog_columns, relations=[r for r in self.rels if r.get("status") != "rejected"],
+                knowledge=self.history is not None,
             ))
             errors += found[0]
             warnings += found[1]
@@ -595,7 +597,10 @@ class Validator:
         if not fanned:
             return flagged
         for agg in analysis.aggregates:
-            if agg["distinct"] or not agg["columns"]:
+            if agg["distinct"]:
+                continue
+            if not agg["columns"]:
+                self._check_bridge_count(analysis, agg, fanned, warnings, flagged)
                 continue
             scope = {(s.casefold(), t.casefold()) for s, t in agg["scope_tables"]}
             # What is summed or averaged; with only constants (COUNT(CASE WHEN … THEN 1 END)) the
@@ -699,24 +704,64 @@ class Validator:
                     f"branch in its own subquery or CTE, then join the results on {parent}."
                 )
 
-    def _one_row_per_key(self, analysis: Analysis, agg: dict[str, Any], many: str, one: str) -> bool:
-        """Whether the aggregate's own scope fixes table *many* to at most one row per join key with
-        *one*: a unique column of *many*, or every column of its composite primary key other than the
-        join columns, set to a single literal (``= 1`` or ``IN (1)``)."""
-        many_cf, one_cf = many.casefold(), one.casefold()
-        pinned = {p.column.casefold() for p in agg.get("pinned") or [] if p.table.casefold() == many_cf}
-        if not pinned:
-            return False
-        rows = [c for k, c in self.cols.items() if k[1] == many_cf]
-        if any(c.get("is_unique") and c["name"].casefold() in pinned for c in rows):
-            return True
+    def _table_pk(self, table_cf: str) -> list[str]:
+        rows = [c for k, c in self.cols.items() if k[1] == table_cf]
         pk = next((c.get("table_pk") for c in rows if c.get("table_pk")), None)
         if isinstance(pk, str):
             try:
                 pk = json.loads(pk)
             except ValueError:
                 pk = None
-        if not isinstance(pk, list) or len(pk) < 2:
+        return [str(k).casefold() for k in pk] if isinstance(pk, list) else []
+
+    def _identifies(self, table_cf: str, column_cf: str) -> bool:
+        """A unique column of the table, or its single-column primary key. In the knowledge store a
+        column the profile has no verdict on (the Term mirror) is counted when its values are distinct now."""
+        if self._table_pk(table_cf) == [column_cf]:
+            return True
+        rows = [c for k, c in self.cols.items() if k[1] == table_cf and c["name"].casefold() == column_cf]
+        if any(c.get("is_unique") for c in rows):
+            return True
+        if self.history is None or not rows or rows[0].get("is_unique") is not None:
+            return False
+        key = (table_cf, column_cf)
+        if key not in self._distinct_now:
+            name, table = exp.to_identifier(rows[0]["name"]), exp.to_identifier(rows[0]["table_name"])
+            probe = exp.select(
+                exp.EQ(this=exp.Count(this=exp.Star()), expression=exp.Count(this=exp.Distinct(expressions=[exp.column(name)])))
+            ).from_(exp.Table(this=table))
+            try:
+                found = self._probe(probe)
+                self._distinct_now[key] = bool(found and found[0] and found[0][0])
+            except Exception:  # noqa: BLE001 - an unreadable probe is no evidence
+                self._distinct_now[key] = False
+        return self._distinct_now[key]
+
+    def _one_row_per_key(self, analysis: Analysis, agg: dict[str, Any], many: str, one: str) -> bool:
+        """Whether the aggregate's own scope fixes table *many* to at most one row per join key with
+        *one*: a unique column of *many*, or every column of its composite primary key other than the
+        join columns, set to a single literal (``= 1`` or ``IN (1)``), grouped by, or joined to a table
+        that the scope fixes to one row (``t.name = 'X'`` or GROUP BY t.id over a link table)."""
+        many_cf, one_cf = many.casefold(), one.casefold()
+        pinned_all = list(agg.get("pinned") or [])
+        grouped = list(agg.get("group_columns") or [])
+        fixed = pinned_all + grouped
+        pinned = {p.column.casefold() for p in fixed if p.table.casefold() == many_cf}
+        single = {p.table.casefold() for p in fixed if self._identifies(p.table.casefold(), p.column.casefold())}
+        for a, b, _origin in analysis.joins:
+            for x, y in ((a, b), (b, a)):
+                y_table = y.table.casefold()
+                if x.table.casefold() == many_cf and y_table not in (many_cf, one_cf) and (
+                    y_table in single or any(g.table.casefold() == y_table and g.column.casefold() == y.column.casefold() for g in grouped)
+                ):
+                    pinned.add(x.column.casefold())
+        if not pinned:
+            return False
+        rows = [c for k, c in self.cols.items() if k[1] == many_cf]
+        if any(c.get("is_unique") and c["name"].casefold() in pinned for c in rows):
+            return True
+        pk = self._table_pk(many_cf)
+        if len(pk) < 2:
             return False
         joined = set()
         for a, b, _origin in analysis.joins:
@@ -725,6 +770,53 @@ class Validator:
                     joined.add(x.column.casefold())
         rest = {str(k).casefold() for k in pk} - joined
         return bool(joined) and bool(rest) and rest <= pinned
+
+    def _check_bridge_count(
+        self,
+        analysis: Analysis,
+        agg: dict[str, Any],
+        fanned: set[tuple[tuple[str, str], tuple[str, str]]],
+        warnings: list[str],
+        flagged: list[tuple[exp.Expression, tuple[str, str]]],
+    ) -> None:
+        """COUNT(*) over a knowledge table joined to a link table (passage_terms, term_sources): each
+        row counts once per link, so a passage about two concepts counts twice. Only in the knowledge
+        store, where a link table is always a many-to-many bridge and COUNT(*) means its entities."""
+        node = agg.get("node")
+        if self.history is None or agg["function"] != "COUNT" or node is None or not isinstance(node.this, exp.Star):
+            return
+        select = node.find_ancestor(exp.Select)
+        if select is None:
+            return
+        scope = {t.casefold() for _, t in agg["scope_tables"]}
+        links = [(one, many) for one, many in sorted(fanned)
+                 if many[1].casefold() in scope and one[1].casefold() in scope and len(self._table_pk(many[1].casefold())) >= 2]
+        if not links:
+            return
+        tables = {t.name.casefold(): t for t in select.find_all(exp.Table) if t.find_ancestor(exp.Select) is select}
+        first = select.args.get("from_")
+        counted = first.this.name.casefold() if first is not None and isinstance(first.this, exp.Table) else ""
+        if counted not in {one[1].casefold() for one, _ in links}:
+            # FROM the link table itself: the rows counted are those of the one parent no condition narrows.
+            narrowed = {p.table.casefold() for p in agg.get("pinned") or []} | {
+                f["column"].table.casefold() for f in analysis.string_filters + analysis.numeric_filters}
+            free = {one[1].casefold() for one, _ in links} - narrowed
+            if len(free) != 1:
+                return
+            counted = free.pop()
+        for one_side, many_side in links:
+            if one_side[1].casefold() != counted or self._one_row_per_key(analysis, agg, many_side[1], one_side[1]):
+                continue
+            key = self._table_pk(counted)
+            alias = tables[counted].alias_or_name if counted in tables else one_side[1]
+            fix = f" Count each {one_side[1]} row once: COUNT(DISTINCT {alias}.{key[0]})." if len(key) == 1 else ""
+            log.info("validate: COUNT(*) over %s repeats per %s link row", one_side[1], many_side[1])
+            warnings.append(
+                f"Fan-out: COUNT(*) counts {one_side[1]} rows, but {one_side[1]} is joined one-to-many to the link table "
+                f"{many_side[1]}, so each {one_side[1]} row is counted once per matching {many_side[1]} row.{fix}"
+            )
+            flagged.append((node, one_side))
+            return
 
     @staticmethod
     def _branch(edges: dict[str, set[str]], start: str, parent: str, scope: set[str]) -> set[str]:
