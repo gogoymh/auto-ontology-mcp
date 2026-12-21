@@ -1,7 +1,7 @@
 {
   "remote": "https://github.com/gogoymh/meta-ontology-lean",
-  "reviewed": "9d39ed8cab4abd7d5039a90783c82742b8cbaad1",
-  "reviewed_at": "2026-12-20",
+  "reviewed": "2047e9785cf0752a50be205f4ee4ea103d5ad9c9",
+  "reviewed_at": "2026-12-21",
   "ported": {},
   "related": {
     "MetaOntology/Engine/Export.lean": [
