@@ -36,7 +36,7 @@ def test_mysql_executable_comments_are_refused(sql, dialect):
 
 def test_mysql_executable_comment_markers_elsewhere_pass():
     guard_readonly("SELECT '/*!' AS marker", "postgres")
-    guard_readonly("SELECT /*+ MAX_EXECUTION_TIME(1000) */ id FROM users", "mysql")
+    guard_readonly("SELECT /*+ NO_ICP */ id FROM users", "mysql")
 
 
 _BATCHES = [

@@ -87,6 +87,24 @@ def _derivation(table: dict[str, Any]) -> tuple[tuple[str, ...], int]:
     return tuple(core), derived
 
 
+# Words any key name may carry whatever entity it identifies.
+_KEY_WORDS = frozenset({"id", "key", "pk", "uuid", "guid", "code", "no", "num", "nbr", "number", "sk", "seq"})
+
+
+def _key_entity(name: str) -> set[str]:
+    """The entity words of a key column's name: line_id -> {line}, a bare id -> nothing."""
+    words = {singular(w.lower()) for w in split_words(name)}
+    return {w for w in words if w not in _KEY_WORDS and w not in _DERIVED_TOKENS}
+
+
+def _keyed_by_parent(child: dict[str, Any], parent: dict[str, Any]) -> bool:
+    """Whether *child*'s key names *parent*'s entity (or no entity at all). order_details keyed by
+    line_id holds order lines, an entity of its own, not orders keyed by order_id."""
+    own = _key_entity(str(child["pk"][0]))
+    known = {singular(w.lower()) for w in split_words(parent["name"])} | _key_entity(str(parent["pk"][0]))
+    return own <= known
+
+
 def _reads(view: dict[str, Any], table: dict[str, Any]) -> bool:
     """Whether *view*'s definition names *table*: by name, and by schema when the reference gives one."""
     name, schema = table["name"].casefold(), (table.get("schema_name") or "").casefold()
@@ -430,7 +448,8 @@ def extension_parents(
     mutual picks), and a group with several base tables is ambiguous unless a view names its source.
     A group whose every table sits in a derived schema (``dw.customers`` next to ``dw.dim_customer``)
     takes the tables whose own name is plain as its bases. Twin tables in different prefix families
-    never extend each other.
+    never extend each other, and a derived copy whose key names an entity of its own (order_details
+    keyed by line_id) is not one.
     """
     groups: dict[tuple[str, ...], list[tuple[dict[str, Any], int]]] = {}
     for table in tables:
@@ -461,10 +480,13 @@ def extension_parents(
                 else bases
             )
             named = [t for t in eligible if _reads(child, t)]
-            if len(named) == 1:
+            if len(named) == 1:  # the view's definition is the evidence, whatever its key is called
                 parent, why = named[0], "a view over"
             elif len(eligible) == 1:
                 parent, why = eligible[0], "a derived copy of"
+                if not _keyed_by_parent(child, parent):
+                    logger.debug("extension refused: %s key names its own entity", child["name"])
+                    continue
             else:
                 continue
             parents[child["id"]] = (parent["id"], f"{child['name']} is {why} {parent['name']} (same entity key)")
