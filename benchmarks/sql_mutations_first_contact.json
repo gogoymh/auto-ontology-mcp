@@ -1,0 +1,55 @@
+{
+  "commit": "22165f9",
+  "date": "2026-12-21",
+  "note": "Score of the checks before AOM-314 changed them. Never rewrite this file (MEMORY.md rule 8).",
+  "seed": 314,
+  "pairs": 1010,
+  "caught": 540,
+  "recall": 0.5347,
+  "false_alarms": 0,
+  "originals": 258,
+  "errors": 0,
+  "mean_ms": 13.0,
+  "operators": {
+    "boundary_flip": {
+      "pairs": 29,
+      "caught": 11
+    },
+    "negative_state": {
+      "pairs": 38,
+      "caught": 19
+    },
+    "sibling_fk": {
+      "pairs": 1,
+      "caught": 0
+    },
+    "fan_out_join": {
+      "pairs": 527,
+      "caught": 181
+    },
+    "not_in_nullable": {
+      "pairs": 1,
+      "caught": 1
+    },
+    "date_column_swap": {
+      "pairs": 27,
+      "caught": 11
+    },
+    "literal_case": {
+      "pairs": 279,
+      "caught": 253
+    },
+    "literal_scale": {
+      "pairs": 16,
+      "caught": 15
+    },
+    "like_prefix_shrink": {
+      "pairs": 17,
+      "caught": 12
+    },
+    "drop_named_value": {
+      "pairs": 75,
+      "caught": 37
+    }
+  }
+}

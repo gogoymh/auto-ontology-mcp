@@ -752,8 +752,9 @@ class Validator:
                 if f["op"] in ("LIKE", "ILIKE"):
                     if not f.get("negated"):
                         self._check_like(col, value, f["op"], warnings)
-                elif f["op"] in ("EQ", "IN"):
-                    self._check_equals(col, value, warnings, negated=bool(f.get("negated")))
+                elif f["op"] in ("EQ", "IN", "NEQ"):
+                    # x <> 'VOID' where only 'void' is stored excludes nothing, as x = 'VOID' matches nothing.
+                    self._check_equals(col, value, warnings, negated=bool(f.get("negated")) or f["op"] == "NEQ")
 
     def _check_list_columns(self, analysis: Analysis, warnings: list[str]) -> None:
         """= or IN against a column whose values are lists ('vegan, nut-free') only matches whole lists."""
@@ -1186,7 +1187,15 @@ class Validator:
             if not attrs and col["id"] not in self.rel_columns and not col["name"].startswith("_"):
                 unmodeled.append(f"{col['table_name']}.{col['name']}")
             for a in attrs:
-                t = terms.setdefault(a["term_name"], {"term": a["term_name"], "status": a["term_status"], "attributes": []})
+                # Two datasources can each have a Term of the same name with its own review status:
+                # key by the Term itself, never by its name alone.
+                key = a.get("term_id") or (a.get("schema_name") or "", a["term_name"])
+                t = terms.get(key)
+                if t is None:
+                    t = {"term": a["term_name"], "status": a["term_status"], "attributes": []}
+                    if self.cross_source and a.get("schema_name"):
+                        t["datasource"] = a["schema_name"]
+                    terms[key] = t
                 if a["display_name"] not in t["attributes"]:
                     t["attributes"].append(a["display_name"])
         normalized = " ".join(sql.split()).casefold()
@@ -1194,6 +1203,9 @@ class Validator:
         used_sql_attrs = []
         for s in self.sql_attributes:
             expr = " ".join((s["expression"] or "").split()).casefold()
+            if s["kind"] in ("measure", "filter", "dimension") and expr and not self._reads_attribute_source(s, analysis):
+                log.debug("grounding: %s.%s skipped, the query does not read it from %s", s["term_name"], s["name"], s.get("schema_name"))
+                continue
             if s["kind"] in ("measure", "filter", "dimension") and expr and expr in normalized:
                 used_sql_attrs.append({"term": s["term_name"], "name": s["name"], "status": s["status"]})
             elif s["kind"] in ("measure", "filter", "dimension") and expr:
@@ -1240,12 +1252,24 @@ class Validator:
                 )
         return {
             "terms": list(terms.values()),
-            "draft_terms": sorted(t["term"] for t in terms.values() if t["status"] != "certified"),
+            "draft_terms": sorted({t["term"] for t in terms.values() if t["status"] != "certified"}),
             "sql_attributes": used_sql_attrs,
             "saved_queries": saved_queries,
             "unmodeled_columns": sorted(set(unmodeled)),
         }
 
+
+    def _reads_attribute_source(self, s: dict[str, Any], analysis: Analysis) -> bool:
+        """Cross-source only: whether the query reads the SQL attribute's columns from the attribute's
+        own datasource, so a measure on baseline.ledger never grounds a sum over forecast.ledger."""
+        source = (s.get("schema_name") or "").casefold()
+        if not self.cross_source or not source:
+            return True
+        read = {(p.schema.casefold(), p.table.casefold(), p.column.casefold()) for p in analysis.columns}
+        columns = self._attribute_columns(s)
+        if columns:
+            return all((source, table, column) in read for table, column in columns)
+        return any(p.schema.casefold() == source for p in analysis.columns)
 
     def _attribute_columns(self, s: dict[str, Any]) -> set[tuple[str, str]]:
         """(table, column) pairs a measure, filter or dimension reads; unqualified columns belong to its Term's table."""

@@ -7,7 +7,9 @@ builds the corrected query from a closed list of rules, on the qualified AST:
 * ``count_distinct``: ``COUNT(o.c)`` where ``c`` is the one side's key or a unique column
   becomes ``COUNT(DISTINCT o.c)``.
 * ``count_distinct_key``: any other ``COUNT(<expr over o>)`` with a single-column key ``k``
-  becomes ``COUNT(DISTINCT CASE WHEN <expr> IS NOT NULL THEN o.k END)``.
+  becomes ``COUNT(DISTINCT CASE WHEN <expr> IS NOT NULL THEN o.k END)``. The two COUNT rules
+  apply aggregate by aggregate, so COUNTs of different one-side tables in a join chain are
+  each deduplicated by their own key.
 * ``distinct_one_side_rows``: SUM, AVG, and COUNT under a composite key. The original FROM,
   JOIN and WHERE first pick the DISTINCT group values and one-side keys; the one-side table
   is joined back on its key and the SELECT aggregates those rows, with GROUP BY, HAVING,
@@ -16,7 +18,8 @@ builds the corrected query from a closed list of rules, on the qualified AST:
 
 MIN and MAX are left alone: a repeated row does not change them. Any other shape (set
 operations, window functions, SELECT DISTINCT, a fan-out inside a subquery, aggregates of
-the many side next to a SUM or AVG fan-out, a one side without a non-null key) gets no
+the many side next to a SUM or AVG fan-out, an aggregate other than COUNT, SUM, AVG, MIN and
+MAX such as GROUP_CONCAT, a one side without a key that can never be NULL) gets no
 rewrite. The caller re-validates the result and drops it unless it comes back clean.
 """
 
@@ -30,6 +33,10 @@ from typing import Any, Callable
 from sqlglot import exp
 
 log = logging.getLogger(__name__)
+
+# The aggregates the rules know: any other one (GROUP_CONCAT, STRING_AGG, ...) would change
+# its result over deduplicated rows, so a SELECT holding one gets no rewrite.
+_RULE_AGGREGATES = (exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max)
 
 # Clauses the rewrite knows how to carry; a SELECT with any other clause set is left alone.
 _CARRIED = {"expressions", "from_", "joins", "where", "group", "having", "order", "limit", "offset", "with"}
@@ -48,17 +55,33 @@ def _pk(rows: list[dict[str, Any]]) -> list[str]:
     return []
 
 
-def _key(rows: list[dict[str, Any]]) -> tuple[list[str], set[str]]:
+def _not_null(c: dict[str, Any]) -> bool:
+    """Declared NOT NULL, or profiled with no NULL."""
+    return c.get("is_nullable") in (0, False) or c.get("null_fraction") == 0
+
+
+def _key(rows: list[dict[str, Any]], dialect: str | None = None) -> tuple[list[str], set[str]]:
     """The one side's row key (its primary key, else one non-null unique column) and the
-    casefolded names of columns that identify a row on their own."""
+    casefolded names of columns that identify a row on their own.
+
+    The rewrites join or count by the key with ``=``, so a key column holding NULL loses rows.
+    SQLite lets any primary-key column but a single INTEGER one (the rowid) hold NULL, so there a
+    primary key counts only when its columns are NOT NULL or profiled without NULLs."""
     pk = _pk(rows)
     unique = {c["name"].casefold() for c in rows if c.get("is_unique")}
     if len(pk) == 1:
         unique.add(pk[0].casefold())
+    if pk and (dialect or "sqlite").casefold() == "sqlite":
+        by_name = {c["name"].casefold(): c for c in rows}
+        rowid = len(pk) == 1 and str((by_name.get(pk[0].casefold()) or {}).get("data_type") or "").upper() == "INTEGER"
+        unsafe = [k for k in pk if not rowid and not _not_null(by_name.get(k.casefold(), {}))]
+        if unsafe:
+            log.info("fanout_fix: primary key column(s) %s can hold NULL in SQLite; looking for another key", ", ".join(unsafe))
+            pk = []
     if pk:
         return pk, unique
     for c in rows:
-        if c.get("is_unique") and (c.get("is_nullable") in (0, False) or c.get("null_fraction") == 0):
+        if c.get("is_unique") and _not_null(c):
             return [c["name"]], unique
     return [], unique
 
@@ -124,27 +147,35 @@ def correct(
     nodes = [n for n, _ in flagged]
     if any(not _own(select, n) for n in nodes):
         return _skip("a fan-out aggregate inside a subquery")
-    one_tables = {(s.casefold(), t.casefold()) for _, (s, t) in flagged}
-    if len(one_tables) != 1:
-        return _skip("fan-out of several one-side tables")
-    schema, table = flagged[0][1]
-
-    aliases = {c.table for n in nodes for c in n.find_all(exp.Column)}
-    if len(aliases) != 1:
-        return _skip("the aggregates read several sources")
-    alias = aliases.pop()
-    source = next((s for s, _ in _sources(select) if s.alias_or_name == alias), None)
-    if not isinstance(source, exp.Table) or source.name.casefold() != table.casefold():
-        return _skip("the one side is not a table read directly")
-    key, identifying = _key(columns_of(schema, table))
-    if not key:
-        return _skip(f"{table} has no primary key or non-null unique column")
-
     if any(n.find(exp.Select) is not None for n in nodes):
         return _skip("a subquery inside the aggregate")
-    if all(isinstance(n, exp.Count) for n in nodes) and len(key) == 1:
-        done = _count_rules(select, nodes, alias, key[0], identifying, dialect)
+    for agg in select.find_all(exp.AggFunc):
+        if _own(select, agg) and not isinstance(agg, _RULE_AGGREGATES):
+            return _skip(f"{agg.sql(dialect=dialect)} is outside the closed rewrite rules")
+
+    # Each flagged aggregate with the one-side table it reads directly, that table's key, and its alias.
+    plans: list[tuple[exp.Expression, str, exp.Table, list[str], set[str]]] = []
+    for node, (schema, table) in flagged:
+        aliases = {c.table for c in node.find_all(exp.Column)}
+        if len(aliases) != 1:
+            return _skip("an aggregate reads several sources")
+        alias = aliases.pop()
+        source = next((s for s, _ in _sources(select) if s.alias_or_name == alias), None)
+        if not isinstance(source, exp.Table) or source.name.casefold() != table.casefold():
+            return _skip("the one side is not a table read directly")
+        key, identifying = _key(columns_of(schema, table), dialect)
+        if not key:
+            return _skip(f"{table} has no primary key or non-null unique column")
+        plans.append((node, alias, source, key, identifying))
+
+    # COUNT under a single-column key is fixed aggregate by aggregate, so a chain of joins that
+    # fans out two one-side tables gets each COUNT deduplicated by its own key.
+    if all(isinstance(n, exp.Count) for n in nodes) and all(len(p[3]) == 1 for p in plans):
+        done = _count_rules(select, [(n, alias, key[0], ident) for n, alias, _, key, ident in plans], dialect)
     else:
+        if len({p[1] for p in plans}) != 1:
+            return _skip("fan-out of several one-side tables")
+        _, alias, source, key, _ = plans[0]
         done = _distinct_rows(select, alias, source, key, {id(n) for n in nodes}, dialect)
     if done is None:
         return None
@@ -170,12 +201,13 @@ def _skip(reason: str) -> None:
 
 
 def _count_rules(
-    select: exp.Select, nodes: list[exp.Expression], alias: str, key: str, identifying: set[str], dialect: str | None
+    select: exp.Select, plans: list[tuple[exp.Expression, str, str, set[str]]], dialect: str | None
 ) -> tuple[exp.Expression, list[dict[str, str]]] | None:
+    """Each (COUNT node, one-side alias, its single-column key, its identifying columns) rewritten on its own."""
     out = select.copy()
     copies = {id(a): b for a, b in zip(select.walk(), out.walk())}
     applied: list[dict[str, str]] = []
-    for node in nodes:
+    for node, alias, key, identifying in plans:
         target = copies[id(node)]
         arg = target.this
         if arg is None or isinstance(arg, (exp.Star, exp.Distinct)):

@@ -18,6 +18,7 @@ excluded from both ``executed`` and ``reference`` checks.
 from __future__ import annotations
 
 import hashlib
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +31,8 @@ REFERENCE = "reference"
 RETRIEVED = "retrieved"
 
 _STAGE_PRIORITY = {EXECUTED: 0, REFERENCE: 1, RETRIEVED: 2}
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -196,6 +199,21 @@ def _split_conjuncts(predicate: exp.Expression) -> list[exp.Expression]:
     return [predicate]
 
 
+def _under_negation(node: exp.Expression) -> bool:
+    """Whether *node* sits under ``NOT`` (``NOT EXISTS``, ``NOT IN (subquery)``, ``NOT (...)``) or an ``EXCEPT`` right side.
+
+    A filter there selects the rows the query drops, so it never keeps a saved filter.
+    """
+    child, parent = node, node.parent
+    while parent is not None:
+        if isinstance(parent, exp.Not):
+            return True
+        if isinstance(parent, exp.Except) and child is parent.expression:
+            return True
+        child, parent = parent, parent.parent
+    return False
+
+
 def _without_dead_ctes(node: exp.Expression, live: set[int]) -> exp.Expression | None:
     """If *node* carries dead CTEs in its own ``WITH`` clause, return a copy with only live CTEs."""
     with_clause = node.args.get("with_") or node.args.get("with")
@@ -248,6 +266,9 @@ def _profile_query(sql: str | None, dialect: str | None = None) -> _QueryProfile
         owned_live = _live_ctes(owned)
         for clause in owned.find_all(exp.Where, exp.Having):
             if not _is_live(clause, owned_live):
+                continue
+            if _under_negation(clause):
+                logger.debug("provenance: skipped a filter under a negation (NOT / EXCEPT): %s", clause.sql(dialect=dialect)[:200])
                 continue
             for part in _split_conjuncts(clause.this):
                 filters.add(part.sql(dialect=dialect, normalize=True))

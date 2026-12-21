@@ -222,6 +222,14 @@ def _guard_cross_route(route: Route, catalog_tables: list[tuple[str, str]]) -> e
     return tree
 
 
+def _review_status(grounding: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each grounded Term's review status; same-named Terms of two datasources stay separate entries."""
+    return [
+        {"term": t["term"], "status": t.get("status", "draft"), **({"datasource": t["datasource"]} if t.get("datasource") else {})}
+        for t in grounding.get("terms", [])
+    ]
+
+
 def _append_unique(target: list[str], extra: list[str]) -> None:
     for item in extra:
         if item and item not in target:
@@ -308,10 +316,7 @@ def _validate_with_catalog(
     grounding = res.get("grounding") or dict(_EMPTY_GROUNDING)
     for k, default in _EMPTY_GROUNDING.items():
         grounding.setdefault(k, list(default))
-    term_review_status = [
-        {"term": t["term"], "status": t.get("status", "draft")}
-        for t in grounding.get("terms", [])
-    ]
+    term_review_status = _review_status(grounding)
     verification_questions = svc._verification_questions(anchor_ds, grounding, merged_warnings, [])
 
     logger.info(
@@ -382,10 +387,7 @@ def execute(
         logger.info("Masked PII values in the logged cross-source query %s: %s", qid, ", ".join(masked.columns))
     logger.info("cross-source query %s reads %s", qid, ", ".join(route.sources))
 
-    term_review_status = static.get("term_review_status") or [
-        {"term": t["term"], "status": t.get("status", "draft")}
-        for t in static["grounding"].get("terms", [])
-    ]
+    term_review_status = static.get("term_review_status") or _review_status(static["grounding"])
     terms_used = [t["term"] for t in term_review_status]
 
     if policy in ("verify", "report") and not static.get("valid"):
@@ -1038,6 +1040,11 @@ def _needed_columns(tree: exp.Expression, source: str, table: str, cols: list[di
     if not cols:
         return []
     if any(isinstance(node, exp.Star) for node in tree.find_all(exp.Star)):
+        return [c["name"] for c in cols]
+    # A NATURAL JOIN matches on every shared column name without naming any of them: dropping an
+    # unreferenced column from the copy would turn it into a cross join.
+    if any(str(j.args.get("method") or "").upper() == "NATURAL" for j in tree.find_all(exp.Join)):
+        logger.info("cross-source copy of %s.%s keeps every column for a NATURAL JOIN", source, table)
         return [c["name"] for c in cols]
     referenced = {c.name.casefold() for c in tree.find_all(exp.Column) if c.name}
     for join in tree.find_all(exp.Join):

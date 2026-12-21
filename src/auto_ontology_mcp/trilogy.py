@@ -143,7 +143,7 @@ def _link_note(svc: "OntologyService", source: dict[str, Any] | None) -> tuple[d
     return source, []
 
 
-_STORE_LOSS_PREFIX = "auto_ontology_mcp:"
+_STORE_LOSS_PREFIX = "auto_ontology_mcp: the store keeps no "
 
 
 def _store_loss_warnings(meta: Any) -> list[str]:
@@ -151,9 +151,11 @@ def _store_loss_warnings(meta: Any) -> list[str]:
     lines = meta.get("warnings") if isinstance(meta, dict) else None
     if not isinstance(lines, list):
         return []
-    picked = [w[:500] for w in lines if isinstance(w, str) and w.startswith(_STORE_LOSS_PREFIX)][:20]
+    # Only 'the store keeps no ...' lines are store-loss lines; other serializer notes stay out. Each line is
+    # kept whole, since it lists every rule or saved query the store dropped.
+    picked = [w for w in lines if isinstance(w, str) and w.startswith(_STORE_LOSS_PREFIX)][:20]
     if picked:
-        logger.info("trilogy: extractor reported %d store-loss warning(s)", len(picked))
+        logger.info("trilogy: extractor reported %d store-loss warning(s) (%d chars)", len(picked), sum(map(len, picked)))
     return picked
 
 
