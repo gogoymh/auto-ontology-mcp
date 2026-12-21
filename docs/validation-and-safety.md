@@ -91,14 +91,27 @@ Using stored column null rates from `scan_datasource` rather than extra live pro
 | `blind5`: a library schema, written after the checks by someone who had not read them | 18 of 18 (12 before the five question checks) | 6 of 18 (first run) | 0 of 30 correct queries |
 | `negative_state`: a repair schema committed before the negative-state check | 12 of 12 | 0 of 12 | 0 of 12 correct queries |
 | `blind6`: a trail-permit schema, committed before the list-value check | 6 of 6 | 0 of 6 | 0 of 15 correct queries |
-| `blind7`: a vehicle-fleet schema, committed before the five question checks and not used to write them | 13 of 17 | 1 of 17 (first run) | 0 of 36 correct queries |
+| `blind7`: a vehicle-fleet schema, committed before the five question checks and not used to write them | 17 of 17 (13 before AOM-314) | 1 of 17 (first run) | 0 of 36 correct queries |
 
 ### Reading the benchmark honestly
 
 - **Why "Before" and unseen schemas matter**: `dev` and `holdout` once read 100% and 93% while `blind`—new SQL on the very same demo—scored 18%, showing that early checks recognized specific benchmark items rather than general mistake classes. `blind3` and `blind4` were written on new schemas before checks targeted their mistake classes and now score 100% with 0 false alarms (originally 9 of 29 with 1 false alarm on 49 correct queries, and 5 of 22 with 2 false alarms on 43 correct queries).
 - **100% on a tuned set is not a general score**: `blind5` was written afterward on a library schema by someone who had not read the checks. Its first run caught **6 of 18** wrong queries with 0 false alarms on 30 correct queries (mean 69.1 ms). The five question checks were subsequently designed from its misses and now catch all 18 (CI gates `blind5` at `>= 88%` recall), so `18 of 18` reflects post-check coverage on that set, not expected first-contact recall on an arbitrary domain.
-- **Unseen first-contact transfer (`blind7`)**: `blind7`, a vehicle-fleet schema committed before the five question checks and never inspected while writing them, represents honest transfer: 1 of 17 before those checks and **13 of 17** after, with 0 false alarms on 36 correct queries. Three remaining misses are Korean questions whose domain nouns (운행, 정비, 차량) are outside the general vocabulary list, and in the fourth the question wording fits two date columns so the check stays silent rather than guessing.
+- **Unseen first-contact transfer (`blind7`)**: `blind7`, a vehicle-fleet schema committed before the five question checks and never inspected while writing them, scored 1 of 17 on its first run and 13 of 17 after those checks. AOM-314 closed the last four misses with general rules rather than per-item ones: an anti-join or join path judged with any Korean particle and with fleet nouns in the shared vocabulary, a date column chosen by how many of the question's words it matches, and a negative state looked for across every joined table. It now reads **17 of 17** (CI gate `>= 94%`), which is again post-check coverage, not first-contact recall; the first-contact figure for unseen mistakes is the mutation benchmark below.
 - **Benchmark-first discipline**: Every new check starts with benchmark items committed ahead of the check ([CONTRIBUTING.md](../CONTRIBUTING.md)), CI gates each set independently, and a hygiene test fails if any blind item ID or SQL string appears in `src/`.
+
+## Mutation benchmark (`benchmarks/sql_mutations.py`)
+
+Hand-written pairs are few (about 200) and every set above was tuned until it read 100%. The mutation benchmark makes its wrong queries by machine instead. It takes every correct query of the eight schemas (each pair's right query and every clean query, 258 originals) and applies general operators to its syntax tree: a strict bound the question states turned inclusive or back, a negative state dropped or inverted, a foreign key moved to a sibling key, an unused one-to-many table joined in, NOT EXISTS turned into NOT IN over a nullable column, a named date moved to another date column, a literal's case or scale changed, a LIKE prefix shortened, and a named value's filter dropped. Both queries run on the database and a mutant with the same result is dropped. The seed is fixed, so every run builds the same 1,010 wrong queries.
+
+| Score | Wrong queries caught | False alarms on the originals | Errors |
+| --- | :---: | :---: | :---: |
+| First contact, before AOM-314 changed any check (`benchmarks/sql_mutations_first_contact.json`) | 540 of 1,010 (53.5%) | 0 of 258 | 0 |
+| Current | 923 of 1,010 (91.4%) | 0 of 258 | 0 |
+
+The first-contact file is written once and never rewritten. Per operator, the current run catches: unused one-to-many join 506 of 527 (first contact 181), literal case 279 of 279 (253), boundary flip 24 of 29 (11), dropped named value 51 of 75 (37), negative state 22 of 38 (19), date column swap 13 of 27 (11), literal scale 15 of 16, LIKE prefix 12 of 17, and NOT IN over NULLs 1 of 1. The checks that raised it read the syntax tree and the catalog, not mutation IDs or SQL strings: a joined table none of whose columns is read, whose join column is not unique and meets a key; a `<>` filter on a value no row holds; a month or year range cut at a period edge with `>` or `<=`; `ROW_NUMBER() < N` for a question that asks for N; and a column compared with itself. CI runs it with `--min-pairs 1000 --min-recall 0.8 --max-false-positives 0 --max-errors 0 --max-mean-ms 50` (about 13 seconds).
+
+`tests/test_validation_invariance.py` guards the same property on every hand-written pair: an unrelated *by/for/with* phrase in the question, a condition that already holds, renamed table aliases, another JOIN and WHERE order, other whitespace and keyword case, and other Korean particles must leave the wrong query flagged and the right query clean.
 
 ## Answer verification and retired facts (`check_answer`)
 
