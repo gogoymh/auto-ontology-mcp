@@ -88,6 +88,8 @@ class Query:
     # columns the query names (a line table's own price, a category tree, a status the question names).
     columns: list[dict[str, Any]] = field(default_factory=list)
     relations: list[dict[str, Any]] = field(default_factory=list)
+    # The datasource is the knowledge store: its FTS, relation and approval checks apply only there.
+    knowledge: bool = False
 
     @cached_property
     def nodes(self) -> dict[type, list[exp.Expression]]:
@@ -1660,6 +1662,355 @@ def term_relation_cycle(q: Query) -> Iterator[Finding]:
             f"already on the path. A cycle such as related_to runs until SQLite's recursion limit and can "
             f"error or return a truncated result. Add a depth comparison or exclude terms already visited.",
         )
+
+
+# FTS5 orders matches by rank (bm25 by default): the smaller the value, the better the match.
+_RANK_LIMITED = "so the LIMIT keeps the least relevant rows"
+
+
+def _fts_source(scope: Scope, name: str) -> bool:
+    source = scope.sources.get(name)
+    return isinstance(source, exp.Table) and source.name.casefold() in _FTS_BASE
+
+
+def _fts_score(q: Query, scope: Scope, node: exp.Expression, depth: int = 0) -> tuple[str, bool] | None:
+    """``('rank' | 'bm25', negated)`` when *node* is FTS5's rank column or a bm25() call, through a
+    minus sign, a column alias of the same SELECT and a CTE or subquery column. None otherwise."""
+    if depth > MAX_DEPTH:
+        return None
+    node = _unparen(node)
+    if isinstance(node, exp.Neg):
+        found = _fts_score(q, scope, node.this, depth + 1)
+        return (found[0], not found[1]) if found else None
+    if isinstance(node, exp.Anonymous) and str(node.this).casefold() == "bm25":
+        first = node.expressions[0] if node.expressions else None
+        if isinstance(first, exp.Column) and (_fts_source(scope, first.table or first.name) or (
+                not first.table and first.name.casefold() in _FTS_BASE)):
+            return ("bm25", False)
+        return None
+    if not isinstance(node, exp.Column):
+        return None
+    name = node.name.casefold()
+    select = scope.expression
+    if node.table:
+        source = scope.sources.get(node.table)
+        if isinstance(source, exp.Table):
+            return ("rank", False) if name == "rank" and source.name.casefold() in _FTS_BASE else None
+        if isinstance(source, Scope) and isinstance(source.expression, exp.Select):
+            inner = next((p for p in source.expression.expressions if p.alias_or_name.casefold() == name), None)
+            if inner is not None:
+                return _fts_score(q, source, inner.this if isinstance(inner, exp.Alias) else inner, depth + 1)
+        return None
+    if isinstance(select, exp.Select):  # ORDER BY score, where score is a projection of the same SELECT
+        alias = next((p for p in select.expressions if isinstance(p, exp.Alias) and p.alias.casefold() == name), None)
+        if alias is not None:
+            return _fts_score(q, scope, alias.this, depth + 1)
+    if name == "rank" and any(_fts_source(scope, a) for a in scope.sources):
+        return ("rank", False)
+    return None
+
+
+def fts_rank_order(q: Query) -> Iterator[Finding]:
+    """``ORDER BY rank DESC`` after MATCH puts the worst matches first."""
+    if not q.knowledge or not any(True for _ in q.find(exp.Match)):
+        return
+    written = list(q.raw.find_all(exp.Ordered)) if q.raw is not None else []
+    qualified = list(q.find(exp.Ordered))
+    shown = dict(zip(map(id, qualified), written)) if len(written) == len(qualified) else {}
+    for ordered in qualified:
+        select = ordered.find_ancestor(exp.Select)
+        scope = q.scope_of.get(id(select)) if select is not None else None
+        found = _fts_score(q, scope, ordered.this) if scope is not None else None
+        if found is None:
+            continue
+        kind, negated = found
+        if bool(ordered.args.get("desc")) == negated:
+            continue  # rank ASC, or -rank DESC: best match first
+        window = ordered.find_ancestor(exp.Window)
+        limited = window is None and isinstance(ordered.parent, exp.Order) and ordered.parent.parent is select and (
+            select.args.get("limit") is not None)
+        written_as = shown.get(id(ordered), ordered)
+        score = q.sql(written_as.this)
+        what = "rank" if kind == "rank" else "bm25()"
+        logger.info("sql pitfalls: fts_rank_order: %s ordered worst first (limit=%s)", kind, limited)
+        yield Finding(
+            "fts_rank_order",
+            f"ORDER BY {score}{' DESC' if ordered.args.get('desc') else ''} lists the worst matches first: FTS5 {what} "
+            f"is smaller for better matches{', ' + _RANK_LIMITED if limited else ''}. "
+            f"Write ORDER BY {score}{'' if ordered.args.get('desc') else ' DESC'}.",
+            certain=limited,
+        )
+
+
+# Words people use for the relation types of term_relations. The stored value itself (is_a, and is a)
+# always counts; these add the common English and Korean ways of saying the usual ones.
+_RELATION_WORDS: dict[str, tuple[str, ...]] = {
+    "is_a": (r"\b(?:kinds?|types?|sorts?|subtypes?|subclass(?:es)?|subcategor(?:y|ies))\b", r"종류|하위|일종|상위|유형"),
+    "part_of": (r"\b(?:parts?|components?|pieces?)\b", r"일부|구성|부분"),
+    "depends_on": (r"\b(?:depends?|depending|depended|rel(?:y|ies|ying))\s+on\b", r"의존"),
+    "related_to": (r"\brelated\s+to\b", r"관련된|연관된"),
+    "causes": (r"\b(?:causes?|caused)\b", r"원인|유발"),
+    "produces": (r"\b(?:produces?|produced)\b", r"생성하|생산하"),
+    "used_for": (r"\bused\s+for\b", r"용도"),
+}
+
+
+def _relation_values(q: Query) -> list[str]:
+    statement = exp.select(exp.column("relation")).distinct().from_(exp.table_(TERM_RELATIONS)).limit(64)
+    rows = _probe_rows(q, statement) or []
+    return [str(r[0]) for r in rows if r and r[0]]
+
+
+def _says_relation(question: str, relation: str) -> bool:
+    text = question.casefold()
+    plain = relation.casefold()
+    if re.search(rf"(?<![a-z]){re.escape(plain)}(?![a-z])", text) or re.search(
+            rf"(?<![a-z]){re.escape(plain.replace('_', ' '))}(?![a-z])", text):
+        return True
+    return any(re.search(pattern, text) for pattern in _RELATION_WORDS.get(plain, ()))
+
+
+def _relation_reads(q: Query) -> Iterator[tuple[Scope, exp.Select, str]]:
+    """Each SELECT that reads term_relations itself, with the alias it reads it under."""
+    for scope, select in q.selects:
+        for alias, source in scope.sources.items():
+            if isinstance(source, exp.Table) and source.name.casefold() == TERM_RELATIONS:
+                yield scope, select, alias
+
+
+def _own_filter_columns(select: exp.Select) -> Iterator[exp.Column]:
+    roots = list(_filter_roots(select))
+    having = select.args.get("having")
+    if having is not None:
+        roots.append(having.this)
+    for root in roots:
+        for column in root.find_all(exp.Column):
+            if column.find_ancestor(exp.Select) is select:
+                yield column
+
+
+def _uses_column(select: exp.Select, alias: str, column: str, *, projected: bool = True) -> bool:
+    """*alias.column* in a filter of *select*, its GROUP BY or (with *projected*) its output."""
+    def hit(c: exp.Column) -> bool:
+        return c.table.casefold() == alias.casefold() and c.name.casefold() == column
+
+    if any(hit(c) for c in _own_filter_columns(select)):
+        return True
+    parts = [select.args.get("group")] + (list(select.expressions) if projected else [])
+    return any(hit(c) for part in parts if part is not None for c in part.find_all(exp.Column))
+
+
+def relation_type_missing(q: Query) -> Iterator[Finding]:
+    """The question names a relation type (is_a, part of, 하위 종류) and a read of term_relations follows every type."""
+    if not q.knowledge or not q.question or not _catalog_has(q, TERM_RELATIONS, "relation"):
+        return
+    reads = [(scope, select, alias) for scope, select, alias in _relation_reads(q) if not _uses_column(select, alias, "relation")]
+    if not reads:
+        return
+    values = _relation_values(q)
+    named = [v for v in values if _says_relation(q.question, v)]
+    if len(named) != 1:
+        return  # none named, or several: which one each read needs is not clear
+    relation = named[0]
+    others = ", ".join(v for v in values if v != relation)[:80]
+    for _scope, _select, alias in reads[:1]:
+        logger.info("sql pitfalls: relation_type_missing: %s read without relation = %s", alias, relation)
+        yield Finding(
+            "relation_type_missing",
+            f"The question names the relation {relation}, but this read of {TERM_RELATIONS} {alias} has no condition on "
+            f"{alias}.relation, so it also follows {others or 'every other relation'}; add {alias}.relation = '{relation}'.",
+        )
+
+
+# Where the question puts a concept X: on the to side ('kinds of X', 'X의 하위', 'depends on X'), so the
+# answer rows are from_term, or on the from side ('X is a kind of', 'X가 의존하는', 'what does X produce').
+_TO_BEFORE = re.compile(
+    r"\b(?:kinds?|types?|sorts?|subtypes?|subclass(?:es)?|children|descendants?|members?|parts?|components?|pieces?)\s+"
+    r"(?:of|under|in)\s+(?:the\s+)?$|\b(?:depends?|depending|rel(?:y|ies|ying))\s+on\s+(?:the\s+)?$|"
+    r"\b(?:what|which)\s+(?:\w+\s+){0,2}(?:produces?|causes?)\s+$",
+    re.IGNORECASE,
+)
+_TO_AFTER = re.compile(r"^\s*(?:의\s*)?(?:직접\s*)?(?:하위|종류|구성|부분|자식)|^\s*에\s*(?:속하는|의존하는)|^\s*(?:을|를)\s*(?:만드는|생성하는|일으키는)")
+_FROM_BEFORE = re.compile(
+    r"\b(?:ancestors?|parents?|supertypes?|broader\s+terms?)\s+of\s+(?:the\s+)?$|\bstart(?:s|ing)?\s+(?:at|from)\s+$", re.IGNORECASE)
+_FROM_AFTER = re.compile(
+    r"^\s+(?:is|are)\s+(?:a\s+|an\s+)?(?:kind|type|sort|subtype|part|member|component)s?\s+of\b|"
+    r"^\s+(?:a\s+|an\s+)?(?:kind|type|sort|part)s?\s+of\b|^\s+(?:depends?|depend|relies|rely)\s+on\b|"
+    r"^\s+(?:produces?|causes?)\b|^\s+(?:is|are)\s+related\s+to\b|"
+    r"^\s*(?:은|는|이|가)\s*(?:무엇|어떤\s*것)\s*(?:의|에)\s*(?:종류|일종|일부|의존)|^\s*(?:이|가)\s*(?:의존하는|만드는|생성하는|속한)|"
+    r"^\s*(?:의\s*)?(?:바로\s*)?(?:위\s*)?상위",
+    re.IGNORECASE,
+)
+
+
+def _asked_side(question: str, names: list[str]) -> str | None:
+    """'from' or 'to': where the question puts the concept called any of *names*; None when unsure."""
+    sides = set()
+    text = question or ""
+    for name in names:
+        if not name:
+            continue
+        for match in re.finditer(re.escape(name), text, re.IGNORECASE):
+            before, after = text[: match.start()], text[match.end():]
+            if _TO_BEFORE.search(before) or _TO_AFTER.search(after):
+                sides.add("to")
+            if _FROM_BEFORE.search(before) or _FROM_AFTER.search(after):
+                sides.add("from")
+    return sides.pop() if len(sides) == 1 else None
+
+
+def _side_of(column: exp.Column) -> tuple[str, bool] | None:
+    """``('from' | 'to', is_id)`` for from_term, from_term_id, to_term and to_term_id."""
+    match = re.fullmatch(r"(from|to)_term(_id)?", column.name.casefold())
+    return (match.group(1), bool(match.group(2))) if match else None
+
+
+def _literal_names(select: exp.Expression, alias: str | None = None) -> list[str]:
+    """String literals *select* compares a name column with (``t.name = 'X'``), of *alias* when given."""
+    names = []
+    scope_aliases = {alias.casefold()} if alias else set()
+    for node in select.find_all(exp.EQ):
+        if node.find_ancestor(exp.Select) is not select:
+            continue
+        column = next((s for s in (node.left, node.right) if isinstance(s, exp.Column)), None)
+        value = next((_string_literal(s) for s in (node.left, node.right) if _string_literal(s) is not None), None)
+        if column is None or value is None or column.name.casefold() != "name":
+            continue
+        if not scope_aliases or column.table.casefold() in scope_aliases:
+            names.append(value)
+    return names
+
+
+def _bound_anchor(q: Query, scope: Scope, select: exp.Select, alias: str) -> tuple[str, str] | None:
+    """``(concept name, side)`` that the read *alias* of term_relations pins to one concept."""
+    for node in select.find_all(exp.EQ):
+        if node.find_ancestor(exp.Select) is not select or node.find_ancestor(exp.Where, exp.Join) is None:
+            continue
+        left, right = _unparen(node.left), _unparen(node.right)
+        for mine, other in ((left, right), (right, left)):
+            if not isinstance(mine, exp.Column) or mine.table.casefold() != alias.casefold():
+                continue
+            side = _side_of(mine)
+            if side is None:
+                continue
+            if not side[1] and (value := _string_literal(other)) is not None:
+                return value, side[0]
+            if not side[1] or not isinstance(other, exp.Column):
+                continue
+            source = scope.sources.get(other.table)
+            if isinstance(source, exp.Table) and source.name.casefold() == TERMS and other.name.casefold() == "id":
+                names = _literal_names(select, other.table)
+                if len(names) == 1:
+                    return names[0], side[0]
+            elif isinstance(source, Scope):
+                cte = select.find_ancestor(exp.CTE)
+                if cte is None or cte.this is None:
+                    continue
+                anchors = [arm for arm in _union_arms(cte.this) if not _reads_table(arm, _cte_name(cte)) and _reads_table(arm, TERMS)]
+                names = [n for arm in anchors for n in _literal_names(arm)]
+                if len(names) == 1:
+                    return names[0], side[0]
+    return None
+
+
+def _union_arms(body: exp.Expression) -> list[exp.Expression]:
+    body = _as_select(body)
+    if isinstance(body, exp.Union):
+        return _union_arms(body.this) + _union_arms(body.expression)
+    return [body]
+
+
+def _other_names(q: Query, name: str) -> list[str]:
+    """The concept's synonyms (comma separated in terms.synonyms), so a question in another language finds it."""
+    statement = exp.select(exp.column("synonyms")).from_(exp.table_(TERMS)).where(
+        exp.EQ(this=exp.column("name"), expression=exp.Literal.string(name))).limit(1)
+    rows = _probe_rows(q, statement) or []
+    text = str(rows[0][0]) if rows and rows[0] and rows[0][0] else ""
+    return [s.strip() for s in re.split(r"[,;\n]", text) if len(s.strip()) >= 2]
+
+
+def relation_direction(q: Query) -> Iterator[Finding]:
+    """'kinds of X' read with X as from_term: the walk goes up instead of down."""
+    if not q.knowledge or not q.question or not _catalog_has(q, TERM_RELATIONS, "from_term"):
+        return
+    for scope, select, alias in _relation_reads(q):
+        bound = _bound_anchor(q, scope, select, alias)
+        if bound is None:
+            continue
+        name, side = bound
+        asked = _asked_side(q.question, [name, *_other_names(q, name)])
+        if asked is None or asked == side:
+            continue
+        test = exp.EQ(this=exp.column(f"{asked}_term"), expression=exp.Literal.string(name))
+        relation = next((v for c in _own_filter_columns(select) if c.table.casefold() == alias.casefold()
+                         and c.name.casefold() == "relation" and isinstance(c.parent, exp.EQ)
+                         for v in [_string_literal(c.parent.expression if c.parent.this is c else c.parent.this)] if v), None)
+        if relation:
+            test = exp.and_(test, exp.EQ(this=exp.column("relation"), expression=exp.Literal.string(relation)))
+        statement = exp.select(exp.Literal.number(1)).from_(exp.table_(TERM_RELATIONS)).where(test).limit(1)
+        if not _probe_rows(q, statement):
+            continue  # nothing on the side the question asks for either: no evidence
+        logger.info("sql pitfalls: relation_direction: %s bound to %s_term, question asks %s_term", name, side, asked)
+        yield Finding(
+            "relation_direction",
+            f"The question puts {name} on the {asked}_term side of {TERM_RELATIONS}, but this query binds it to "
+            f"{alias}.{side}_term (or {side}_term_id), so it walks the relation the wrong way; swap from_term and "
+            f"to_term (and their _id columns).",
+        )
+        return
+
+
+# Words that ask for reviewed facts only, and the status values that mean a reviewer approved one.
+_VERIFIED_Q = re.compile(
+    r"\b(?:verified|approved|confirmed|authori[sz]ed|certified|validated|vetted)\b|검증(?:된|받은|\s*된)|승인(?:된|받은)|확인된|인증된|공인된",
+    re.IGNORECASE,
+)
+_APPROVED = ("authorized", "certified", "verified", "approved", "confirmed", "validated", "accepted")
+_STATUS_COLUMNS = ("status", "_status")
+
+
+def _approved_values(q: Query, table: str, column: str) -> list[str]:
+    statement = exp.select(exp.column(column)).distinct().from_(exp.table_(table)).limit(32)
+    rows = _probe_rows(q, statement) or []
+    return [str(r[0]) for r in rows if r and isinstance(r[0], str) and r[0].casefold() in _APPROVED]
+
+
+def _keeps_only(node: exp.Expression, values: set[str]) -> bool:
+    """A status test that keeps rows with one of *values* only (``= 'authorized'``, ``IN ('authorized')``)."""
+    if isinstance(node, exp.EQ):
+        literal = next((_string_literal(s) for s in (node.left, node.right) if _string_literal(s) is not None), None)
+        return literal is not None and literal.casefold() in values
+    if isinstance(node, exp.In) and not isinstance(node.parent, exp.Not):
+        literals = [_string_literal(v) for v in node.expressions]
+        return bool(literals) and all(v is not None and v.casefold() in values for v in literals)
+    return False
+
+
+def unverified_rows(q: Query) -> Iterator[Finding]:
+    """The question asks for verified (검증된, 승인된) facts and no condition keeps approved rows only."""
+    if not q.knowledge or not q.question or not _VERIFIED_Q.search(q.question):
+        return
+    approved = {v.casefold() for v in _APPROVED}
+    for column in q.find(exp.Column):
+        if column.name.casefold() in _STATUS_COLUMNS and isinstance(column.parent, (exp.EQ, exp.In)) and (
+                column.find_ancestor(exp.Where, exp.Join, exp.Having) is not None) and _keeps_only(column.parent, approved):
+            return  # some status condition already keeps approved rows: the question's 'verified' is met
+    for scope, _select in q.selects:
+        for alias, source in scope.sources.items():
+            if not isinstance(source, exp.Table):
+                continue
+            table = source.name
+            column = next((c for c in _STATUS_COLUMNS if _catalog_has(q, table, c)), None)
+            values = _approved_values(q, table, column) if column else []
+            if not values:
+                continue
+            logger.info("sql pitfalls: unverified_rows: %s read without %s = %s", table, column, values[0])
+            yield Finding(
+                "unverified_rows",
+                f"The question asks for verified rows, but no condition keeps {alias}.{column} = '{values[0]}', so "
+                f"unverified and disputed {table} rows count too; add {alias}.{column} = '{values[0]}'.",
+            )
+            return
 
 
 # ------------------------------------------------------------------ superseded and retracted facts
@@ -4120,6 +4471,17 @@ def _same_value(node: exp.Expression, value: str) -> bool:
     return a is not None and b is not None and a == b
 
 
+def _recursion_guard(node: exp.Expression) -> bool:
+    """A comparison of the recursive CTE's own column inside its recursive step (``walk.depth < 2``):
+    it stops the step that would emit the next row, so the bound it writes is reached, not cut."""
+    cte = node.find_ancestor(exp.CTE)
+    owner = cte.find_ancestor(exp.With) if cte is not None else None
+    if owner is None or not owner.args.get("recursive"):
+        return False
+    name = _cte_name(cte).casefold()
+    return any(isinstance(side, exp.Column) and side.table.casefold() == name for side in (_unparen(node.left), _unparen(node.right)))
+
+
 def boundary_operator(q: Query) -> Iterator[Finding]:
     """'More than 50' written as >= 50, or 'at least 50' as > 50: the rows on the boundary go the wrong way."""
     if not q.question:
@@ -4129,6 +4491,8 @@ def boundary_operator(q: Query) -> Iterator[Finding]:
         return
     for node in q.find(*RANGES):
         left, right = _unparen(node.left), _unparen(node.right)
+        if _recursion_guard(node):
+            continue  # depth < 2 in the recursive step still emits the rows at depth 2
         for phrase, strict, value, stems in asked:
             if value is not None:
                 hit = _same_value(left, value) or _same_value(right, value)
@@ -4558,6 +4922,10 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     fts_match_prefix,
     fts_compound_substring,
     term_relation_cycle,
+    fts_rank_order,
+    relation_type_missing,
+    relation_direction,
+    unverified_rows,
     stale_facts,
     text_vs_number,
     date_function_on_text,

@@ -87,8 +87,13 @@ name its source. Ask before deleting anything. list_terms is the index and recen
 and search_text (passages); for totals, counts and comparisons, use SQL as for any datasource. \
 SQL also reads the concept graph and the text: terms, term_relations (walk chains with WITH \
 RECURSIVE), term_sources, passages, passage_terms, and the full-text indexes passages_fts, \
-terms_fts and sources_fts (MATCH '"word"*', ORDER BY bm25(...)), so one query can combine a text \
-search with relations and records. validate_sql warns but still accepts the query when that MATCH \
+terms_fts and sources_fts (MATCH '"word"*', ORDER BY rank or bm25(...) ascending), so one query can \
+combine a text search with relations and records. FTS rank and bm25 are smaller for better matches: \
+ORDER BY rank DESC lists the worst match first. A relation walk needs a relation = '...' condition \
+(is_a, part_of, depends_on) and a depth bound, with the concept on the side the question puts it \
+(kinds of X: to_term = X). A count through passage_terms or term_sources is COUNT(DISTINCT p.id), \
+since a passage about two concepts joins twice. For verified facts keep status = 'authorized' \
+(terms: 'certified'). validate_sql warns about each of these, and also when that MATCH \
 is not the "word"* form (a Korean particle or an Arabic prefix is missed), when it returns no row \
 while the same stem sits inside a compound (use LIKE or search_text), or when a WITH RECURSIVE \
 walk of term_relations has no numeric depth bound and no visited-path exclusion. Cite sources \
