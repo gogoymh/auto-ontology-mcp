@@ -34,6 +34,7 @@ from .sqlcheck import (
     mask_text,
     parse_one,
     pii_reads,
+    refuse_executable_comments,
 )
 from .store import new_id, now
 from .validation import Validator
@@ -216,6 +217,8 @@ def _virtual_catalog(svc: Any, route: Route) -> _VirtualCatalog:
 
 
 def _guard_cross_route(route: Route, catalog_tables: list[tuple[str, str]]) -> exp.Expression:
+    # The combined SQL is checked as SQLite, but its filters may reach a remote MySQL source.
+    refuse_executable_comments(route.original)
     guard_readonly(route.original, "sqlite")
     tree = guard_readonly(route.sql, "sqlite")
     guard_sources(tree, catalog_tables)
