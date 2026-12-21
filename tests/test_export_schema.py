@@ -335,3 +335,35 @@ def test_schema_ships_in_the_package():
     assert shipped == _schema() == export_format.shipped_schema()
     assert shipped["$id"] == export_format.SCHEMA_ID
     jsonschema.Draft202012Validator.check_schema(shipped)
+
+
+# ------------------------------------------------------- import keeps reading older, sparse v1 documents
+def test_sparse_v1_document_still_imports(tmp_path):
+    """A v1 document with only the keys import_ontology reads imported before the schema; it still does."""
+    know = _service(tmp_path / "k")
+    know.knowledge.ds()
+    sparse = {"format": export_format.FORMAT, "terms": [{"name": "Thing", "description": "Anything at all."}]}
+    out = know.import_ontology(json.dumps(sparse), "knowledge")
+    assert out["imported"]["terms"] == 1 and out["skipped"] == []
+    assert "Thing" in {t["name"] for t in know.store.terms(know.ds("knowledge")["id"])}
+    # The shipped schema still describes a full export: the same document does not pass it.
+    assert not _validator().is_valid(sparse)
+
+
+def test_ref_without_target_reports_column_path(tmp_path):
+    know = _service(tmp_path / "k")
+    know.knowledge.ds()
+    doc = {"format": export_format.FORMAT, "terms": [{
+        "name": "Loan", "spec": {"table": "loans", "columns": [{"name": "code", "type": "text"}, {"name": "copy", "type": "ref"}]},
+    }]}
+    with pytest.raises(OntologyError, match=r"terms\[0\]\.spec\.columns\[1\]\.ref: ") as caught:
+        know.import_ontology(json.dumps(doc), "knowledge")
+    assert not isinstance(caught.value, KeyError)
+
+
+def test_schema_rejects_non_array_record_history():
+    doc = _full_document()
+    rec = next(r for r in doc["records"]["Company"] if r.get("_value_history"))
+    rec["_value_history"] = json.dumps(rec["_value_history"])
+    assert not _validator().is_valid(doc)
+    assert export_format.problems(doc)

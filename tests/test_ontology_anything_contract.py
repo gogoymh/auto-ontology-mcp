@@ -1,8 +1,9 @@
-"""Ontology Anything's auto_ontology_mcp output, contract 1.6, loaded through the real tool (AOM-256).
+"""Ontology Anything's auto_ontology_mcp output, contract 1.6, loaded through the real tool (AOM-256, AOM-308).
 
-The payloads have the shape of outputs made with ontology-anything 438a711d: the example in its
-docs/output-formats.md, notes of an Obsidian vault (`--vault-root`), a partitioned SQL dump and a
-schema with symmetric and inverse relations.
+The payloads have the shape of outputs made with ontology-anything b2eeefa3: the example in its
+docs/output-formats.md, notes of an Obsidian vault (`--vault-root`), a partitioned SQL dump, a
+schema with relation rules and relation_type entries, plural tables with inferred date and
+datetime columns, and the store-loss lines it writes to meta.warnings.
 """
 
 from __future__ import annotations
@@ -245,3 +246,85 @@ def test_readme_names_the_new_inputs_and_the_note_command():
         assert name in pair, name
     assert "--offline -f auto_ontology_mcp --vault-root ~/vault" in pair
     assert "https://github.com/gogoymh/ontology-anything/blob/main/docs/inputs.md" in pair
+
+
+async def test_store_loss_warnings_reach_the_ingest_reply(settings):
+    loss = [
+        "auto_ontology_mcp: the store keeps no constraints (1): asymmetric LOCATED_IN",
+        "auto_ontology_mcp: the store keeps no saved queries (1): Order.large_orders (sql_attribute) 9f2c41d0",
+    ]
+    payload = {**DOCUMENTED, "meta": {**DOCUMENTED["meta"], "warnings": [loss[0], "jsonl: 2 broken or cut-off lines skipped (line 3, 9)", loss[1]]}}
+    svc = OntologyService(settings)
+    async with Client(build_server(settings, svc)) as client:
+        out = (await client.call_tool("ingest_ontology_anything", {"payload": json.dumps(payload)})).data
+        assert out["warnings"] == loss
+        odd = {**DOCUMENTED, "meta": "not an object", "source": {"title": "Other note", "kind": "text"}}
+        out = (await client.call_tool("ingest_ontology_anything", {"payload": json.dumps(odd)})).data
+        assert "warnings" not in out and out["records"]["Person"]
+
+
+def test_new_relation_rules_survive_ingest_and_export(settings):
+    svc = OntologyService(settings)
+    rules = [
+        {"kind": "reflexive", "target": "SAME_AS_SELF"},
+        {"kind": "irreflexive", "target": "PARENT_OF"},
+        {"kind": "asymmetric", "target": "MANAGES"},
+        {"kind": "property_chain", "target": "GRANDPARENT_OF", "params": {"chain": ["PARENT_OF", "PARENT_OF"]}},
+        {"kind": "relation_type", "target": "PARENT_OF", "params": {
+            "iri": "http://example.org/parentOf", "same_as": ["http://schema.org/parent"],
+            "subclass_of": ["RELATED_TO"], "disjoint_with": ["CHILD_OF"],
+        }},
+    ]
+    audit = ingest(svc, _typed("Person", rules))["rule_audit"]
+    assert [r["value"] for r in audit["stored_only_rules"]] == [rules]
+    doc = json.loads(svc.export_ontology("knowledge", "json")["document"])
+    assert next(t for t in doc["terms"] if t["name"] == "Person")["ontology"]["constraints"] == rules
+
+
+async def test_plural_tables_and_inferred_temporal_columns_load_through_the_tool(settings):
+    payload = {
+        "source": {"title": "library.csv", "kind": "structured"},
+        "entities": [
+            {"name": "Branch", "table": "branches", "keys": ["name"],
+             "columns": [{"name": "name", "type": "text", "key": True}]},
+            {"name": "Copy", "table": "copies", "keys": ["code"],
+             "columns": [{"name": "code", "type": "text", "key": True}, {"name": "branch_id", "type": "ref:Branch"}]},
+            {"name": "Loan", "table": "loans", "keys": ["code"],
+             "columns": [
+                 {"name": "code", "type": "text", "key": True}, {"name": "copy_id", "type": "ref:Copy"},
+                 {"name": "loan_date", "type": "date"}, {"name": "checked_at", "type": "datetime"},
+             ]},
+        ],
+        "records": [
+            {"entity": "Branch", "records": [{"name": "Main"}]},
+            {"entity": "Copy", "records": [{"code": "C1", "branch_id": "Main"}]},
+            {"entity": "Loan", "records": [
+                {"code": "L1", "copy_id": "C1", "loan_date": "2026-03-15", "checked_at": "2026-03-15T09:30:00Z"},
+                {"code": "L2", "copy_id": "C1", "loan_date": "2026-03-16", "checked_at": "2026-03-16 14:05"},
+                {"code": "L3", "copy_id": "C1", "loan_date": "2026-03-17", "checked_at": "2026-03-17T08:00:00.250+09:00"},
+                {"code": "L4", "copy_id": "C1", "loan_date": "2026-03-15", "checked_at": "2026-03-15"},
+            ]},
+        ],
+    }
+    svc = OntologyService(settings)
+    async with Client(build_server(settings, svc)) as client:
+        out = (await client.call_tool("ingest_ontology_anything", {"payload": json.dumps(payload)})).data
+        assert {e: s["inserted"] for e, s in out["records"].items()} == {"Branch": 1, "Copy": 1, "Loan": 4}
+        rows = (await client.call_tool("run_sql", {
+            "sql": "SELECT l.code, l.loan_date, l.checked_at, c.code FROM loans l JOIN copies c ON c.id = l.copy_id "
+                   "JOIN branches b ON b.id = c.branch_id WHERE b.name = 'Main' ORDER BY l.code",
+            "datasource": "knowledge",
+        })).data
+    # A datetime column (times mixed with bare dates) stores a bare date as midnight; a date column keeps it.
+    assert rows["rows"] == [
+        ["L1", "2026-03-15", "2026-03-15T09:30:00+00:00", "C1"],
+        ["L2", "2026-03-16", "2026-03-16T14:05:00", "C1"],
+        ["L3", "2026-03-17", "2026-03-17T08:00:00+09:00", "C1"],
+        ["L4", "2026-03-15", "2026-03-15T00:00:00", "C1"],
+    ]
+
+
+def test_trilogy_guide_names_the_new_relation_rules_and_warnings():
+    guide = (ROOT / "docs" / "trilogy" / "README.md").read_text(encoding="utf-8")
+    for word in ("reflexive", "irreflexive", "asymmetric", "property_chain", "relation_type", "the store keeps no"):
+        assert word in guide, word

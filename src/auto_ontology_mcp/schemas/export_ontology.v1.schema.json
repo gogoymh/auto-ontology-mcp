@@ -290,6 +290,14 @@
           ],
           "title": "Status",
           "type": "string"
+        },
+        "_value_history": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Value History",
+          "type": "array"
         }
       },
       "required": [

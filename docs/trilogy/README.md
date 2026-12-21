@@ -22,7 +22,7 @@ The payload is a JSON object containing any of `source`, `entities`, `records`, 
 - Each entity and concept requires a `name`, each passage requires `text`, and passages require a `source`.
 - `records` maps an entity name to a list of rows, or is a list of `{"entity": ..., "records": [...]}` batches.
 - `source.uri` (set via `--source-uri` or inferred from URL inputs) drives deduplication and revision tracking alongside `source.authority` and per-fact `_locator` citations (page, slide, cell, line, cue time, or media tag).
-- The ingestion reply summarizes defined entities, inserted/updated/unchanged records, saved concepts, held facts, and a `rule_audit`. Sending an identical document again returns `deduplicated: true`; a revised document updates passages in place and returns `document_status: "updated"` with its `source_id`.
+- The ingestion reply summarizes defined entities, inserted/updated/unchanged records, saved concepts, held facts, and a `rule_audit`. Its `warnings` carries every line Ontology Anything wrote to `meta.warnings` starting with `auto_ontology_mcp: the store keeps no ...`, naming what the extractor could not hand to the store (such as rules on relations from any entity, or saved queries); other extraction notes stay out. Sending an identical document again returns `deduplicated: true`; a revised document updates passages in place and returns `document_status: "updated"` with its `source_id`.
 
 ### Vault notes, folders, `--merge`, and duplicate filenames
 
@@ -41,7 +41,7 @@ The payload is a JSON object containing any of `source`, `entities`, `records`, 
 
 - **Temporal validity and bitemporal lookup**: Records carry `_valid_from` and `_valid_until` on temporal facts, and concepts carry `valid_from` and `valid_until` on temporal relations. Each record version can carry its own `_locator` and supporting quote: `_recorded_at` records when the source stated that value, and `_superseded_at` marks the first instant it no longer held that value. To retrieve the cited value as of a specific point in time, call `read_fact` with the entity name, all natural-key columns in `keys`, the target field, the applicability date (`valid_at`), and the knowledge timestamp (`known_at`).
 - **Revision rows**: Superseded and retracted versions arrive as distinct rows carrying `_status` (`superseded` or `retracted`) and `_superseded_by`.
-- **Schema and relation constraints**: Multi-column foreign keys, partition keys, and symmetric, transitive, or inverse relation axioms travel in the entity's `ontology.constraints` array.
+- **Schema and relation constraints**: Multi-column foreign keys, partition keys, and relation axioms (symmetric, transitive, inverse, reflexive, irreflexive, asymmetric, and `property_chain`) travel in the entity's `ontology.constraints` array, together with `relation_type` entries that carry a relation's `iri`, `same_as`, `subclass_of`, and `disjoint_with`. The store keeps them and hands them back on export; `rule_audit.stored_only_rules` lists the ones it does not enforce.
 
 ## III → I: feed known entities and schemas back to Ontology Anything
 
@@ -60,7 +60,7 @@ ontology-anything extract minutes.pdf --schema store.json --known-entities store
 
 The document `export_ontology` writes (`format: auto-ontology-mcp/v1`) is the contract the three repositories share, so it ships with a JSON Schema (draft 2020-12): [`src/auto_ontology_mcp/schemas/export_ontology.v1.schema.json`](../../src/auto_ontology_mcp/schemas/export_ontology.v1.schema.json). It is part of the installed package; read it with `importlib.resources.files("auto_ontology_mcp") / "schemas" / "export_ontology.v1.schema.json"`.
 
-- **One definition**: the schema is generated from `src/auto_ontology_mcp/export_format.py`, the same definition `import_ontology` validates every document against before reading it. A malformed document is rejected with the path of each problem (for example `terms[3].spec.table: Field required`) and nothing is imported.
+- **One definition**: the schema is generated from `src/auto_ontology_mcp/export_format.py`, the same definition `import_ontology` validates every document against before reading it. A malformed document is rejected with the path of each problem (for example `terms[3].spec.table: Field required`) and nothing is imported. On import, a missing key counts only when the reader needs it, so older, sparse v1 documents (say, `format` and a list of `terms`) still import; a wrong type, or a `ref` column without the entity it points to, is always rejected.
 - **Required vs. optional keys**: keys every v1 export has written are required, with their types and allowed values (term and SQL attribute `status`, SQL attribute `kind`, relationship `status`, record `_status`). Keys only some exports write (`kind`, `body`, `spec`, `ontology`, `known_entities`, `retired_entities`, `known_entities_truncated`, `records`, `records_truncated`) are optional, so documents from older versions still pass.
 - **Unknown keys are allowed** at the top level and in every object, so a reader that validates against this schema keeps working when a later v1 export adds a key.
 - **Versioning**: adding a key keeps `auto-ontology-mcp/v1`. Removing, renaming or retyping a key, or making an optional key required, is a breaking change and ships as `auto-ontology-mcp/v2` with a new schema file.

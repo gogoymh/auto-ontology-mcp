@@ -114,7 +114,8 @@ _SHARE = """\
 Ontology Trilogy: ingest_ontology_anything takes the JSON of 'ontology-anything extract <file> -f \
 auto_ontology_mcp'. For folder output without --merge, pass only the ontology object from each JSON Lines entry, one file per call. A single file can be passed as is (a same document is deduplicated, a revised one returns its source_id \
 for revalidate_impacted; a vault note extracted with --vault-root is then already_modeled for \
-index_vault, and warnings says when its note is not in this vault); apply_lean_mappings takes the mappings proved in Meta Ontology Lean \
+index_vault, and warnings says when its note is not in this vault, plus what the extractor could not hand \
+to this store, such as rules of relations from any entity or saved queries); apply_lean_mappings takes the mappings proved in Meta Ontology Lean \
 and reports mapping and live-data verification apart. Check joins_skipped and fact_conflicts \
 in the result before relying on the mapping. The result also includes the report and source files the \
 export was made from (derived_from) and a warning when the export was changed after it. Records match the current version of a \
