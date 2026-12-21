@@ -853,6 +853,95 @@ def nested_fan_out(q: Query) -> Iterator[Finding]:
                 at, column, depth = source, outputs.get(column.name), depth + 1
 
 
+def _semi_join(select: exp.Select) -> bool:
+    """*select* only tests for rows (EXISTS, IN): repeated rows change nothing there."""
+    parent = select.parent
+    while isinstance(parent, (exp.Subquery, exp.Paren)):
+        parent = parent.parent
+    return isinstance(parent, (exp.Exists, exp.In))
+
+
+def _multiplies(agg: exp.Expression) -> bool:
+    """An aggregate whose value changes when its rows repeat."""
+    if isinstance(agg, (exp.Min, exp.Max)) or agg.find_ancestor(exp.Window) is not None:
+        return False
+    return not isinstance(agg.this, exp.Distinct)
+
+
+def _one_row_per_group(q: Query, scope: Scope, select: exp.Select, alias: str) -> bool:
+    """Every table of *select* but *alias* is pinned to one row by a key the GROUP BY holds."""
+    groups = [g for g in _group_expressions(select) if isinstance(g, exp.Column)]
+    if not groups:
+        return False
+    rest = [t for t in _own(select, exp.Table) if t.alias_or_name.casefold() != alias]
+    for table in rest:
+        name = table.alias_or_name.casefold()
+        if not any(g.table.casefold() == name and (m := q.meta(scope, g)) and (m.get("is_unique") or _is_single_key(m))
+                   for g in groups):
+            return False
+    return bool(rest)
+
+
+def unused_join_fan_out(q: Query) -> Iterator[Finding]:
+    """A child table joined in but never read: rows repeat once per match, or drop without one.
+
+    The join adds nothing the question asks for. When the joined column is not unique, COUNT and SUM
+    grow and listed rows repeat; an inner join also drops every row without a match, which changes
+    the answer even when the match is one to one. Cardinality comes from the catalog: the joined
+    column meets a key. A table the question names is left alone, since counting its rows or keeping
+    only rows that have one can be the point; without a question the check stays silent.
+    """
+    if not q.question:
+        return
+    named = _named_tables(q)
+    for scope, select in q.selects:
+        if _semi_join(select) or (isinstance(select.parent, exp.Union) and select.parent.args.get("distinct")):
+            continue
+        if any(isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star)) for p in select.expressions):
+            continue
+        aggregates = _own_aggregates(select)
+        repeats = select.args.get("distinct") is None and (not aggregates or any(_multiplies(a) for a in aggregates))
+        for join in select.args.get("joins") or []:
+            table, on = join.this, join.args.get("on")
+            if not isinstance(table, exp.Table) or on is None or join.args.get("kind") in ("CROSS", "SEMI", "ANTI"):
+                continue
+            alias = table.alias_or_name.casefold()
+            if table.name.casefold() in named:
+                continue
+            if any(c.table.casefold() == alias and c.find_ancestor(exp.Join) is not join for c in select.find_all(exp.Column)):
+                continue
+            inner = join.side not in ("LEFT", "RIGHT", "FULL")
+            if aggregates and _one_row_per_group(q, scope, select, alias):
+                continue  # without the join every group is one row: the joined rows are what is counted
+            for eq in _conjuncts(on):
+                sides = [_unparen(eq.left), _unparen(eq.right)] if isinstance(eq, exp.EQ) else []
+                mine = [c for c in sides if isinstance(c, exp.Column) and c.table.casefold() == alias]
+                other = [c for c in sides if isinstance(c, exp.Column) and c.table.casefold() != alias]
+                if len(mine) != 1 or len(other) != 1:
+                    continue
+                child, parent = q.meta(scope, mine[0]), q.meta(scope, other[0])
+                if child is None or parent is None or not (parent.get("is_unique") or _is_single_key(parent)):
+                    continue
+                if _is_single_key(child):
+                    continue  # a table keyed by the same value is an extension, not a child
+                fans = repeats and not child.get("is_unique")
+                if not fans and not inner:
+                    continue
+                if fans:
+                    effect = "COUNT and SUM count each row once per match" if aggregates else "each row is listed once per match"
+                    effect += f", and rows without a {table.name} row drop out" if inner else ""
+                else:
+                    effect = f"rows without a {table.name} row drop out of the answer"
+                logger.info("sql pitfalls: unused_join_fan_out: %s joined on %s but never read (fans=%s)", table.name, child["name"], fans)
+                yield Finding(
+                    "fan_out" if fans else "unused_join",
+                    f"{'Fan-out: t' if fans else 'T'}he query joins {table.name} on {q.sql(eq)} but reads none of its "
+                    f"columns. {table.name} holds rows per {parent['table_name']} row, so {effect}. Remove the join, or "
+                    f"test the match with WHERE EXISTS (SELECT 1 FROM {table.name} ...) if the question asks for it.",
+                )
+                break
+
+
 def outer_join_count_star(q: Query) -> Iterator[Finding]:
     """COUNT(*) per row of the kept side: an unmatched row still counts as one."""
     for scope, select in q.selects:
@@ -1065,7 +1154,14 @@ _HAVING = re.compile(r"\b(?:with|without|have|has|having|had|filled|recorded|pro
 
 def count_skips_null(q: Query) -> Iterator[Finding]:
     """COUNT(column) leaves out the rows where the column is NULL."""
-    if not _COUNTS.search(q.question) or _HAVING.search(q.question):
+    counted = _COUNTS.search(q.question)
+    if not counted:
+        return
+    # 'with', 'have' and the like narrow what is counted only in the clause that counts: an aside
+    # after a comma ('..., asked by the team with the board') does not.
+    start = q.question.rfind(",", 0, counted.start()) + 1
+    end = q.question.find(",", counted.end())
+    if _HAVING.search(q.question[start: end if end >= 0 else None]):
         return
     asked = q.question.casefold()
     for scope, select in q.selects:
@@ -2643,7 +2739,15 @@ def _stated_value(question: str, spelling: str, column: str) -> bool:
         before = question[match.start() - 1] if match.start() else ""
         if after and _hangul_syllable(after):
             return True
+        # 'summer 시즌으로': a stored word set inside a Korean sentence, spaced or not.
+        following = question[match.end():].lstrip()[:1]
+        if following and _hangul_syllable(following) and _hangul_syllable(question[: match.start()].rstrip()[-1:] or "가"):
+            return True
         if before in _QUOTED and after in _QUOTED:
+            return True
+        # 'depots in Busan': a capitalized stored spelling mid-sentence is a proper name, not a common word.
+        if spelling[:1].isupper() and match.group() == spelling and match.start() > 0 \
+                and not re.search(r"[.!?]\s*$", question[: match.start()]):
             return True
     return False
 
@@ -3087,6 +3191,26 @@ def _grain_table(select: exp.Select) -> str | None:
     return node.name.casefold() if isinstance(node, exp.Table) and node.name else None
 
 
+def _row_tables(q: Query, scope: Scope, select: exp.Select) -> set[str]:
+    """Tables whose rows the SELECT returns or counts, whatever order FROM and JOIN name them in.
+
+    The tables its output columns read; for COUNT(*) alone, the tables no join reaches by their key
+    (the finest rows of the join).
+    """
+    out = {m["table_name"].casefold() for p in select.expressions for c in p.find_all(exp.Column)
+           if c.find_ancestor(exp.Select) is select and (m := q.meta(scope, c))}
+    if out:
+        return out
+    tables = {t.name.casefold() for t in _own(select, exp.Table)}
+    keyed = set()
+    for eq in _own(select, exp.EQ):
+        for side in (eq.left, eq.right):
+            m = q.meta(scope, _unparen(side)) if isinstance(_unparen(side), exp.Column) else None
+            if m and (m.get("is_unique") or _is_single_key(m)):
+                keyed.add(m["table_name"].casefold())
+    return (tables - keyed) or tables
+
+
 def _held_to_one_value(tree: exp.Expression, name: str) -> bool:
     """True when *name* is pinned with ``=`` or a one-value IN, not a pattern or a range."""
     for node in tree.find_all(exp.EQ):
@@ -3248,7 +3372,7 @@ def never_through_join(q: Query) -> Iterator[Finding]:
     for scope, select in q.selects:
         if not select.args.get("joins"):
             continue
-        grain = _grain_table(select)
+        grain = _row_tables(q, scope, select)
         for node in _own(select, exp.NEQ):
             sides = (_unparen(node.left), _unparen(node.right))
             column = next((s for s in sides if isinstance(s, exp.Column)), None)
@@ -3256,7 +3380,7 @@ def never_through_join(q: Query) -> Iterator[Finding]:
             col = _column_meta(q, column) if column is not None else None
             if col is None or lit is None or str(lit.this).casefold() not in question:
                 continue
-            if grain is not None and col["table_name"].casefold() == grain:
+            if col["table_name"].casefold() in grain:
                 continue  # a status filter on the row itself, not on its children
             yield Finding(
                 "never_through_join",
@@ -3452,21 +3576,31 @@ def negative_state(q: Query) -> Iterator[Finding]:
     phrase, concept = matches[0]
     # Follow the actual FROM chain. Sibling scalar queries and unused CTEs do not select these rows.
     chain = []
+    tables: list[exp.Table] = []
     scope = q.scope_of.get(id(q.tree))
     while scope and isinstance(scope.expression, exp.Select) and len(chain) <= MAX_DEPTH:
         select = scope.expression
         sources = _from_sources(select)
-        if len(sources) != 1:
-            return
         chain.append(select)
-        source = scope.sources.get(sources[0])
+        if len(sources) > 1:
+            # Joined stored tables: the state column is looked for in each of them.
+            tables = [t for name in sources if isinstance(t := scope.sources.get(name), exp.Table)]
+            if len(tables) != len(sources):
+                return
+            break
+        source = scope.sources.get(sources[0]) if sources else None
         if isinstance(source, exp.Table):
+            tables = [source]
             break
         scope = source if isinstance(source, Scope) else None
     else:
         return
-    candidates = [c for c in _table_columns(q, source.name).values()
+    candidates = [c for t in dict.fromkeys(t.name for t in tables) for c in _table_columns(q, t).values()
                   if concept.search(c["name"].replace("_", " ")) or concept.search(c.get("description") or "")]
+    if len(candidates) > 1:
+        # Several joined tables hold the state: the one whose rows the question names decides.
+        named = _named_tables(q)
+        candidates = [c for c in candidates if c["table_name"].casefold() in named]
     if len(candidates) != 1:
         return
     col = candidates[0]
@@ -3489,6 +3623,7 @@ def negative_state(q: Query) -> Iterator[Finding]:
             if any(_name(meta) == _name(col) for node in agg.find_all(exp.Column)
                    if node.find_ancestor(exp.Select) is select and (meta := _column_meta(q, node))):
                 return
+    logger.info("sql pitfalls: negative_state: %r has no filter on %s", phrase.group(), _name(col))
     yield Finding("negative_state", f"The question asks for '{phrase.group()}'. Filter rows with {_name(col)} {predicate}.")
 
 
@@ -3845,6 +3980,10 @@ _KO_THING: dict[str, tuple[str, ...]] = {
     "강좌": ("course",), "과목": ("course",), "송장": ("invoice",), "청구서": ("invoice",), "티켓": ("ticket",),
     "부서": ("department",), "매장": ("store",), "공급업체": ("supplier",), "계정": ("account",), "구독": ("subscription",),
     "방문": ("visit",), "처방": ("prescription",), "수강": ("enrollment",), "배송": ("shipment",), "리뷰": ("review",),
+    "운행": ("trip",), "주행": ("trip",), "차량": ("vehicle",), "운전자": ("driver",), "기사": ("driver",),
+    "차고지": ("depot",), "차고": ("depot",), "주유": ("fuel",), "정비사": ("mechanic",), "정비": ("maintenance",),
+    "작업": ("job",), "수리": ("repair",), "허가": ("permit",), "진단": ("diagnosis",), "수납": ("receipt",),
+    "영수증": ("receipt",), "청구": ("bill",), "약품": ("drug",),
 }
 _KO_DATE: dict[str, tuple[str, ...]] = {
     "준비": ("ready",), "반납": ("return",), "마감": ("due", "deadline"), "기한": ("due", "deadline"), "만기": ("due",),
@@ -3897,7 +4036,9 @@ def _table_for(q: Query, word: str) -> str | None:
     for table in q.tables:
         if word in _forms(table):
             return table
-    return None
+    # 'fuel' or 'maintenance' names fuel_logs or maintenance_jobs when only one table starts with it.
+    starts = [t for t in q.tables if "_" in t.strip("_") and word in _forms(t.strip("_").split("_")[0])]
+    return starts[0] if len(starts) == 1 else None
 
 
 def _ko_table(q: Query, word: str) -> str | None:
@@ -3923,7 +4064,7 @@ _BOUND_BEFORE = re.compile(
     r"\b(?:(?P<inc>at\s+least|at\s+most|no\s+(?:more|less|fewer|later|earlier)\s+than|not\s+(?:more|less|fewer)\s+than|"
     r"up\s+to|on\s+or\s+(?:after|before)|by)|"
     r"(?P<strict>(?:more|greater|higher|larger|longer|later|earlier|less|fewer|lower|smaller|shorter)\s+than|"
-    r"over|above|under|below|exceed(?:s|ed|ing)?|after|before|beyond))\s+(?P<rest>[^,.;?!]{1,60})",
+    r"over|above|under|below|exceed(?:s|ed|ing)?|after|before|beyond))\s+(?=(?P<rest>[^,.;?!]{1,60}))",
     re.IGNORECASE,
 )
 _BOUND_AFTER = re.compile(
@@ -3950,7 +4091,7 @@ def _bounds_asked(question: str) -> list[tuple[str, bool, str | None, set[str]]]
             continue  # 'not after' turns the bound around
         rest = m.group("rest")
         value = _VALUE.match(rest)
-        phrase = m.group(0)[: m.start("rest") - m.start()].strip()
+        phrase = m.group(0).strip()
         if value:
             out.append((phrase, m.group("strict") is not None, value.group(1).replace(",", ""), set()))
         elif m.group("inc") is None or not phrase.casefold().startswith("by"):
@@ -3996,19 +4137,20 @@ def boundary_operator(q: Query) -> Iterator[Finding]:
             if not hit:
                 continue
             if strict == isinstance(node, (exp.GT, exp.LT)):
-                return  # the operator already says what the question says
+                break  # this comparison says what the question says; the next one may not
             kind = _FLIPPED[type(node)]
             a, b = node.left, node.right
             if isinstance(left, exp.Literal) and not isinstance(right, exp.Literal):
                 kind, a, b = _MIRRORED[kind], b, a  # 50 < x reads x > 50
             fixed = kind(this=a.copy(), expression=b.copy())
             kind = "a strict" if strict else "an inclusive"
+            logger.info("sql pitfalls: boundary_operator: %r read as %s bound", phrase, "strict" if strict else "inclusive")
             yield Finding(
                 "boundary_operator",
                 f"The question says '{phrase}', {kind} bound, but {q.sql(node)} uses the {_SYMBOL[type(node)]} operator, "
                 f"so rows equal to the bound are {'kept' if strict else 'dropped'}. Write {q.sql(fixed)}.",
             )
-            return
+            break
 
 
 def _is_date_column(col: dict[str, Any]) -> bool:
@@ -4038,13 +4180,19 @@ def date_column_choice(q: Query) -> Iterator[Finding]:
         drop = _forms(table)
         if _mentions(stems, _name_tokens(chosen["name"], drop=drop)):
             continue
-        better = [
-            c for c in _table_columns(q, table).values()
-            if _is_date_column(c) and (table, c["name"].casefold()) not in referenced
-            and _mentions(stems, _name_tokens(c["name"], drop=drop) | _name_tokens(c.get("description") or "", drop=drop))
-        ]
+        scored: dict[int, list[dict[str, Any]]] = {}
+        for c in _table_columns(q, table).values():
+            if not _is_date_column(c) or (table, c["name"].casefold()) in referenced:
+                continue
+            tokens = _name_tokens(c["name"], drop=drop) | _name_tokens(c.get("description") or "", drop=drop)
+            hits = sum(1 for t in tokens if _mentions(stems, {t}))
+            if hits:
+                scored.setdefault(hits, []).append(c)
+        # 'scheduled arrival' names scheduled_arrival on two words and arrive_at on one: the closer one wins.
+        better = scored[max(scored)] if scored else []
         if len(better) != 1:
             continue
+        logger.info("sql pitfalls: date_column_choice: %s.%s used, question names %s", table, chosen["name"], better[0]["name"])
         yield Finding(
             "date_column_choice",
             f"The question names the date in {better[0]['name']}, but the query filters on {_name(chosen)}, another "
@@ -4055,7 +4203,7 @@ def date_column_choice(q: Query) -> Iterator[Finding]:
 
 _COUNT_KO = re.compile(r"([가-힣]+?)(?:은|는|이|가|을|를|도)?\s*(?:모두\s*|총\s*)?몇\s*(?:명|권|개|건|대|곳|가지|번|회)")
 _WITHOUT_EN = re.compile(r"\b(?:without|with\s+no|ha(?:ve|s|d)\s+no|ha(?:ve|s|d)\s+never\s+had)\s+(?:any\s+|a\s+|an\s+)?([a-z]+)", re.IGNORECASE)
-_WITHOUT_KO = re.compile(r"([가-힣]+?)\s*(?:기록|내역|이력)?(?:이|가)?\s*(?:한\s*(?:건|번|개|권|명|회)도\s*)?(?:없는|없었던)")
+_WITHOUT_KO = re.compile(r"([가-힣]+?)\s*(?:기록|내역|이력)?(?:이|가|은|는|도)?\s*(?:한\s*(?:건|번|개|권|명|회)도\s*)?(?:없는|없었던)")
 
 
 def _counted_table(q: Query) -> str | None:
@@ -4140,37 +4288,79 @@ def join_path(q: Query) -> Iterator[Finding]:
     for r in q.relations:
         if r["source_table"].casefold() != r["target_table"].casefold():
             into.setdefault(r["target_table"].casefold(), []).append((r["source_table"].casefold(), r["source_column"]))
+    joins: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for node in q.find(exp.EQ):
         if node.find_ancestor(exp.Join, exp.Where) is None:
             continue
         sides = [_column_meta(q, s) if isinstance(s := _unparen(x), exp.Column) else None for x in (node.left, node.right)]
-        if None in sides:
+        if None not in sides:
+            joins += [(sides[0], sides[1]), (sides[1], sides[0])]
+    # Foreign keys the query already follows into each table: a table joined through the named path
+    # as well is not reached through the wrong one only.
+    followed = {(k["table_name"].casefold(), f["table_name"].casefold(), f["name"].casefold()) for f, k in joins}
+    for fk, key in joins:
+        dim = key["table_name"].casefold()
+        via = fk["table_name"].casefold()
+        if (via, fk["name"]) not in [(s, c) for s, c in into.get(dim, [])] or via == dim:
             continue
-        for fk, key in (sides, sides[::-1]):
-            dim = key["table_name"].casefold()
-            via = fk["table_name"].casefold()
-            if (via, fk["name"]) not in [(s, c) for s, c in into.get(dim, [])] or via == dim:
-                continue
-            others = [(s, c) for s, c in into.get(dim, []) if s not in (via, dim) and s in named and s not in read]
-            if not others or via in named or _mentions(stems, _name_tokens(fk["name"], drop=_forms(dim))):
-                continue
-            linked = {r["target_table"].casefold() for r in q.relations if r["source_table"].casefold() in read} | {
-                r["source_table"].casefold() for r in q.relations if r["target_table"].casefold() in read}
-            other, column = next(((s, c) for s, c in others if s in linked), (None, None))
-            if other is None:
-                continue
-            yield Finding(
-                "join_path",
-                f"The query reaches {dim} through {via}.{fk['name']}, but the question speaks of the {_forms(other)[0]}'s "
-                f"{_forms(dim)[0]}. Join {other} and use {other}.{column} = {dim}.{key['name']} instead.",
-            )
-            return
+        others = [(s, c) for s, c in into.get(dim, []) if s not in (via, dim) and s in named
+                  and (dim, s, c.casefold()) not in followed]
+        if not others or via in named or _mentions(stems, _name_tokens(fk["name"], drop=_forms(dim))):
+            continue
+        linked = {r["target_table"].casefold() for r in q.relations if r["source_table"].casefold() in read} | {
+            r["source_table"].casefold() for r in q.relations if r["target_table"].casefold() in read}
+        other, column = next(((s, c) for s, c in others if s in linked), (None, None))
+        if other is None:
+            continue
+        logger.info("sql pitfalls: join_path: %s reached through %s.%s, question names %s", dim, via, fk["name"], other)
+        yield Finding(
+            "join_path",
+            f"The query reaches {dim} through {via}.{fk['name']}, but the question speaks of the {_forms(other)[0]}'s "
+            f"{_forms(dim)[0]}. Join {other} and use {other}.{column} = {dim}.{key['name']} instead.",
+        )
+        return
 
 
 _PROPER_NAME = re.compile(r"(?<![A-Za-z])([A-Z][a-z]+(?:[-'][A-Za-z]+)?(?:\s+[A-Z][a-z]+(?:[-'][A-Za-z]+)?)+)")
 _PREFIX_ASKED = re.compile(r"\b(?:start|begin|end)(?:s|ing|ning)?\s+with\b|\bcontain|\binclud|\bprefix|\bsuffix|"
                            r"(?:으로|로)\s*(?:시작|끝)|포함|들어가", re.IGNORECASE)
-_QUESTION_WORDS = frozenset({"how", "what", "which", "who", "list", "show", "find", "return", "give", "count", "for", "the", "in", "of"})
+_QUESTION_WORDS = frozenset({
+    "how", "what", "which", "who", "whom", "whose", "when", "where", "why", "list", "show", "find", "return", "give",
+    "count", "for", "the", "in", "of", "did", "does", "do", "is", "are", "was", "were", "has", "have", "had", "can",
+    "could", "will", "would", "should", "tell", "get", "name", "including", "excluding",
+})
+_POSSESSIVE = re.compile(r"(?:'s|’s|')$")
+
+
+def _prefix_asked(question: str, core: str) -> bool:
+    """The question asks for a prefix, suffix or substring of *core* itself ('names starting with Mia').
+
+    The phrase counts only next to the text the pattern holds: 'including cancelled ones' elsewhere in
+    the question says nothing about how a name is matched.
+    """
+    folded, word = question.casefold(), core.strip().casefold()
+    for m in _PREFIX_ASKED.finditer(question):
+        after = " ".join(re.findall(r"[^\s'\"‘’“”]+", folded[m.end():])[:4])
+        before = folded[max(0, m.start() - len(word) - 6): m.start()]
+        if word and (word in after or word in before):
+            return True
+    return False
+
+
+def _name_span(words: list[str], part: list[str], pattern: str) -> list[str] | None:
+    """The words of the named value the LIKE pattern cuts: from the part on for 'X%', up to it for '%X'."""
+    folded = [w.casefold() for w in words]
+    for i in range(len(words) - len(part) + 1):
+        if folded[i:i + len(part)] != part:
+            continue
+        if not pattern.startswith("%"):
+            span = words[i:]
+        elif not pattern.endswith("%"):
+            span = words[: i + len(part)]
+        else:
+            span = words
+        return span if len(span) > len(part) else None
+    return None
 
 
 def _split_partner(q: Query, col: dict[str, Any]) -> dict[str, Any] | None:
@@ -4191,11 +4381,11 @@ def _split_partner(q: Query, col: dict[str, Any]) -> dict[str, Any] | None:
 
 def name_prefix(q: Query) -> Iterator[Finding]:
     """'Alice Nguyen' matched with LIKE 'Alice%', which also matches every other Alice."""
-    if not q.question or _PREFIX_ASKED.search(q.question):
+    if not q.question:
         return
     names = []
-    for m in _PROPER_NAME.finditer(q.question):
-        words = m.group(1).split()
+    for m in _PROPER_NAME.finditer(q.question.replace("’", "'")):
+        words = [_POSSESSIVE.sub("", w) for w in m.group(1).split()]
         while words and words[0].casefold() in _QUESTION_WORDS:
             words = words[1:]
         if len(words) >= 2:
@@ -4210,11 +4400,13 @@ def name_prefix(q: Query) -> Iterator[Finding]:
         core = text.strip("%")
         if core == text or "%" in core or "_" in core or not core.strip():
             continue
+        if _prefix_asked(q.question, core):
+            continue
         part = core.strip().casefold().split()
-        full = next((n for n in names if len(part) < len(n) and
-                     any([w.casefold() for w in n[i:i + len(part)]] == part for i in range(len(n) - len(part) + 1))), None)
+        full = next((span for n in names if (span := _name_span(n, part, text)) is not None), None)
         if full is None:
             continue
+        logger.info("sql pitfalls: name_prefix: %d-word name matched by %d word(s)", len(full), len(part))
         meta = _column_meta(q, column)
         whole = " ".join(full)
         partner = _split_partner(q, meta) if meta else None
@@ -4245,6 +4437,102 @@ def name_prefix(q: Query) -> Iterator[Finding]:
         return
 
 
+_PERIOD_START = re.compile(r"(\d{4})-(\d{2})-01")
+
+
+def _range_sides(node: exp.Expression) -> tuple[exp.Expression, type, exp.Literal] | None:
+    """``(subject, operator, literal)`` with the subject on the left: '2024-06-01' < d reads d > '2024-06-01'."""
+    left, right = _unparen(node.left), _unparen(node.right)
+    if isinstance(right, exp.Literal) and not isinstance(left, exp.Literal):
+        return left, type(node), right
+    if isinstance(left, exp.Literal) and not isinstance(right, exp.Literal):
+        return right, _MIRRORED[type(node)], left
+    return None
+
+
+def period_edge(q: Query) -> Iterator[Finding]:
+    """A month or year range cut with the wrong operator at a period edge.
+
+    'In June 2024' written as d > '2024-06-01' drops June 1, and d <= '2024-07-01' adds July 1. It
+    speaks only for a range (both ends bound the same column), a literal on the first day of a month,
+    and a question that names the period's year but not that exact day.
+    """
+    if not q.question:
+        return
+    for _scope, select in q.selects:
+        where = select.args.get("where")
+        if where is None:
+            continue
+        ranges: dict[str, list[tuple[exp.Expression, type, exp.Literal]]] = {}
+        for term in _conjuncts(where.this):
+            if isinstance(term, RANGES) and (sides := _range_sides(term)):
+                ranges.setdefault(q.sql(sides[0]), []).append((term, sides[1], sides[2]))
+        for bounds in ranges.values():
+            if not any(op in (exp.GT, exp.GTE) for _t, op, _l in bounds) or not any(op in (exp.LT, exp.LTE) for _t, op, _l in bounds):
+                continue
+            for term, op, lit in bounds:
+                text = str(lit.this)
+                m = _PERIOD_START.fullmatch(text)
+                if not lit.is_string or not m or text in q.question or not re.search(rf"(?<!\d){m.group(1)}(?!\d)", q.question):
+                    continue
+                if op is exp.GT:
+                    effect, fix = f"drops {text}, the first day of the period", ">="
+                elif op is exp.LTE:
+                    effect, fix = f"adds {text}, the first day of the next period", "<"
+                else:
+                    continue
+                logger.info("sql pitfalls: period_edge: %s", q.sql(term))
+                yield Finding(
+                    "period_edge",
+                    f"{q.sql(term)} {effect}: a period runs from its first day (>=) up to the first day of the next "
+                    f"one (<). Use {fix} with {text}.",
+                )
+
+
+def rank_cut(q: Query) -> Iterator[Finding]:
+    """'Top 3' kept with ROW_NUMBER() < 3, which keeps two rows per group."""
+    if not q.question:
+        return
+    stated = {_number(n) for n in re.findall(r"(?<![\d-])(\d+)(?![\d-])", q.question)}
+    for scope, select in q.selects:
+        ranked: dict[str, exp.Expression] = {}
+        for source in scope.sources.values():
+            inner = source.expression if isinstance(source, Scope) else None
+            for p in inner.expressions if isinstance(inner, exp.Select) else ():
+                if isinstance(p, exp.Alias) and isinstance(p.this, exp.Window) and isinstance(p.this.this, RANKS):
+                    ranked[p.alias.casefold()] = p
+        where = select.args.get("where")
+        for term in _conjuncts(where.this) if where is not None and ranked else ():
+            sides = _range_sides(term) if isinstance(term, RANGES) else None
+            if not sides or not isinstance(sides[0], exp.Column) or sides[0].name.casefold() not in ranked:
+                continue
+            subject, op, lit = sides
+            n = _number(lit.this)
+            if op is exp.LT and n in stated and n and n > 1:
+                logger.info("sql pitfalls: rank_cut: %s", q.sql(term))
+                yield Finding(
+                    "rank_cut",
+                    f"The question asks for {int(n)} per group, but {q.sql(term)} keeps rank {int(n) - 1} and above "
+                    f"only, {int(n) - 1} rows. Write {subject.sql(dialect=q.dialect)} <= {int(n)}.",
+                )
+
+
+def self_comparison(q: Query) -> Iterator[Finding]:
+    """A column compared with itself: x > x never holds and x = x holds for every non-NULL row."""
+    for node in q.find(*COMPARISONS):
+        left, right = _unparen(node.left), _unparen(node.right)
+        if isinstance(left, exp.Column) and isinstance(right, exp.Column) and q.sql(left) == q.sql(right) \
+                and left.table and not node.find_ancestor(exp.Join):
+            logger.info("sql pitfalls: self_comparison: %s", q.sql(node))
+            yield Finding(
+                "self_comparison",
+                f"{q.sql(node)} compares a column with itself, so it is the same for every row. Compare with the "
+                f"other column the question names.",
+                certain=True,
+            )
+            return
+
+
 CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     null_comparison,
     contradiction,
@@ -4255,6 +4543,7 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     number_as_text,
     percent_scale,
     nested_fan_out,
+    unused_join_fan_out,
     outer_join_count_star,
     union_dedup,
     distinct_measure,
@@ -4324,4 +4613,7 @@ CHECKS: tuple[Callable[[Query], Iterable[Finding]], ...] = (
     target_table,
     join_path,
     name_prefix,
+    period_edge,
+    rank_cut,
+    self_comparison,
 )
