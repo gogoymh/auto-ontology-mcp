@@ -4,7 +4,10 @@ Every statement that reaches a source database goes through
 :func:`run_readonly`. Three layers keep it read-only:
 
 1. the SQL guard (:mod:`auto_ontology_mcp.sqlcheck`) accepts a single
-   SELECT / WITH / set-operation statement and nothing else;
+   SELECT / WITH / set-operation statement and nothing else, refusing MySQL
+   executable comments (``/*! */``, ``/*M! */``) and a statement keyword the
+   parser folded into an alias without AS (``SELECT 1 DELETE FROM t``, which
+   SQL Server runs as two statements);
 2. the connection itself is opened read-only where the driver allows it
    (SQLite ``mode=ro``, Postgres ``default_transaction_read_only``, DuckDB
    ``read_only``, MySQL ``SET SESSION TRANSACTION READ ONLY``, Oracle

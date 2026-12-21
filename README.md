@@ -391,8 +391,8 @@ flowchart LR
 
 The server writes only to `~/.auto-ontology-mcp/knowledge.sqlite` via parameterized knowledge tools (`run_sql` cannot write anywhere). Connected databases are protected by three read-only layers:
 
-1. **SQL guard**: Single `SELECT`/`WITH`/set query only; blocks DML/DDL, file/network functions, unapproved UDFs (`AUTO_ONTOLOGY_ALLOWED_FUNCTIONS`), uncatalogued row sources, and Oracle `DBMS_*`/`UTL_*`/system-schema/URI/sequence calls.
-2. **Read-only driver sessions**: Opens SQLite (`mode=ro`), PostgreSQL, DuckDB, MySQL, and Oracle (`SET TRANSACTION READ ONLY`) in read-only mode (still use a read-only DB account, especially on Oracle where `PRAGMA AUTONOMOUS_TRANSACTION` can bypass transaction flags).
+1. **SQL guard**: Single `SELECT`/`WITH`/set query only; blocks DML/DDL, file/network functions, unapproved UDFs (`AUTO_ONTOLOGY_ALLOWED_FUNCTIONS`), uncatalogued row sources, MySQL executable comments (`/*! */`), statement keywords chained after a query without `AS` (`SELECT 1 DELETE FROM t`), and Oracle `DBMS_*`/`UTL_*`/system-schema/URI/sequence calls.
+2. **Read-only driver sessions**: Opens SQLite (`mode=ro`), PostgreSQL, DuckDB, MySQL, and Oracle (`SET TRANSACTION READ ONLY`) in read-only mode (still use a read-only DB account, especially on Oracle where `PRAGMA AUTONOMOUS_TRANSACTION` can bypass transaction flags, and on SQL Server, which has no read-only session).
 3. **Unconditional rollback & limits**: Every transaction rolls back; queries time out at 30 s and cap at 500 rows; non-localhost HTTP requires `--token`.
 
 - **Personal data (PII)**: Columns named like `email`, `phone`, `ssn`, or `card_number` (plus `AUTO_ONTOLOGY_PII_COLUMNS` globs and inherited view lineage, including views over filtered-out tables) are never profiled or value-probed. Tagging a column rewrites `ontology.db`, clears its WAL, and masks literals and database errors across query logs, join probes, SQL attributes, and concept bodies. Full specification: **[docs/validation-and-safety.md#personal-data-pii-protection](docs/validation-and-safety.md#personal-data-pii-protection)** and **[docs/operations.md](docs/operations.md)**.

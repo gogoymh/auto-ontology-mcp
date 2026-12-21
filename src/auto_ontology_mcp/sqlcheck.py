@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from itertools import groupby
 from typing import Any, Callable, Iterable, Iterator
@@ -326,11 +327,61 @@ def first_statement(sql: str, dialect: str | None) -> str:
     return sql
 
 
+# MySQL and MariaDB run the body of /*! ... */ and /*M! ... */ while sqlglot drops it as a comment,
+# so a guarded query would reach the server with columns, unions or INTO clauses nobody checked.
+_EXECUTABLE_COMMENT_DIALECTS = frozenset({"mysql", "mariadb", "starrocks", "doris", "singlestore", "tidb"})
+# First keywords of a statement. sqlglot folds such a word after a query into an alias without AS
+# (SELECT 1 DELETE FROM t -> SELECT 1 AS DELETE FROM t); SQL Server runs it as a second statement.
+STATEMENT_KEYWORDS = frozenset(
+    """DELETE INSERT UPDATE MERGE TRUNCATE DROP ALTER CREATE GRANT REVOKE DENY EXEC EXECUTE CALL COMMIT
+    ROLLBACK BEGIN SAVE SHUTDOWN CHECKPOINT RECONFIGURE REVERT KILL USE GO WAITFOR BACKUP RESTORE DBCC
+    DECLARE SET PRINT RAISERROR THROW BULK LOCK UNLOCK VACUUM ANALYZE COPY LOAD ATTACH DETACH PRAGMA
+    REPLACE RENAME""".split()
+)
+
+
+def refuse_executable_comments(sql: str) -> None:
+    """Refuse *sql* holding a MySQL/MariaDB executable comment marker, inside quotes or not: engines
+    disagree on quoting and comment rules, so telling the two apart is itself a way around the guard."""
+    upper = (sql or "").upper()
+    if "/*!" in upper or "/*M!" in upper:
+        logger.info("sql guard refused an executable comment")
+        raise SqlGuardError(
+            "MySQL executable comments (/*! ... */, /*M! ... */) are not allowed: the server runs their body. "
+            "Write the SQL without them."
+        )
+
+
+def _alias_without_as(tree: exp.Expression, sql: str, dialect: str | None) -> str | None:
+    """The first statement keyword the parser took as an alias written without AS, if any."""
+    names: Counter[str] = Counter()
+    for node in tree.walk():
+        if isinstance(node, exp.Alias):
+            ident = node.args.get("alias")
+        elif isinstance(node, exp.TableAlias) and not isinstance(node.parent, exp.CTE):
+            ident = node.this
+        else:
+            continue
+        if isinstance(ident, exp.Identifier) and not ident.quoted and ident.name.upper() in STATEMENT_KEYWORDS:
+            names[ident.name.upper()] += 1
+    if not names:
+        return None
+    with_as: Counter[str] = Counter()
+    previous = None
+    for token in sqlglot.tokenize(sql, read=dialect):
+        if previous is not None and previous.token_type == TokenType.ALIAS and token.token_type != TokenType.IDENTIFIER:
+            with_as[token.text.upper()] += 1
+        previous = token
+    return next((name for name, count in names.items() if count > with_as[name]), None)
+
+
 def guard_readonly(sql: str, dialect: str | None) -> exp.Expression:
     """Parse *sql* and refuse anything but a single read-only query."""
     text = (sql or "").strip().rstrip(";").strip()
     if not text:
         raise SqlGuardError("Empty SQL.")
+    if dialect is None or dialect in _EXECUTABLE_COMMENT_DIALECTS:
+        refuse_executable_comments(text)
     try:
         tree = parse_one(text, dialect)
     except SqlGuardError:
@@ -343,6 +394,12 @@ def guard_readonly(sql: str, dialect: str | None) -> exp.Expression:
     if not isinstance(tree, (exp.Select, exp.SetOperation, exp.Subquery)):
         raise SqlGuardError(
             f"Only SELECT queries are allowed (got {type(tree).__name__.upper()})."
+        )
+    if keyword := _alias_without_as(tree, text, dialect):
+        logger.info("sql guard refused a statement keyword used as an alias without AS (%s)", dialect or "generic")
+        raise SqlGuardError(
+            f"{keyword} follows the query without AS; some servers run it as a second statement. "
+            "Write AS before an alias or quote the name."
         )
     tables: set[str] = set()
     if dialect == "oracle":
