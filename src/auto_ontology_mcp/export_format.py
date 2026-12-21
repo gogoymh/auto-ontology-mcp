@@ -8,6 +8,8 @@ Rules of the definition:
 - Keys every v1 export has written since the first release are required; keys that only some
   exports write (``kind``, ``body``, ``spec``, ``ontology``, ``known_entities``, ``records``, ...)
   are optional, so documents written by older versions still pass.
+- import_ontology reads older, sparse v1 documents as it always did: a missing key is a problem there
+  only when the reader needs it (``READ_REQUIRED``); a wrong type is always one.
 - Unknown keys are allowed at the top level and in every object, so a reader built for this
   schema keeps working when a later v1 export adds a key. Adding keys keeps v1; removing,
   renaming or retyping a key is a breaking change and needs `auto-ontology-mcp/v2`.
@@ -205,6 +207,7 @@ class RetiredEntity(TypedDict):
 @with_config(_OPEN)
 class Record(TypedDict):
     _status: FactStatus
+    _value_history: NotRequired[list[dict[str, Any]]]
 
 
 @with_config(_OPEN)
@@ -267,14 +270,43 @@ def _path(loc: tuple[Any, ...]) -> str:
     return out or "(document)"
 
 
-def problems(doc: Any, limit: int = 5) -> list[str]:
-    """Where *doc* breaks the v1 format, as 'path: what is wrong' lines; empty when it is valid."""
+# Keys import_ontology cannot do without, as paths with list indexes left out. Any other key the
+# schema requires may be missing from a document handed to import_ontology (older, sparse v1 exports).
+READ_REQUIRED = frozenset({
+    "format", "terms.name", "terms.spec.table", "terms.spec.columns", "terms.spec.columns.name",
+    "terms.spec.columns.type", "terms.columns.column", "terms.sql_attributes.name", "terms.sql_attributes.expression",
+    "relationships.source", "relationships.target", "term_relations.source", "term_relations.relation",
+    "term_relations.target", "glossary.name", "glossary.definition", "example_queries.question", "example_queries.sql",
+})
+
+
+def _ref_targets(doc: Any) -> list[tuple[str, str]]:
+    """A `ref` column needs the entity it points to; JSON Schema alone cannot say so for one type value."""
+    out: list[tuple[str, str]] = []
+    terms = doc.get("terms") if isinstance(doc, dict) else None
+    for i, term in enumerate(terms if isinstance(terms, list) else []):
+        spec = term.get("spec") if isinstance(term, dict) else None
+        cols = spec.get("columns") if isinstance(spec, dict) else None
+        for j, col in enumerate(cols if isinstance(cols, list) else []):
+            if isinstance(col, dict) and col.get("type") == "ref" and not (isinstance(col.get("ref"), str) and col["ref"].strip()):
+                out.append((f"terms[{i}].spec.columns[{j}].ref", "a ref column needs the entity it points to, e.g. 'Customer'"))
+    return out
+
+
+def problems(doc: Any, limit: int = 5, *, reading: bool = False) -> list[str]:
+    """Where *doc* breaks the v1 format, as 'path: what is wrong' lines; empty when it is valid.
+
+    With *reading*, only keys in READ_REQUIRED have to be present, as import_ontology needs.
+    """
+    seen: dict[str, str] = {}
     try:
         _ADAPTER.validate_python(doc)
     except ValidationError as exc:
-        seen: dict[str, str] = {}
         for err in exc.errors(include_url=False):
-            path = _path(tuple(p for p in err["loc"] if not _UNION_BRANCH.fullmatch(str(p))))
-            seen.setdefault(path, err["msg"])
-        return [f"{p}: {m}" for p, m in list(seen.items())[:limit]]
-    return []
+            loc = tuple(p for p in err["loc"] if not _UNION_BRANCH.fullmatch(str(p)))
+            if reading and err["type"] == "missing" and ".".join(str(p) for p in loc if not isinstance(p, int)) not in READ_REQUIRED:
+                continue
+            seen.setdefault(_path(loc), err["msg"])
+    for path, msg in _ref_targets(doc):
+        seen.setdefault(path, msg)
+    return [f"{p}: {m}" for p, m in list(seen.items())[:limit]]

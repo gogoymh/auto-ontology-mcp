@@ -143,6 +143,20 @@ def _link_note(svc: "OntologyService", source: dict[str, Any] | None) -> tuple[d
     return source, []
 
 
+_STORE_LOSS_PREFIX = "auto_ontology_mcp:"
+
+
+def _store_loss_warnings(meta: Any) -> list[str]:
+    """Lines where the extractor says what it could not hand to this store (rules, saved queries, ...)."""
+    lines = meta.get("warnings") if isinstance(meta, dict) else None
+    if not isinstance(lines, list):
+        return []
+    picked = [w[:500] for w in lines if isinstance(w, str) and w.startswith(_STORE_LOSS_PREFIX)][:20]
+    if picked:
+        logger.info("trilogy: extractor reported %d store-loss warning(s)", len(picked))
+    return picked
+
+
 def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) -> dict[str, Any]:
     """Ingest an ``ontology-anything -f auto_ontology_mcp`` JSON payload with deduplication and rule audit."""
     k = svc.knowledge
@@ -226,6 +240,7 @@ def ingest_ontology_anything(svc: "OntologyService", payload: dict[str, Any]) ->
         svc.save_glossary(glossary_entries, datasource="knowledge")
 
     held = payload.get("held") or []
+    warnings += _store_loss_warnings(payload.get("meta"))
     rule_audit = k.audit_rules()
     return {
         "stage": "ontology_anything_ingest",

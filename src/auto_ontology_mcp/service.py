@@ -4080,7 +4080,7 @@ class OntologyService:
             raise OntologyError("Expected a document exported by export_ontology (format: auto-ontology-mcp/v1).")
         from .export_format import problems  # noqa: PLC0415 (builds the validator only when a document is imported)
 
-        broken = problems(doc)
+        broken = problems(doc, reading=True)
         if broken:
             logger.info("import_ontology: rejected a malformed document: %s", "; ".join(broken))
             raise OntologyError(
