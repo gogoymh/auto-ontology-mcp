@@ -179,3 +179,12 @@ def test_a_certified_term_keeps_its_key_attribute(settings, tmp_path):
     assert "removed_key_attributes" not in out
     names = [a["display_name"] for a in svc.store.attributes_for_datasource(svc.ds("ext")["id"])]
     assert "Profile ID" in names
+
+
+def test_a_key_naming_its_own_entity_is_not_an_extension():
+    # order_details keyed by line_id holds order lines, not orders: its key names its own entity.
+    assert _parents([_table("orders", "order_id"), _table("order_details", "line_id")]) == {}
+    assert _parents([_table("orders", "order_id"), _table("order_details", "order_id")]) == {"order_details": "orders"}
+    assert _parents([_table("dim_customer", "id"), _table("customers", "id")]) == {"dim_customer": "customers"}
+    tables, columns = _schema([("orders", "order_id", ["order_id"]), ("order_details", "line_id", ["line_id", "order_id"])])
+    assert all(c.extension_of is None for c in _pairs(tables, columns).values())
