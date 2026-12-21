@@ -89,7 +89,7 @@ Text-to-SQL fails quietly: the query runs, a number comes back, and nothing says
 | Guesses between `billing_city_id` and `delivery_city_id` for "the customer's state" | Gets reviewed join paths with the default role and alternatives spelled out |
 | Joins `customers.customer_id = orders.order_id` because integer IDs overlap | `validate_sql` rejects the join and names the relationship in the ontology |
 | Filters `state_name = 'pennsylvania'` or `discount_pct > 20` (stored as `'Pennsylvania'` and `0..0.3`) | Probes real values and column ranges before running, suggesting `'Pennsylvania'` and `0.2` |
-| Inflates totals across a 1:N join, or aggregates order lines and product tags in one `SELECT` | Flags one-to-many fan-out and multi-branch chasm traps, prompting separate subqueries |
+| Inflates totals across a 1:N join, or aggregates order lines and product tags in one `SELECT` | Flags one-to-many fan-out and multi-branch chasm traps; for a direct COUNT/SUM/AVG fan-out it also returns a self-checked `corrected_sql` |
 | Writes `WHERE id NOT IN (SELECT manager_id FROM employees)` and gets 0 rows because of `NULL` | Flags nullable `NOT IN` (25% `NULL`) and gives the `NOT EXISTS` rewrite |
 | Counts all rows for "unfinished repairs" or "excluding returned orders" | Warns in English and Korean when a state filter is missing or reversed |
 | Sums retired knowledge rows after rent was corrected or a fare retracted | Flags unfiltered superseded/retracted rows and offers `run_sql(current=true)` |
@@ -489,7 +489,7 @@ AO_TEST_ORACLE_URL="oracle+oracledb://ao:pw@127.0.0.1:1521/?service_name=FREEPDB
 
 - **Personal Knowledge Base & LLM Wiki**: [docs/knowledge-base.md](docs/knowledge-base.md) — Obsidian originals, model-free `index_vault`, incremental revisions, FTS5 + SQL mirror queries, fact history, and chat agent setups.
 - **SQL Validation, Pitfalls & PII Safety**: [docs/validation-and-safety.md](docs/validation-and-safety.md) — full `validate_sql` rule set, `sql_pitfalls.py` benchmark results, `check_answer` retired-fact detection, read-only guards, and PII lineage/masking rules.
-- **Ontology Trilogy Integration**: [docs/trilogy/README.md](docs/trilogy/README.md) — ingesting Ontology Anything extractions, temporal `read_fact` lookups, `--known-entities` round-trips, and Meta Ontology Lean verified mappings.
+- **Ontology Trilogy Integration**: [docs/trilogy/README.md](docs/trilogy/README.md) — ingesting Ontology Anything extractions, temporal `read_fact` lookups, `--known-entities` round-trips, the `export_ontology` document's JSON Schema, and Meta Ontology Lean verified mappings.
 - **Operations, RBAC & Policies**: [docs/operations.md](docs/operations.md) — `explore`/`verify`/`report` execution policies, tool presets, per-user RBAC, PII result modes, file datasource roots, and source authority audits.
 - **Migration, Backup & Recovery**: [docs/migration-and-recovery.md](docs/migration-and-recovery.md) — migrating plaintext URLs to the OS credential store, SHA-256 checksummed backup/restore, and shared-store `stage_changes` crash recovery.
 - **Evaluation & Human Study Kit**: [docs/evaluation/](docs/evaluation/) ([protocol.md](docs/evaluation/protocol.md), [consent-and-rubric.md](docs/evaluation/consent-and-rubric.md)) — held-out bilingual E2E evaluation (`benchmarks/eval_e2e.py`), study consent procedure, and scoring rubric.

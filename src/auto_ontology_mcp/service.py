@@ -3452,7 +3452,12 @@ class OntologyService:
             result["notes"] = [*result["notes"], *route.notes]
         result["datasource"] = ds["name"]
         result["dialect"] = self.dialect(ds)
-        if result["valid"] and not result["warnings"]:
+        if result["valid"] and result.get("corrected_sql"):
+            result["next_step"] = (
+                "Run corrected_sql with run_sql instead of this query: it aggregates each one-side row once, which "
+                "fixes the Fan-out warning, and it validated clean. Read the other warnings before you answer."
+            )
+        elif result["valid"] and not result["warnings"]:
             result["next_step"] = "Run it with run_sql."
         elif result["valid"]:
             result["next_step"] = "The query runs, but read every warning: fix the SQL or explain why the warning does not apply."
@@ -4073,6 +4078,15 @@ class OntologyService:
             raise OntologyError(f"Could not parse the document as YAML/JSON: {exc}") from exc
         if not isinstance(doc, dict) or doc.get("format") != "auto-ontology-mcp/v1":
             raise OntologyError("Expected a document exported by export_ontology (format: auto-ontology-mcp/v1).")
+        from .export_format import problems  # noqa: PLC0415 (builds the validator only when a document is imported)
+
+        broken = problems(doc)
+        if broken:
+            logger.info("import_ontology: rejected a malformed document: %s", "; ".join(broken))
+            raise OntologyError(
+                "The document does not match the auto-ontology-mcp/v1 format "
+                "(schemas/export_ontology.v1.schema.json); nothing was imported:\n- " + "\n- ".join(broken)
+            )
         if not self.store.tables(ds["id"]):
             raise OntologyError("Scan the datasource before importing (scan_datasource).")
         report: dict[str, list[str]] = {"terms": [], "relationships": [], "sql_attributes": [], "skipped": []}

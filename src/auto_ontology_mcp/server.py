@@ -747,7 +747,7 @@ def build_server(settings: Settings | None = None, service: OntologyService | No
             Field(description="User question; percentages in it are checked against the scale of filtered columns, and years, time windows, top-N, ordering, shares, scales and distinct counts it states are checked against the query."),
         ] = None,
     ) -> dict[str, Any]:
-        """Validate a single SELECT query without returning rows: enforces the read-only guard, checks table/column names, verifies joins and default roles, flags near-miss literals, percent-vs-fraction scale mismatches, one-to-many fan-out under aggregations, and conditions the question states that the query drops (a year, a time window, top-N, ordering, a share), and runs a database dry run. Qualify each table by datasource (demo.states JOIN targets.targets); it runs in SQLite. Always call before run_sql and pass question; use run_sql only after fixing every error. Returns ok, errors, warnings, and the draft/certified status of relied-on Terms."""
+        """Validate a single SELECT query without returning rows: enforces the read-only guard, checks names, verifies joins and default roles, flags near-miss literals, percent-vs-fraction scale mismatches, one-to-many fan-out under aggregations, and conditions the question states that the query drops (a year, top-N, a share), and runs a dry run. Qualify each table by datasource (demo.states JOIN targets.targets) to combine sources; that runs in SQLite. Always call before run_sql and pass question. Returns errors, warnings, relied-on Terms, and for a COUNT/SUM/AVG fan-out it can fix, corrected_sql: run that with run_sql."""
         return svc.validate_sql(sql, datasource, question)
 
     @tool(READ_DB, title="Execute a read-only SQL query")
