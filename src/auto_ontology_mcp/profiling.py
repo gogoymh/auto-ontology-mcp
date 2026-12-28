@@ -253,6 +253,17 @@ def _json_ready(value: Any) -> Any:
     return json_value(value)
 
 
+def sample_key_candidates(
+    stats: dict[str, dict[str, Any]], selected: list[str], sample_size: int
+) -> list[str]:
+    """Columns with one distinct, non-null value per sampled row."""
+    return [
+        name for name in selected
+        if stats.get(name, {}).get("is_unique")
+        and stats[name]["distinct_in_sample"] == sample_size
+    ]
+
+
 def profile_rows(
     columns: list[dict[str, Any]],
     column_names: list[str],
