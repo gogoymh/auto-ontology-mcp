@@ -58,6 +58,7 @@ def repo(tmp_path: Path) -> Path:
     _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
     clone = tmp_path / "clone"
     _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    _git(clone, "config", "preconquer.workBranch", BR)
     _commit(clone, "a")
     _git(clone, "push", "-q", "origin", "main")
     bindir = tmp_path / "bin"
@@ -68,11 +69,14 @@ def repo(tmp_path: Path) -> Path:
     return clone
 
 
-def _run(repo: Path, shell: tuple[str, str] = ("sh", "-c")) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _run(
+    repo: Path, shell: tuple[str, str] = ("sh", "-c"), *, work_branch: str = "",
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     log = repo.parent / "cua.log"
     env = {
         **os.environ,
         **GIT_ENV,
+        "PRECONQUER_WORK_BRANCH": work_branch,
         "PATH": f"{repo.parent / 'bin'}{os.pathsep}{os.environ['PATH']}",
         "CUA_LOG": str(log),
         "BR": BR,
@@ -264,5 +268,32 @@ def test_ship_guard_refuses_ambiguous_integration_branch(repo: Path) -> None:
 
     assert proc.returncode != 0
     assert "multiple local branches" in proc.stderr
+    assert _heads(repo) == before
+    assert not calls
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_configured_branch_without_upstream(repo: Path, override: bool) -> None:
+    current = f"{BR}-ywdvic"
+    _git(repo, "push", "-q", "origin", f"main:{BR}", f"main:{current}")
+    _git(repo, "checkout", "--no-track", "-qb", current, f"origin/{current}")
+    _commit(repo, "feature")
+    _git(repo, "config", "preconquer.workBranch", BR if override else current)
+    _git(repo, "config", f"branch.{current}.remote", "origin")
+    assert _git(repo, "for-each-ref", "--format=%(upstream)", f"refs/heads/{current}") == ""
+    expected = {**_heads(repo), current: _git(repo, "rev-parse", current)}
+
+    proc, calls = _run(repo, work_branch=current if override else "")
+
+    assert proc.returncode == 0, proc.stderr
+    assert calls == []
+    assert _heads(repo) == expected
+
+
+@pytest.mark.parametrize("unsafe", ["main", "HEAD", "-bad", "feature..bad"])
+def test_ship_guard_rejects_unsafe_work_branch(repo: Path, unsafe: str) -> None:
+    before = _heads(repo)
+    proc, calls = _run(repo, work_branch=unsafe)
+    assert proc.returncode != 0
     assert _heads(repo) == before
     assert not calls

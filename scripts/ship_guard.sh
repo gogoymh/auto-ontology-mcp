@@ -2,22 +2,32 @@
 # Step 1 of the Preconquer workflow "preconquer-gogoymh-ywdvic to main" (wf:1), registered verbatim (AOM-244).
 # scripts/check_ship_guard_workflow.py fails when the registered step drifts from this file.
 #
-# Pushes local preconquer-gogoymh so step 3 (scripts/pr_sync.sh) can carry it to main in ONE sync pull
+# Pushes the local work branch so step 3 (scripts/pr_sync.sh) can carry it to main in one sync pull
 # request. It never runs `Preconquer-cua preconquer-to-main`: main refuses direct pushes (GH013), so all
 # that tool can do here is open a second, ship/ pull request, and it first re-transplants commits that
-# were already squash-merged (Preconquer #3372). Each rewrite gave preconquer-gogoymh new SHAs, which
+# were already squash-merged (Preconquer #3372). Each rewrite gave the work branch new SHAs, which
 # restarted the sync PR's CI and woke this workflow again through its ref watch. On 2026-12-17 that
 # opened 24 empty ship PRs (#166-#189, AOM-244) and then, once a real change was waiting on CI, 17 more
 # in 80 minutes (#190, #192-#207, AOM-255).
 # With no file change against origin/main it only clears the pending-sync marker the probe reads.
 TOP=$(git rev-parse --show-toplevel) || exit 1
 cd "$TOP" || exit 1
+# Keep the same work-branch selection in both workflow steps and the PR check.
+BR=${PRECONQUER_WORK_BRANCH:-}
+if [ -z "$BR" ]; then
+  BR=$(git config --get-all preconquer.workBranch) || exit 1
+fi
+# The branch name also serves as the suffix of the pending-sync marker filename.
+case "$BR" in
+  ''|main|HEAD|-*|*/*) echo "invalid Preconquer work branch: $BR" >&2; exit 1 ;;
+esac
+git check-ref-format "refs/heads/$BR" || exit 1
+
 git fetch -q --prune origin || exit 1
 MAIN=$(git rev-parse --verify refs/remotes/origin/main) || exit 1
 
 # Match the configured upstream even when its local branch has been renamed or its remote ref is gone.
 # Keep the same-name fallback for branches created locally or from origin/main.
-BR=preconquer-gogoymh
 WORK_REFS=$(git for-each-ref --format='%(refname) %(upstream:remotename) %(upstream:remoteref)' refs/heads/) || exit 1
 WORK_REF=$(printf '%s\n' "$WORK_REFS" | awk -v branch="refs/heads/$BR" '
   $2 == "origin" && $3 == branch && $1 != "refs/heads/main" { print $1; next }
