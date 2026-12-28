@@ -15,7 +15,7 @@ import sqlite3
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
 import sqlalchemy as sa
@@ -46,6 +46,7 @@ from .profiling import (
     pii_column_names,
     pii_name_rule,
     profile_rows,
+    sample_key_candidates,
 )
 from .sqlcheck import inherited_pii, pii_tables, traced_lineage, transpile, view_sources
 from .store import Store, new_id, now
@@ -185,10 +186,12 @@ class _Probe:
     warnings: list[str]
     ok: bool
     withheld: bool = False  # the PII tags were unreadable, so the stored profiles are to be deleted
+    primary_key: list[str] = field(default_factory=list)
 
 
 # Columns one statement counts when proving which hold no value (_mark_empty_columns).
 EMPTY_COUNT_BATCH = 500
+UNIQUE_COUNT_BATCH = 16
 
 PROFILING = "Profiling "
 PROFILING_FAILED = " failed: "
@@ -632,15 +635,17 @@ class Scanner:
         pii_summary = self.tag_pii({**ds, "dialect": backend}, pii, auto=auto_pii)
 
         profiled = 0
+        inferred_pks = []
         if profile:
             # Only what this scan read: earlier areas of a filtered catalog are not re-profiled.
             scanned = set(table_ids.values())
             targets = [table for table in self.store.tables(ds["id"]) if table["id"] in scanned]
             for table, probe in self._probe_all(ds, targets, workers):
                 warnings.extend(probe.warnings)
-                if probe.ok:
-                    self._commit_probe(table, probe)
-                    profiled += 1
+                pk = self._commit_probe(table, probe, infer_key=infer)
+                if pk:
+                    inferred_pks.append(f"{table['name']}.{pk[0]}")
+                profiled += int(probe.ok)
         # After the profiles, so one rewrite covers both the new tags and unreadable ones.
         self.store.scrub()
 
@@ -648,7 +653,10 @@ class Scanner:
         if infer:
             # A filtered scan probes only candidate joins that touch what it read.
             scanned_ids = set(table_ids.values()) if tables is not None else None
-            inferred_summary = self.infer_relationships(ds, probe=profile, scanned=scanned_ids)
+            inferred_summary = {
+                "inferred_primary_keys": inferred_pks,
+                **self.infer_relationships(ds, probe=profile, scanned=scanned_ids),
+            }
 
         with self.store.tx() as con:
             con.execute(
@@ -1369,8 +1377,19 @@ class Scanner:
             row_count = self._run(ds, f"SELECT COUNT(*) FROM {qualified}")[0][0]
         except Exception:  # noqa: BLE001
             pass
+        primary_key = []
         if selected:
             self._mark_empty_columns(ds, table, stats, qualified, covered=len(result.rows) < self.sample_rows)
+            if not table.get("pk") or table.get("pk_inferred"):
+                sample_size = len(result.rows)
+                candidates = sample_key_candidates(stats, selected, sample_size)
+                covered = not result.truncated and (
+                    row_count == sample_size or (row_count is None and sample_size < self.sample_rows)
+                )
+                verified = set(candidates) if covered else self._verify_unique_keys(ds, qualified, candidates)
+                primary_key = inference.infer_primary_key(
+                    table, [c | stats[c["name"]] for c in columns if c["name"] in verified],
+                )
 
         for name, column_stats in stats.items():
             if not column_stats.get("needs_distinct_probe") or name in pii:
@@ -1422,7 +1441,38 @@ class Scanner:
             if values is None or not _indexable_values(values):
                 continue
             column_stats["index_values"] = values
-        return _Probe(stats, row_count, [], True)
+        return _Probe(stats, row_count, [], True, primary_key=primary_key)
+
+    def _verify_unique_keys(self, ds: dict[str, Any], qualified: str, candidates: list[str]) -> set[str]:
+        """Check both uniqueness and absence of NULLs in the same aggregate snapshot."""
+        verified: set[str] = set()
+
+        def check(batch: list[str]) -> None:
+            quoted = [quote_ident(name) for name in batch]
+            counts = ", ".join(f"COUNT({col}), COUNT(DISTINCT {col})" for col in quoted)
+            try:
+                rows = self._run(ds, f"SELECT COUNT(*), {counts} FROM {qualified}", max_rows=2)
+            except Exception as exc:  # noqa: BLE001
+                # A type that cannot be compared must not suppress the other candidates.
+                if len(batch) > 1:
+                    middle = len(batch) // 2
+                    check(batch[:middle])
+                    check(batch[middle:])
+                else:
+                    logger.info("Could not verify key uniqueness for %s: %s", qualified, type(exc).__name__)
+                return
+            if len(rows) != 1 or len(rows[0]) != 1 + 2 * len(batch):
+                return
+            total, *counts_by_column = rows[0]
+            if type(total) is not int or total <= 0:
+                return
+            for name, non_null, distinct in zip(batch, counts_by_column[::2], counts_by_column[1::2]):
+                if type(non_null) is int and type(distinct) is int and total == non_null == distinct:
+                    verified.add(name)
+
+        for start in range(0, len(candidates), UNIQUE_COUNT_BATCH):
+            check(candidates[start : start + UNIQUE_COUNT_BATCH])
+        return verified
 
     def _mark_empty_columns(
         self, ds: dict[str, Any], table: dict[str, Any], stats: dict[str, dict[str, Any]], qualified: str, *, covered: bool
@@ -1459,8 +1509,11 @@ class Scanner:
         if empty:
             logger.info("Columns of %s with no value: %s", table["name"], ", ".join(sorted(empty)))
 
-    def _commit_probe(self, table: dict[str, Any], probe: _Probe) -> None:
-        """Write one table's profile. Serial, in table order, in one transaction."""
+    def _commit_probe(self, table: dict[str, Any], probe: _Probe, *, infer_key: bool = False) -> list[str]:
+        """Write one table's profile and inferred key in one transaction."""
+        update_key = infer_key and (not table.get("pk") or table.get("pk_inferred"))
+        if not probe.ok and not (update_key and table.get("pk_inferred")):
+            return []
         by_name = {c["name"]: c for c in self.store.columns(table["id"])}
         with self.store.tx() as con:
             if probe.withheld and any(_holds_values(c) for c in by_name.values()):
@@ -1492,13 +1545,24 @@ class Scanner:
                     },
                     con,
                 )
-            self.store.update("catalog_table", table["id"], {"row_count": probe.row_count, "profiled_at": now()}, con)
+            if probe.ok:
+                self.store.update("catalog_table", table["id"], {"row_count": probe.row_count, "profiled_at": now()}, con)
+            if update_key and (probe.primary_key or table.get("pk_inferred")):
+                pk = [name for name in probe.primary_key if name in by_name and not by_name[name].get("pii")]
+                updated = con.execute(
+                    "UPDATE catalog_table SET pk = ?, pk_inferred = ? "
+                    "WHERE id = ? AND (pk_inferred = 1 OR pk IS NULL OR pk = '[]')",
+                    (json.dumps(pk), int(bool(pk)), table["id"]),
+                )
+                if updated.rowcount:
+                    return pk
+        return []
 
     # --------------------------------------------------------------- inference
     def infer_relationships(
         self, ds: dict[str, Any], *, probe: bool = True, scanned: set[str] | None = None
     ) -> dict[str, Any]:
-        """Infer keys and joins. With *scanned* (table ids a filtered scan read), candidate pairs with
+        """Infer joins using the current catalog keys. With *scanned*, candidate pairs with
         neither side among them keep their stored relationship and are not probed again, so a small
         filtered scan stays fast on a large catalog."""
         tables = self.store.tables(ds["id"])
@@ -1508,19 +1572,7 @@ class Scanner:
         for t in tables:
             t["pii"] = t["id"] in holds_pii
 
-        # 1. Primary keys the schema does not declare.
-        inferred_pks = []
-        with self.store.tx() as con:
-            for t in tables:
-                if t.get("pk") and not t.get("pk_inferred"):
-                    continue
-                pk = inference.infer_primary_key(t, columns_by_table[t["id"]])
-                if pk:
-                    t["pk"] = pk
-                    self.store.update("catalog_table", t["id"], {"pk": pk, "pk_inferred": 1}, con)
-                    inferred_pks.append(f"{t['name']}.{pk[0]}")
-
-        # 2. FK candidates by name, confirmed by value containment.
+        # FK candidates by name, confirmed by value containment.
         existing = {
             (r["source_column_id"], r["target_column_id"]): r
             for r in self.store.relationships(ds["id"], ("accepted", "proposed", "rejected"))
@@ -1616,7 +1668,6 @@ class Scanner:
         self._refresh_cardinality_and_defaults(ds)
         junctions = self._refresh_junctions(ds, tables, columns_by_table)
         return {
-            "inferred_primary_keys": inferred_pks,
             "relationships_auto_accepted": counts["accepted"],
             "relationships_proposed": counts["proposed"],
             "junction_tables": junctions,

@@ -233,3 +233,36 @@ def test_fetch_failure_fails_the_step(repo: Path) -> None:
     proc, calls = _run(repo)
     assert proc.returncode != 0
     assert calls == []
+
+
+def test_renamed_local_pushes_to_tracked_remote(repo: Path) -> None:
+    renamed = f"{BR}-ywdvic"
+    _git(repo, "checkout", "-qb", BR)
+    _git(repo, "push", "-qu", "origin", BR)
+    _git(repo, "branch", "-m", renamed)
+    _commit(repo, "feature")
+    expected = {**_heads(repo), BR: _git(repo, "rev-parse", renamed)}
+    _git(repo, "checkout", "-qb", "unrelated", "main")
+    _commit(repo, "unrelated")
+
+    proc, calls = _run(repo)
+
+    assert proc.returncode == 0, proc.stderr
+    assert calls == []
+    assert _heads(repo) == expected
+
+
+
+def test_ship_guard_refuses_ambiguous_integration_branch(repo: Path) -> None:
+    _git(repo, "push", "-q", "origin", f"main:{BR}")
+    _git(repo, "checkout", "-qb", f"{BR}-renamed", f"origin/{BR}")
+    _commit(repo, "feature")
+    _git(repo, "branch", "--track", "another-integration", f"origin/{BR}")
+    before = _heads(repo)
+
+    proc, calls = _run(repo)
+
+    assert proc.returncode != 0
+    assert "multiple local branches" in proc.stderr
+    assert _heads(repo) == before
+    assert not calls
