@@ -6,8 +6,8 @@
 - The workflow keeps its three steps; step 3 is a shell step that reads scripts/pr_sync.sh from the
   work branch selected through PRECONQUER_WORK_BRANCH or preconquer.workBranch, falling back to
   origin/main. The loaded script receives the same branch through PRECONQUER_WORK_BRANCH.
-- Run against a throwaway repository where neither ref has the script yet, the step exits 0 and says
-  so, rather than failing the whole run.
+- Exercise the registered command in sh and zsh. If neither ref has the script, the step exits 0
+  with a skip message. Invalid branch names must fail before loading a script.
 
 PQ_WORKFLOWS points at another workflows folder (default: the user's auto-ontology-mcp project).
 """
@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NoReturn
 
 NAME = "preconquer-gogoymh-ywdvic to main"
 HOME = Path(os.environ.get("PRECONQUER_HOME") or Path.home() / ".preconquer")
@@ -28,7 +29,7 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAM
            "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
-def fail(msg: str) -> None:
+def fail(msg: str) -> NoReturn:
     print(f"FAIL: {msg}")
     sys.exit(1)
 
@@ -69,6 +70,10 @@ def main() -> None:
         git("init", "-q", "-b", "main")
         git("config", "preconquer.workBranch", configured)
         git("commit", "-q", "--allow-empty", "-m", "initial")
+        git("branch", "no-script")
+        git("switch", "-qc", "merge-parent")
+        git("commit", "-q", "--allow-empty", "-m", "second parent")
+        git("switch", "-q", "main")
         script = repo / "scripts" / "pr_sync.sh"
         script.parent.mkdir()
         for ref, source in (
@@ -81,30 +86,46 @@ def main() -> None:
             script.write_text(f'echo "from {source} for $PRECONQUER_WORK_BRANCH"\n')
             git("add", str(script))
             git("commit", "-qm", source)
+            if ref == f"refs/heads/{configured}":
+                # An unbraced $BR:path in zsh can turn git show into a commit-header loader.
+                git("merge", "-q", "--no-ff", "-m", "merge work", "merge-parent")
             git("update-ref", ref, "HEAD")
-        script.write_text("exit 99\n")
+        script.write_text('echo "from working tree"\n')
 
-        def run(branch: str = "") -> subprocess.CompletedProcess:
-            return subprocess.run(
-                ["sh", "-c", cmd], cwd=repo, env={**env, "PRECONQUER_WORK_BRANCH": branch},
-                capture_output=True, text=True, timeout=30,
-            )
+        def expect(case: str, expected: str, branch: str = "", *, reject: bool = False) -> None:
+            for shell, flags in (("sh", "-c"), ("zsh", "-fc")):
+                context = f"step 3 in {shell} ({case})"
+                try:
+                    proc = subprocess.run(
+                        [shell, flags, cmd], cwd=repo,
+                        env={**env, "PRECONQUER_WORK_BRANCH": branch},
+                        capture_output=True, text=True, timeout=30,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    fail(f"{context}: {exc}")
+                status_ok = proc.returncode > 0 if reject else proc.returncode == 0
+                if not status_ok or proc.stdout.strip() != expected:
+                    outcome = "reject the branch without running a script" if reject else f"report {expected!r}"
+                    fail(
+                        f"{context} should {outcome}; got exit {proc.returncode}\n"
+                        f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+                    )
 
-        def expect(expected: str, branch: str = "") -> None:
-            proc = run(branch)
-            if proc.returncode != 0 or proc.stdout.strip() != expected:
-                fail(f"step 3 should report {expected!r}; got {proc.returncode}: {proc.stdout}{proc.stderr}")
-
-        expect(f"from configured branch for {configured}")
-        expect(f"from environment override for {override}", override)
+        expect("configured branch", f"from configured branch for {configured}")
+        expect("environment override", f"from environment override for {override}", override)
+        git("update-ref", f"refs/heads/{configured}", "no-script")
+        expect("script absent on work branch", f"from origin/main for {configured}")
         git("update-ref", "-d", f"refs/heads/{configured}")
-        expect(f"from origin/main for {configured}")
-        for invalid in ("main", "-bad", "feature..bad"):
-            if run(invalid).returncode == 0:
-                fail(f"step 3 accepted unsafe work branch {invalid!r}")
-        git("update-ref", "-d", main)
-        expect(f"[pr-sync] scripts/pr_sync.sh is on neither {configured} nor origin/main yet; skipped")
-    print("OK: step 3 loads and passes the configured work branch or environment override")
+        expect("work branch absent", f"from origin/main for {configured}")
+        for invalid in ("main", "HEAD", "-bad", "feature/bad", "feature..bad"):
+            expect(f"invalid branch {invalid!r}", "", invalid, reject=True)
+        git("update-ref", f"refs/heads/{configured}", "no-script")
+        git("update-ref", main, "no-script")
+        expect(
+            "script absent on both refs",
+            f"[pr-sync] scripts/pr_sync.sh is on neither {configured} nor origin/main yet; skipped",
+        )
+    print("OK: step 3 checks passed in sh and zsh")
 
 
 if __name__ == "__main__":
