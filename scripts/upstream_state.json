@@ -1,7 +1,7 @@
 {
   "remote": "https://github.com/NVIDIA/auto-ontology",
-  "reviewed": "80e2cd11f41a80a432128bc8e7261361d4d3fb33",
-  "reviewed_at": "2026-12-21",
+  "reviewed": "0cfa5e7dd7cb6e652f23b10e89490a059f9a517c",
+  "reviewed_at": "2026-12-28",
   "ported": {
     "auto_ontology/semantic/term_extractor.py": {
       "local": [
@@ -52,7 +52,7 @@
       "local": [
         "profiling.py"
       ],
-      "synced": "d9e174d5cb91bcc5f1d9a8c1c7136c44a7feafe5"
+      "synced": "43f3e716de620449bc5e073b1aa99298d90c63b4"
     },
     "auto_ontology/semantic/date_format.py": {
       "local": [
