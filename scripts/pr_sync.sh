@@ -2,13 +2,13 @@
 # Step 3 of the Preconquer workflow "preconquer-gogoymh-ywdvic to main" (wf:1), kept here so it is tested.
 # The workflow runs this file as read from the local integration branch (or origin/main).
 #
-#   1) open, and merge once clean, a pull request from origin/preconquer-gogoymh to main, only when
+#   1) open, and merge once clean, a pull request from the origin work branch to main, only when
 #      that branch exists on origin and carries commits with a file change that main lacks
 #   2) fast-forward local main to origin/main
 #   3) realign the integration branch to origin/main when the two have no file diff
 #   4) delete merged local branches that no worktree has checked out
 #
-# GitHub deletes origin/preconquer-gogoymh when a sync pull request merges (delete_branch_on_merge),
+# GitHub can delete the origin work branch when a sync pull request merges (delete_branch_on_merge),
 # and step 1 of the workflow may push main past it. Run #165 (AOM-240) diffed the missing ref,
 # read the error as "there is a diff" and asked GitHub for an empty pull request. A missing branch
 # or one with no commits ahead of main is now "nothing to sync".
@@ -20,13 +20,21 @@
 set -euo pipefail
 TOP=$(git rev-parse --show-toplevel)
 cd "$TOP"
+# Keep the same work-branch selection in both workflow steps and the PR check.
+BR=${PRECONQUER_WORK_BRANCH:-}
+if [ -z "$BR" ]; then
+  BR=$(git config --get-all preconquer.workBranch) || exit 1
+fi
+# The branch name also serves as the suffix of the pending-sync marker filename.
+case "$BR" in
+  ''|main|HEAD|-*|*/*) echo "invalid Preconquer work branch: $BR" >&2; exit 1 ;;
+esac
+git check-ref-format "refs/heads/$BR" || exit 1
+
 git fetch -q --prune origin
 
 # Match the configured upstream even when its local branch has been renamed or its remote ref is gone.
 # Keep the same-name fallback for branches created locally or from origin/main.
-BR="${PR_SYNC_BRANCH:-preconquer-gogoymh}"
-git check-ref-format "refs/heads/$BR"
-[ "$BR" != main ]
 WORK_REFS=$(git for-each-ref --format='%(refname) %(upstream:remotename) %(upstream:remoteref)' refs/heads/) || exit 1
 WORK_REF=$(printf '%s\n' "$WORK_REFS" | awk -v branch="refs/heads/$BR" '
   $2 == "origin" && $3 == branch && $1 != "refs/heads/main" { print $1; next }
@@ -185,6 +193,8 @@ git for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads/ | whi
   if [ -z "$br" ] || [ "$br" = main ] || [ "$br" = "$LOCAL_BRANCH" ]; then
     continue
   fi
+  # Former integration branches can still coexist with the configured branch.
+  case "$br" in preconquer|preconquer-*) continue ;; esac
   if printf '%s\n' "$WORKTREE_BRANCHES" | grep -Fxq -- "$br"; then
     continue
   fi

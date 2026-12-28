@@ -32,15 +32,18 @@ echo "$*" >> "$GH_LOG"
 case "$1 $2" in
   "pr list") [ -z "$GH_OPEN_PR" ] || echo "$GH_OPEN_PR" ;;
   "pr create")
-    if ! git rev-parse -q --verify "refs/remotes/origin/$PR_SYNC_BRANCH" >/dev/null \\
-       || [ "$(git rev-list --count origin/main..origin/$PR_SYNC_BRANCH)" -eq 0 ]; then
-      echo "pull request create failed: GraphQL: No commits between main and $PR_SYNC_BRANCH" >&2
+    shift 2
+    while [ "$#" -gt 0 ] && [ "$1" != --head ]; do shift; done
+    head=${2:?missing PR head}
+    if ! git rev-parse -q --verify "refs/remotes/origin/$head" >/dev/null \
+       || [ "$(git rev-list --count "origin/main..origin/$head")" -eq 0 ]; then
+      echo "pull request create failed: GraphQL: No commits between main and $head" >&2
       exit 1
     fi
     echo "https://example.invalid/pull/1" ;;
   "pr view") echo "${GH_STATE:-BLOCKED}" ;;
   "pr checks") echo "$GH_CHECKS" ;;
-  "pr merge") git push -q origin "origin/$PR_SYNC_BRANCH:main" && git push -q origin ":$PR_SYNC_BRANCH" ;;
+  "pr merge") git push -q origin "origin/$TEST_MERGE_BRANCH:main" && git push -q origin ":$TEST_MERGE_BRANCH" ;;
 esac
 """
 
@@ -66,6 +69,7 @@ def repo(tmp_path: Path) -> Path:
     _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
     clone = tmp_path / "clone"
     _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    _git(clone, "config", "preconquer.workBranch", BR)
     _commit(clone, "a")
     _git(clone, "push", "-q", "origin", "main")
     bindir = tmp_path / "bin"
@@ -81,9 +85,10 @@ def _run(repo: Path, *, cwd: Path | None = None, **gh: str) -> tuple[subprocess.
     env = {
         **os.environ,
         **GIT_ENV,
+        "PRECONQUER_WORK_BRANCH": "",
         "PATH": f"{repo.parent / 'bin'}{os.pathsep}{os.environ['PATH']}",
         "GH_LOG": str(log),
-        "PR_SYNC_BRANCH": BR,
+        "TEST_MERGE_BRANCH": BR,
         **gh,
     }
     proc = subprocess.run(
@@ -260,7 +265,7 @@ def test_squash_realign_rejects_new_remote_tip(squashed: tuple[Path, str]) -> No
     # Simulate a concurrent push and fetch between the sync's fetch and the actual push.
     wrapper.write_text("""#!/bin/sh
 if [ "$1" = push ]; then
-    "$REAL_GIT" push -q origin "$NEW_TIP:refs/heads/$PR_SYNC_BRANCH" || exit 1
+    "$REAL_GIT" push -q origin "$NEW_TIP:refs/heads/$TEST_MERGE_BRANCH" || exit 1
     "$REAL_GIT" fetch -q origin || exit 1
 fi
 exec "$REAL_GIT" "$@"
@@ -287,3 +292,48 @@ def test_sync_refuses_ambiguous_integration_branch(squashed: tuple[Path, str]) -
     assert "multiple local branches" in proc.stderr
     assert _git(repo, "rev-parse", renamed, "another-integration", f"origin/{BR}") == before
     assert not calls
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_configured_branch_without_upstream(repo: Path, override: bool) -> None:
+    current = f"{BR}-ywdvic"
+    _git(repo, "checkout", "--no-track", "-qb", current)
+    _commit(repo, "feature")
+    _git(repo, "push", "-q", "origin", f"main:{BR}", current)
+    _git(repo, "config", "preconquer.workBranch", BR if override else current)
+    assert _git(repo, "for-each-ref", "--format=%(upstream)", f"refs/heads/{current}") == ""
+
+    proc, calls = _run(repo, PRECONQUER_WORK_BRANCH=current if override else "")
+
+    assert proc.returncode == 0, proc.stderr
+    creates = [c for c in calls if c.startswith("pr create")]
+    assert len(creates) == 1
+    assert creates[0].startswith(f"pr create --base main --head {current} ")
+
+
+@pytest.mark.parametrize("checked_out", [False, True])
+def test_configured_branch_realigns_after_squash(repo: Path, checked_out: bool) -> None:
+    current = f"{BR}-ywdvic"
+    _git(repo, "config", "preconquer.workBranch", current)
+    _git(repo, "branch", "--no-track", BR, "main")
+    old = _git(repo, "rev-parse", BR)
+    _git(repo, "checkout", "--no-track", "-qb", current)
+    _commit(repo, "feature")
+    _commit(repo, "extra")
+    _git(repo, "push", "-q", "origin", BR, current)
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "--squash", current)
+    _git(repo, "commit", "-qm", "squashed feature")
+    _git(repo, "push", "-q", "origin", "main")
+    assert _git(repo, "rev-list", "--count", f"origin/main..{current}") == "2"
+    if checked_out:
+        _git(repo, "worktree", "add", "-q", str(repo.parent / "integration branch"), current)
+
+    for _ in range(2):
+        proc, calls = _run(repo)
+
+        assert proc.returncode == 0, proc.stderr
+        main = _git(repo, "rev-parse", "origin/main")
+        assert _git(repo, "rev-parse", current, f"origin/{current}").splitlines() == [main, main]
+        assert _git(repo, "rev-parse", BR, f"origin/{BR}").splitlines() == [old, old]
+        assert not any(c.startswith("pr create") for c in calls)
