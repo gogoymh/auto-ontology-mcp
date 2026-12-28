@@ -1,5 +1,5 @@
 #!/bin/sh
-# Step 1 of the Preconquer workflow "preconquer-gogoymh to main" (wf:1), registered verbatim (AOM-244).
+# Step 1 of the Preconquer workflow "preconquer-gogoymh-ywdvic to main" (wf:1), registered verbatim (AOM-244).
 # scripts/check_ship_guard_workflow.py fails when the registered step drifts from this file.
 #
 # Pushes local preconquer-gogoymh so step 3 (scripts/pr_sync.sh) can carry it to main in ONE sync pull
@@ -10,11 +10,32 @@
 # opened 24 empty ship PRs (#166-#189, AOM-244) and then, once a real change was waiting on CI, 17 more
 # in 80 minutes (#190, #192-#207, AOM-255).
 # With no file change against origin/main it only clears the pending-sync marker the probe reads.
-BR=preconquer-gogoymh
+TOP=$(git rev-parse --show-toplevel) || exit 1
+cd "$TOP" || exit 1
 git fetch -q --prune origin || exit 1
-MAIN=refs/remotes/origin/main
-LOCAL=$(git rev-parse -q --verify "refs/heads/$BR")
-REMOTE=$(git rev-parse -q --verify "refs/remotes/origin/$BR")
+MAIN=$(git rev-parse --verify refs/remotes/origin/main) || exit 1
+
+# Match the configured upstream even when its local branch has been renamed or its remote ref is gone.
+# Keep the same-name fallback for branches created locally or from origin/main.
+BR=preconquer-gogoymh
+WORK_REFS=$(git for-each-ref --format='%(refname) %(upstream:remotename) %(upstream:remoteref)' refs/heads/) || exit 1
+WORK_REF=$(printf '%s\n' "$WORK_REFS" | awk -v branch="refs/heads/$BR" '
+  $2 == "origin" && $3 == branch && $1 != "refs/heads/main" { print $1; next }
+  $1 == branch && (NF == 1 || ($2 == "origin" && $3 == "refs/heads/main")) { print $1; next }
+  $1 == branch { conflict = 1 }
+  END { if (conflict) exit 1 }
+') || {
+  echo "[ship-guard] $BR tracks an unexpected upstream" >&2
+  exit 1
+}
+case "$WORK_REF" in
+  *'
+'*) echo "[ship-guard] multiple local branches match origin/$BR" >&2; exit 1 ;;
+esac
+LOCAL_BRANCH=${WORK_REF#refs/heads/}
+LOCAL=""
+if [ -n "$WORK_REF" ]; then LOCAL=$(git rev-parse --verify "$WORK_REF") || exit 1; fi
+REMOTE=$(git rev-parse -q --verify "refs/remotes/origin/$BR" || true)
 same() { [ -z "$1" ] || git diff --quiet "$MAIN" "$1" --; }
 holds() { git merge-base --is-ancestor "$2" "$1"; }
 if same "$LOCAL" && same "$REMOTE"; then
@@ -27,10 +48,10 @@ if [ -z "$LOCAL" ] || [ "$LOCAL" = "$REMOTE" ] || holds "$MAIN" "$LOCAL"; then
   echo "[ship-guard] no local commit of $BR to push; step 3 syncs origin/$BR through one pull request"
 elif [ -z "$REMOTE" ] || holds "$LOCAL" "$REMOTE"; then
   git push -q origin "${LOCAL}:refs/heads/$BR" || exit 1
-  echo "[ship-guard] pushed $BR at $(git rev-parse --short "$LOCAL"); step 3 syncs it through one pull request"
+  echo "[ship-guard] pushed $LOCAL_BRANCH to origin/$BR at $(git rev-parse --short "$LOCAL"); step 3 syncs it through one pull request"
 elif holds "$REMOTE" "$LOCAL"; then
-  echo "[ship-guard] local $BR is behind origin/$BR; step 3 syncs origin/$BR through one pull request"
+  echo "[ship-guard] local $LOCAL_BRANCH is behind origin/$BR; step 3 syncs origin/$BR through one pull request"
 else
-  echo "[ship-guard] local $BR and origin/$BR diverged; pushed nothing, merge origin/$BR into $BR first" >&2
+  echo "[ship-guard] local $LOCAL_BRANCH and origin/$BR diverged; merge origin/$BR into $LOCAL_BRANCH first" >&2
   exit 1
 fi

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Step 3 of the Preconquer workflow "preconquer-gogoymh to main" (wf:1), kept here so it is tested.
-# The workflow runs this file as read from the local preconquer-gogoymh branch (or origin/main).
+# Step 3 of the Preconquer workflow "preconquer-gogoymh-ywdvic to main" (wf:1), kept here so it is tested.
+# The workflow runs this file as read from the local integration branch (or origin/main).
 #
 #   1) open, and merge once clean, a pull request from origin/preconquer-gogoymh to main, only when
 #      that branch exists on origin and carries commits with a file change that main lacks
 #   2) fast-forward local main to origin/main
-#   3) realign preconquer-gogoymh to origin/main when the two have no file diff
+#   3) realign the integration branch to origin/main when the two have no file diff
 #   4) delete merged local branches that no worktree has checked out
 #
 # GitHub deletes origin/preconquer-gogoymh when a sync pull request merges (delete_branch_on_merge),
@@ -17,11 +17,32 @@
 # the pending-sync marker that the watching bot's probe (`preconquer-to-main --pending`) reads, so the
 # next run comes within 10 minutes and merges it. Failed checks or a conflict clear the marker: another
 # run cannot fix those, and a push to the branch starts one anyway.
-# PR_SYNC_BRANCH overrides the branch name (tests).
 set -euo pipefail
-BR="${PR_SYNC_BRANCH:-preconquer-gogoymh}"
-MARKER="$(git rev-parse --git-common-dir)/preconquer-pending-sync-$BR"
+TOP=$(git rev-parse --show-toplevel)
+cd "$TOP"
 git fetch -q --prune origin
+
+# Match the configured upstream even when its local branch has been renamed or its remote ref is gone.
+# Keep the same-name fallback for branches created locally or from origin/main.
+BR="${PR_SYNC_BRANCH:-preconquer-gogoymh}"
+git check-ref-format "refs/heads/$BR"
+[ "$BR" != main ]
+WORK_REFS=$(git for-each-ref --format='%(refname) %(upstream:remotename) %(upstream:remoteref)' refs/heads/) || exit 1
+WORK_REF=$(printf '%s\n' "$WORK_REFS" | awk -v branch="refs/heads/$BR" '
+  $2 == "origin" && $3 == branch && $1 != "refs/heads/main" { print $1; next }
+  $1 == branch && (NF == 1 || ($2 == "origin" && $3 == "refs/heads/main")) { print $1; next }
+  $1 == branch { conflict = 1 }
+  END { if (conflict) exit 1 }
+') || {
+  echo "[pr-sync] $BR tracks an unexpected upstream" >&2
+  exit 1
+}
+case "$WORK_REF" in
+  *'
+'*) echo "[pr-sync] multiple local branches match origin/$BR" >&2; exit 1 ;;
+esac
+LOCAL_BRANCH=${WORK_REF#refs/heads/}
+MARKER="$(git rev-parse --git-common-dir)/preconquer-pending-sync-$BR"
 
 # Mark PR $1 as waiting. The time makes each run's marker new to the probe.
 mark_pending() {
@@ -43,7 +64,8 @@ if [ -z "$ORIGIN_WORK_SHA" ]; then
 elif [ "$(git rev-list --count "$ORIGIN_MAIN_SHA..$ORIGIN_WORK_SHA")" -eq 0 ]; then
   rm -f "$MARKER"
   echo "[pr-sync] origin/$BR has no commits ahead of origin/main; nothing to sync"
-elif git diff --quiet "$ORIGIN_MAIN_SHA...$ORIGIN_WORK_SHA"; then
+elif git diff --quiet "$ORIGIN_MAIN_SHA" "$ORIGIN_WORK_SHA" -- ||
+     git diff --quiet "$ORIGIN_MAIN_SHA...$ORIGIN_WORK_SHA" --; then
   rm -f "$MARKER"
   echo "[pr-sync] origin/$BR changes no file against origin/main; nothing to sync"
 else
@@ -109,38 +131,61 @@ fi
 # 3) Bring $BR (local, and origin's when it still exists) up to origin/main: a fast-forward when main
 #    already holds it, a reset when only stale pre-squash commits with zero file diff are left (they
 #    otherwise make the next sync pull request conflict)
-WORK_SHA=$(git rev-parse -q --verify "refs/heads/$BR" || true)
+WORK_SHA=""
+if [ -n "$WORK_REF" ]; then WORK_SHA=$(git rev-parse --verify "$WORK_REF"); fi
 HOW=""
 if [ -n "$WORK_SHA" ] && [ "$WORK_SHA" != "$ORIGIN_MAIN_SHA" ]; then
   if git merge-base --is-ancestor "$WORK_SHA" "$ORIGIN_MAIN_SHA"; then
     HOW=fast-forwarded
-  elif [ "$WORK_SHA" = "$ORIGIN_WORK_SHA" ] && git diff --quiet "$ORIGIN_MAIN_SHA" "$WORK_SHA"; then
+  elif { [ -z "$ORIGIN_WORK_SHA" ] || [ "$ORIGIN_WORK_SHA" = "$WORK_SHA" ] ||
+         [ "$ORIGIN_WORK_SHA" = "$ORIGIN_MAIN_SHA" ]; } &&
+       git diff --quiet "$ORIGIN_MAIN_SHA" "$WORK_SHA" --; then
     HOW=realigned
   fi
 fi
-WORK_WT=$(git worktree list --porcelain | awk -v b="branch refs/heads/$BR" '/^worktree /{wt=substr($0,10)} $0==b{print wt; exit}')
-if [ -n "$HOW" ] && [ -n "$WORK_WT" ]; then
-  if [ -n "$(git -C "$WORK_WT" status --porcelain)" ]; then
-    echo "[local-sync] skipped $BR realignment: worktree is dirty"
+if [ -n "$HOW" ]; then
+  WORK_WT=$(git worktree list --porcelain | awk -v b="branch $WORK_REF" '/^worktree /{wt=substr($0,10)} $0==b{print wt; exit}')
+  if [ -n "$WORK_WT" ]; then
+    WORK_STATUS=$(git -C "$WORK_WT" status --porcelain)
   else
-    if [ "$HOW" = realigned ]; then
-      git -C "$WORK_WT" reset -q --hard origin/main
-      git -C "$WORK_WT" push -q --force-with-lease origin "$BR"
-    else
-      git -C "$WORK_WT" merge -q --ff-only origin/main
-      if [ "$WORK_SHA" = "$ORIGIN_WORK_SHA" ]; then git -C "$WORK_WT" push -q origin "$BR"; fi
+    WORK_STATUS=""
+  fi
+  if [ -n "$WORK_STATUS" ]; then
+    echo "[local-sync] skipped $LOCAL_BRANCH realignment: worktree is dirty"
+  else
+    # Update the remote first. A rejected lease leaves the local ref intact for the next run.
+    if [ "$WORK_SHA" = "$ORIGIN_WORK_SHA" ]; then
+      if [ "$HOW" = realigned ]; then
+        git push -q --force-with-lease="refs/heads/$BR:$ORIGIN_WORK_SHA" origin "$ORIGIN_MAIN_SHA:refs/heads/$BR"
+      else
+        git push -q origin "$ORIGIN_MAIN_SHA:refs/heads/$BR"
+      fi
     fi
-    echo "[local-sync] $HOW $BR to $ORIGIN_MAIN_SHA"
+    if [ -z "$WORK_WT" ]; then
+      git update-ref "$WORK_REF" "$ORIGIN_MAIN_SHA" "$WORK_SHA"
+    else
+      if [ "$(git -C "$WORK_WT" symbolic-ref HEAD)" != "$WORK_REF" ] ||
+         [ "$(git -C "$WORK_WT" rev-parse HEAD)" != "$WORK_SHA" ]; then
+        echo "[local-sync] $LOCAL_BRANCH changed during realignment" >&2
+        exit 1
+      fi
+      if [ "$HOW" = realigned ]; then
+        git -C "$WORK_WT" reset -q --keep "$ORIGIN_MAIN_SHA"
+      else
+        git -C "$WORK_WT" merge -q --ff-only "$ORIGIN_MAIN_SHA"
+      fi
+    fi
+    echo "[local-sync] $HOW $LOCAL_BRANCH to $ORIGIN_MAIN_SHA"
   fi
 fi
 
 # 4) Delete merged or squash-merged (remote gone) local branches not checked out in any worktree
 WORKTREE_BRANCHES=$(git worktree list --porcelain | awk '/^branch refs\/heads\//{print substr($0,19)}')
 git for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads/ | while read -r br track; do
-  if [ -z "$br" ] || [ "$br" = main ] || [ "$br" = "$BR" ]; then
+  if [ -z "$br" ] || [ "$br" = main ] || [ "$br" = "$LOCAL_BRANCH" ]; then
     continue
   fi
-  if printf '%s\n' "$WORKTREE_BRANCHES" | grep -qx "$br"; then
+  if printf '%s\n' "$WORKTREE_BRANCHES" | grep -Fxq -- "$br"; then
     continue
   fi
   if git merge-base --is-ancestor "refs/heads/$br" "$ORIGIN_MAIN_SHA"; then

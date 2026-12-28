@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify step 1 of the Preconquer workflow "preconquer-gogoymh to main" is scripts/ship_guard.sh (AOM-244, AOM-255).
+"""Verify step 1 of the Preconquer workflow "preconquer-gogoymh-ywdvic to main" is scripts/ship_guard.sh (AOM-244, AOM-255).
 
     python3 scripts/check_ship_guard_workflow.py   # exit 0 when registered as below, 1 with the reason
 
@@ -18,7 +18,7 @@ import os
 import sys
 from pathlib import Path
 
-NAME = "preconquer-gogoymh to main"
+NAME = "preconquer-gogoymh-ywdvic to main"
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path(os.environ.get("PRECONQUER_HOME") or Path.home() / ".preconquer")
 WORKFLOWS = Path(os.environ.get("PQ_WORKFLOWS") or HOME / "workflows" / "auto-ontology-mcp-6805a3ce")
@@ -40,6 +40,8 @@ def main() -> None:
             found.append(data)
     if len(found) != 1:
         fail(f"expected one workflow named {NAME!r} in {WORKFLOWS}, found {len(found)}")
+    if found[0].get("id") != 1:
+        fail(f"expected wf:1, found {found[0].get('id')!r}")
     steps = found[0].get("steps") or []
     if len(steps) != 3:
         fail(f"expected 3 steps, found {len(steps)}")

@@ -76,7 +76,7 @@ def repo(tmp_path: Path) -> Path:
     return clone
 
 
-def _run(repo: Path, **gh: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _run(repo: Path, *, cwd: Path | None = None, **gh: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     log = repo.parent / "gh.log"
     env = {
         **os.environ,
@@ -87,7 +87,7 @@ def _run(repo: Path, **gh: str) -> tuple[subprocess.CompletedProcess[str], list[
         **gh,
     }
     proc = subprocess.run(
-        ["bash", str(SCRIPT)], cwd=repo, env=env, capture_output=True, text=True, timeout=60
+        ["bash", str(SCRIPT)], cwd=cwd or repo, env=env, capture_output=True, text=True, timeout=60
     )
     calls = log.read_text().splitlines() if log.exists() else []
     return proc, calls
@@ -192,3 +192,98 @@ def test_branch_main_has_passed_is_fast_forwarded(repo: Path) -> None:
     assert _git(repo, "rev-parse", BR) == main
     assert _git(repo, "ls-remote", "origin", f"refs/heads/{BR}").split()[0] == main
     assert not any(c.startswith("pr create") for c in calls)
+
+
+@pytest.fixture
+def squashed(repo: Path) -> tuple[Path, str]:
+    renamed = f"{BR}-ywdvic"
+    _git(repo, "checkout", "-qb", BR)
+    _commit(repo, "feature")
+    _commit(repo, "extra")
+    _git(repo, "push", "-qu", "origin", BR)
+    _git(repo, "branch", "-m", renamed)
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "--squash", renamed)
+    _git(repo, "commit", "-qm", "squashed feature")
+    _git(repo, "push", "-q", "origin", "main")
+    return repo, renamed
+
+
+@pytest.mark.parametrize("checked_out", [False, True])
+def test_renamed_local_realigns_after_squash(squashed: tuple[Path, str], checked_out: bool) -> None:
+    repo, renamed = squashed
+    if checked_out:
+        _git(repo, "worktree", "add", "-q", str(repo.parent / "integration branch"), renamed)
+    subdir = repo / "nested"
+    subdir.mkdir()
+
+    for _ in range(2):
+        proc, calls = _run(repo, cwd=subdir)
+        assert proc.returncode == 0, proc.stderr
+        assert _git(repo, "rev-list", "--count", f"origin/main..{renamed}") == "0"
+        assert _git(repo, "rev-list", "--count", f"origin/main..origin/{BR}") == "0"
+        assert not any(c.startswith("pr create") for c in calls)
+
+
+
+def test_squash_realign_preserves_dirty_worktree(squashed: tuple[Path, str]) -> None:
+    repo, renamed = squashed
+    worktree = repo.parent / "integration branch"
+    _git(repo, "worktree", "add", "-q", str(worktree), renamed)
+    (worktree / "feature").write_text("staged edit")
+    _git(worktree, "add", "feature")
+    (worktree / "extra").write_text("unstaged edit")
+    (worktree / "draft").write_text("untracked edit")
+    status = _git(worktree, "status", "--porcelain")
+    before = _git(repo, "rev-parse", renamed, f"origin/{BR}")
+
+    proc, calls = _run(repo)
+
+    assert proc.returncode == 0, proc.stderr
+    assert "worktree is dirty" in proc.stdout
+    assert _git(repo, "rev-parse", renamed, f"origin/{BR}") == before
+    assert _git(worktree, "status", "--porcelain") == status
+    assert [_git(worktree, "show", ":feature"), (worktree / "extra").read_text(),
+            (worktree / "draft").read_text()] == ["staged edit", "unstaged edit", "untracked edit"]
+    assert not calls
+
+
+def test_squash_realign_rejects_new_remote_tip(squashed: tuple[Path, str]) -> None:
+    repo, renamed = squashed
+    before = _git(repo, "rev-parse", renamed)
+    _git(repo, "checkout", "-qb", "concurrent", renamed)
+    _commit(repo, "new remote work")
+    new_tip = _git(repo, "rev-parse", "HEAD")
+    real_git = shutil.which("git")
+    assert real_git is not None
+    wrapper = repo.parent / "bin" / "git"
+    # Simulate a concurrent push and fetch between the sync's fetch and the actual push.
+    wrapper.write_text("""#!/bin/sh
+if [ "$1" = push ]; then
+    "$REAL_GIT" push -q origin "$NEW_TIP:refs/heads/$PR_SYNC_BRANCH" || exit 1
+    "$REAL_GIT" fetch -q origin || exit 1
+fi
+exec "$REAL_GIT" "$@"
+""")
+    wrapper.chmod(0o755)
+
+    proc, calls = _run(repo, REAL_GIT=real_git, NEW_TIP=new_tip)
+
+    assert proc.returncode != 0
+    assert "stale info" in proc.stderr
+    assert _git(repo, "rev-parse", renamed) == before
+    assert _git(repo, "ls-remote", "origin", f"refs/heads/{BR}").split()[0] == new_tip
+    assert not calls
+
+
+def test_sync_refuses_ambiguous_integration_branch(squashed: tuple[Path, str]) -> None:
+    repo, renamed = squashed
+    _git(repo, "branch", "--track", "another-integration", f"origin/{BR}")
+    before = _git(repo, "rev-parse", renamed, "another-integration", f"origin/{BR}")
+
+    proc, calls = _run(repo)
+
+    assert proc.returncode != 0
+    assert "multiple local branches" in proc.stderr
+    assert _git(repo, "rev-parse", renamed, "another-integration", f"origin/{BR}") == before
+    assert not calls
