@@ -4,7 +4,7 @@
 
 <img alt="Auto Ontology MCP: a semantic layer your AI assistant builds and queries. Works with Claude, Codex, OpenClaw, Hermes and any MCP client." src="docs/assets/banner.png" width="100%">
 
-<p><a href="https://goyodrive.com/product/preconquer/"><img src="https://raw.githubusercontent.com/preconquer/preconquer/main/assets/icon.png" width="20" height="20" align="middle" alt="Preconquer helm"> Built with Preconquer</a></p>
+<a href="https://goyodrive.com/product/preconquer/"><img src="https://raw.githubusercontent.com/preconquer/preconquer/main/assets/icon.png" width="20" align="middle" alt="Preconquer helm"> Built with Preconquer</a>
 
 <p>
   <a href="https://github.com/gogoymh/auto-ontology-mcp/stargazers"><img src="https://img.shields.io/github/stars/gogoymh/auto-ontology-mcp?style=social" alt="GitHub stars"></a>
@@ -15,17 +15,7 @@
   <a href="https://glama.ai/mcp/servers/gogoymh/auto-ontology-mcp"><img src="https://glama.ai/mcp/servers/gogoymh/auto-ontology-mcp/badges/score.svg" alt="gogoymh/auto-ontology-mcp MCP server"></a>
 </p>
 
-<p>
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#see-it-in-action">Demo</a> ·
-  <a href="#personal-knowledge-base">Knowledge base</a> ·
-  <a href="#tools">Tools</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="#safety">Safety</a> ·
-  <a href="https://github.com/gogoymh/ontology-anything">Ontology Anything</a> ·
-  <a href="#the-ontology-trilogy">Trilogy</a> ·
-  <a href="#citation">Cite</a>
-</p>
+[Quick start](#quick-start) · [Demo](#see-it-in-action) · [Knowledge base](#personal-knowledge-base) · [Tools](#tools) · [How it works](#how-it-works) · [Safety](#safety) · [Ontology Anything](https://github.com/gogoymh/ontology-anything) · [Trilogy](#the-ontology-trilogy) · [Cite](#citation)
 
 <a href="https://github.com/gogoymh/auto-ontology-mcp"><img src="docs/assets/star.gif" width="380" alt="Animation: a cursor clicks the Star button and it turns into Starred"></a>
 
