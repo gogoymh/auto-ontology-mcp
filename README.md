@@ -4,16 +4,14 @@
 
 <img alt="Auto Ontology MCP: a semantic layer your AI assistant builds and queries. Works with Claude, Codex, OpenClaw, Hermes and any MCP client." src="docs/assets/banner.png" width="100%">
 
-### [<img src="https://raw.githubusercontent.com/preconquer/preconquer/main/assets/icon.png" width="44" align="absmiddle" alt="Preconquer helm">&ensp; Built with Preconquer](https://goyodrive.com/product/preconquer/)
+<h3 align="center"><a href="https://goyodrive.com/product/preconquer/"><img src="https://raw.githubusercontent.com/preconquer/preconquer/main/assets/icon.png" width="44" align="absmiddle" alt="Preconquer helm">&ensp; Built with Preconquer</a></h3>
 
-<p>
-  <a href="https://github.com/gogoymh/auto-ontology-mcp/stargazers"><img src="https://img.shields.io/github/stars/gogoymh/auto-ontology-mcp?style=social" alt="GitHub stars"></a>
-  <a href="https://github.com/gogoymh/auto-ontology-mcp/actions/workflows/ci.yml"><img src="https://github.com/gogoymh/auto-ontology-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
-  <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-stdio%20%7C%20streamable%20HTTP-8250df" alt="MCP: stdio and streamable HTTP"></a>
-  <a href="https://glama.ai/mcp/servers/gogoymh/auto-ontology-mcp"><img src="https://glama.ai/mcp/servers/gogoymh/auto-ontology-mcp/badges/score.svg" alt="gogoymh/auto-ontology-mcp MCP server"></a>
-</p>
+[![GitHub stars](https://img.shields.io/github/stars/gogoymh/auto-ontology-mcp?style=social)](https://github.com/gogoymh/auto-ontology-mcp/stargazers)
+[![CI](https://github.com/gogoymh/auto-ontology-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/gogoymh/auto-ontology-mcp/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
+[![MCP: stdio and streamable HTTP](https://img.shields.io/badge/MCP-stdio%20%7C%20streamable%20HTTP-8250df)](https://modelcontextprotocol.io)
+[![gogoymh/auto-ontology-mcp MCP server](https://glama.ai/mcp/servers/gogoymh/auto-ontology-mcp/badges/score.svg)](https://glama.ai/mcp/servers/gogoymh/auto-ontology-mcp)
 
 [Quick start](#quick-start) · [Demo](#see-it-in-action) · [Knowledge base](#personal-knowledge-base) · [Tools](#tools) · [How it works](#how-it-works) · [Safety](#safety) · [Ontology Anything](https://github.com/gogoymh/ontology-anything) · [Trilogy](#the-ontology-trilogy) · [Cite](#citation)
 
