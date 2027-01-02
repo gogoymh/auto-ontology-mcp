@@ -4,7 +4,7 @@
 
 <img alt="Auto Ontology MCP: a semantic layer your AI assistant builds and queries. Works with Claude, Codex, OpenClaw, Hermes and any MCP client." src="docs/assets/banner.png" width="100%">
 
-<h3 align="center"><a href="https://goyodrive.com/product/preconquer/"><img src="https://raw.githubusercontent.com/preconquer/preconquer/main/assets/icon.png" width="44" align="absmiddle" alt="Preconquer helm">&ensp; Built with Preconquer</a></h3>
+<h3 align="center"><a href="https://goyodrive.com/product/preconquer/"><img src="https://raw.githubusercontent.com/preconquer/preconquer/main/assets/icon.png" width="44" align="absmiddle" alt="Preconquer helm"></a>&ensp; Built with <a href="https://goyodrive.com/product/preconquer/">Preconquer</a></h3>
 
 [![GitHub stars](https://img.shields.io/github/stars/gogoymh/auto-ontology-mcp?style=social)](https://github.com/gogoymh/auto-ontology-mcp/stargazers)
 [![CI](https://github.com/gogoymh/auto-ontology-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/gogoymh/auto-ontology-mcp/actions/workflows/ci.yml)
